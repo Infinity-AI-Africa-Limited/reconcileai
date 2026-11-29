@@ -28,6 +28,7 @@ import {
   snapshotWithinBudget,
   sqlDigestStatement,
   statementEndingTransaction,
+  tableSetProblems,
 } from "./s2-practice/lib.mjs";
 
 const digestOf = (rows: Array<Array<string | Buffer | null>>) => {
@@ -325,5 +326,31 @@ describe("when the stock client validates a copy with server-side digests", () =
 
   it("should refuse output that digests one table twice", () => {
     expect(() => parseSqlDigests("digest\tusers\t1\t1\t1\ndigest\tusers\t2\t2\t2")).toThrow(/twice/);
+  });
+});
+
+describe("when a copy's tables are checked against the inventory and the exclusion manifest", () => {
+  const inventory = ["orders", "payments", "orders_archive", "probe"];
+  const manifest = { orders_archive: "archive: copied separately", probe: "practice-only" };
+
+  it("should pass a copy holding exactly the inventory less the named exclusions", () => {
+    expect(tableSetProblems(inventory, manifest, ["payments", "orders"]).ok).toBe(true);
+  });
+
+  it("should report a table neither copied nor named in the manifest", () => {
+    const problems = tableSetProblems(inventory, manifest, ["orders"]);
+    expect(problems.ok).toBe(false);
+    expect(problems.missing).toEqual(["payments"]);
+  });
+
+  it("should report a table the copy holds that it should not, an excluded one included", () => {
+    expect(tableSetProblems(inventory, manifest, ["orders", "payments", "probe", "stray"]).unexpected).toEqual(["probe", "stray"]);
+  });
+
+  it("should report a manifest entry that names no table, and one with no reason", () => {
+    const problems = tableSetProblems(inventory, { ...manifest, ghost: "gone", probe: " " }, ["orders", "payments"]);
+    expect(problems.unknownExclusions).toEqual(["ghost"]);
+    expect(problems.unexplained).toEqual(["probe"]);
+    expect(problems.ok).toBe(false);
   });
 });

@@ -347,3 +347,26 @@ export function parseSqlDigests(output) {
   }
   return digests;
 }
+
+/**
+ * Checks that a copy holds exactly the tables it should: the inventory read at the point,
+ * less those an exclusion manifest names (table → reason). A table neither copied nor named
+ * is the silent omission a hand-kept list invites; here it is a finding, as is a table the
+ * copy holds that it should not, and a manifest entry that names no table at all.
+ */
+export function tableSetProblems(inventory, manifest, copied) {
+  const excluded = new Set(Object.keys(manifest));
+  const expected = new Set(inventory.filter((t) => !excluded.has(t)));
+  const held = new Set(copied);
+  const missing = [...expected].filter((t) => !held.has(t)).sort();
+  const unexpected = [...held].filter((t) => !expected.has(t)).sort();
+  const unknownExclusions = [...excluded].filter((t) => !inventory.includes(t)).sort();
+  const unexplained = [...excluded].filter((t) => typeof manifest[t] !== "string" || manifest[t].trim() === "").sort();
+  return {
+    ok: missing.length + unexpected.length + unknownExclusions.length + unexplained.length === 0,
+    missing,
+    unexpected,
+    unknownExclusions,
+    unexplained,
+  };
+}

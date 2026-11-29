@@ -34,16 +34,19 @@ TiDB Cloud Support, 27 November 2026:
    - The validation script is written from column metadata only. For each table it has the server compute the row count and a digest of every row's SHA-256: every value as hex, NULL as `-` (`sqlDigestStatement` in `lib.mjs`).
    - Run in `mysql` pinned to the point and then against the restored copy, the two agree for every live table, and the digest tells the unpinned control copy apart.
    - It runs with `--skip-reconnect`, so a dropped connection ends the attempt instead of carrying on in a new session.
+6. **A copy's scope must come from the inventory at the point, not from a hand-kept list.**
+   - Until 29 November the practice itself left its probe table out of both copies without listing it anywhere, and no comparison could notice: each compared only the tables on its own list.
+   - Now each option names every excluded table in a manifest, with its reason, and checks that the copy holds exactly the inventory read at the point, less that manifest (`tableSetProblems` in `lib.mjs`).
 
 ## What it proves, by quote option
 
 **Option A — the live tables at one point, while writers keep running:**
 - **The method:**
   - the point is captured with `SHOW MASTER STATUS`;
-  - a pinned `mysqldump` exports the live tables, with the archive tables excluded and listed;
+  - a pinned `mysqldump` exports the live tables. Every table left out (the archives, and the practice's probe table) is named in an exclusion manifest with its reason;
   - pinned sessions take per-table counts and full-row SHA-256 at the same point, both in Node (an independent check) and through the stock client's validation script (the method production would use);
   - **all of it inside the 8-minute budget, counted from capture.**
-- **The result:** the restore into a separate target matches the source at the point in every table, schema, migrations watermark and per-organisation count. This held while a writer inserted, updated and deleted throughout.
+- **The result:** the restore into a separate target matches the source at the point in every table, schema, migrations watermark and per-organisation count. It holds exactly the inventory at the point, less the manifest. This held while a writer inserted, updated and deleted throughout.
 - **The control:** a dump without the pin does not match, so the comparison can fail when it should.
 - **Fail closed:** a point the server refuses stops `mysqldump` before it reads anything. A schema change after the point does not reach the dump.
 
@@ -51,7 +54,8 @@ TiDB Cloud Support, 27 November 2026:
 - **Consistency comes from the freeze.** Every session is still pinned, to a fresh point each time, so that none of them can write.
 - **The archives** are exported in primary-key ranges: the schema once, then data-only pieces, none of which can drop or create a table. A table without a single integer key stops for redesign; here, a small one is exported whole.
 - **The result:** every table, and every table's schema, restores equal to the reference read at the start of the freeze.
-  - The comparison is of whole tables, not of the planned ranges. A row in the copy outside every range, or a range missing from it, fails it; both are shown, then undone.
+  - The copy's scope is the inventory read at the start point, less a manifest naming each exclusion with its reason; the restored copy must hold exactly that set of tables.
+  - The comparison is of whole tables, not of the planned ranges. Each of these is shown to fail it, and then undone: a row in the copy outside every range; a range missing from it; a row whose key moved; a table missing from it. After the undo, every table equals the reference again.
   - Here the reference is read at one point. If production's cannot be read inside one window, its reads span several points, and only the freeze makes them one.
 - **A writer nobody stopped** (the Manus-hosted copy, for example) changes a row mid-freeze. The start-to-end comparison catches it, and that copy is INVALID.
   - It catches a write still present at the end, not one made and undone in between. So whether the freeze held is shown by evidence that every writer stopped, not by digests.

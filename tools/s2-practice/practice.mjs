@@ -35,6 +35,7 @@ import {
   snapshotWithinBudget,
   sqlDigestStatement,
   statementEndingTransaction,
+  tableSetProblems,
 } from "./lib.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -350,6 +351,20 @@ async function openPinned(password, point, database = DB) {
 
 const pinFlag = (point) => `--init-command=SET SESSION tidb_snapshot = '${point}'`;
 
+/** The base tables a session sees: at its pinned point, when it is pinned. */
+async function inventoryOf(conn) {
+  const [rows] = await conn.query(
+    "SELECT TABLE_NAME AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+  );
+  return rows.map((r) => r.t);
+}
+
+const describeTableSet = (p) =>
+  p.ok
+    ? undefined
+    : `missing ${JSON.stringify(p.missing)}, unexpected ${JSON.stringify(p.unexpected)}, ` +
+      `manifest names no table ${JSON.stringify(p.unknownExclusions)}, no reason ${JSON.stringify(p.unexplained)}`;
+
 // ─── The run ─────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -566,8 +581,14 @@ async function main() {
   const capturer = await connectionFor(SOURCE, SOURCE_USER, sourcePassword, { database: DB });
   const { point, capturedAt } = await capturePoint(capturer);
   await capturer.end();
-  receipt.optionA = { point, excludedTables: archives };
-  const ignore = outOfBand.map((t) => `--ignore-table=${DB}.${t}`);
+  // Every table left out is named, with its reason. The copy is checked against the
+  // inventory at the point less this manifest, so nothing can drop out unlisted.
+  const manifestA = Object.fromEntries([
+    ...archives.map((t) => [t, "archive table: Option A copies the live tables only"]),
+    [GUARD_TABLE, "practice-only: holds the write-protection probes"],
+  ]);
+  receipt.optionA = { point, exclusionManifest: manifestA };
+  const ignore = Object.keys(manifestA).map((t) => `--ignore-table=${DB}.${t}`);
   const dump = await mysqldump(sourcePassword, "s2-source", SOURCE_USER, [pinFlag(point), ...ignore, DB], "live.sql", { snapshotExport: true });
   receipt.timings.optionADumpMs = dump.ms;
   check("Option A: the pinned dump completes", 0, dump.code, dump.code === 0 ? undefined : dump.output.slice(-400));
@@ -581,8 +602,9 @@ async function main() {
   const atPoint = await digestAll(validator, liveTables);
   const tenantSql = "SELECT organizationId AS org, COUNT(*) AS n FROM transactions GROUP BY organizationId ORDER BY organizationId";
   const [sourceTenants] = await validator.query(tenantSql);
+  const inventoryA = await inventoryOf(validator);
   const excludedCounts = {};
-  for (const table of archives) {
+  for (const table of Object.keys(manifestA)) {
     const [[row]] = await validator.query("SELECT COUNT(*) AS n FROM ??", [table]);
     excludedCounts[table] = String(row.n);
   }
@@ -649,9 +671,9 @@ async function main() {
   check("Option A: the restored schema equals the source's, table by table", 0, schemaDiffs);
   const [targetTenants] = await target.query(tenantSql);
   check("Option A: per-organisation transaction counts are equal", JSON.stringify(sourceTenants), JSON.stringify(targetTenants));
-  const [[{ n: archivesInTarget }]] = await target.query(
-    "SELECT COUNT(*) AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME IN (?)", [DB, archives]);
-  check("Option A: the excluded archive tables are absent from the copy, as the exclusion manifest says", "0", String(archivesInTarget));
+  const setA = tableSetProblems(inventoryA, manifestA, await inventoryOf(target));
+  check("Option A: the copy holds exactly the inventory at the point, less the tables the manifest names with reasons", true, setA.ok,
+    describeTableSet(setA) ?? `${inventoryA.length} tables at the point, ${Object.keys(manifestA).length} named exclusions`);
   await target.end();
 
   // ── 4. A schema change after the point does not leak into the dump ────────
@@ -680,7 +702,7 @@ async function main() {
   console.log("\n6. Option B: the whole database, writers frozen…");
   // Consistency comes from the freeze (no writer runs from here). Every session is still
   // pinned, to a fresh point when needed, so that none of them can write.
-  const allTables = [...liveTables, ...archives];
+  const manifestB = { [GUARD_TABLE]: "practice-only: holds the write-protection probes" };
   const freshPin = async () => {
     const c = await connectionFor(SOURCE, SOURCE_USER, sourcePassword, { database: DB });
     const { point: p } = await capturePoint(c);
@@ -689,6 +711,9 @@ async function main() {
   };
   const startPoint = await freshPin();
   const startReader = await openPinned(sourcePassword, startPoint);
+  // The copy's scope is the inventory at the start point less the manifest, not a hand-kept list.
+  const inventoryB = await inventoryOf(startReader);
+  const allTables = inventoryB.filter((t) => !(t in manifestB));
   const atFreezeStart = await digestAll(startReader, allTables);
   // The reference schema, read at the same point as the reference digests.
   const schemaAtStart = {};
@@ -698,8 +723,10 @@ async function main() {
   }
   await startReader.end();
 
+  // The live tables in one pinned dump; the archives in ranges below; the manifest's tables nowhere.
+  const ignoreB = [...archives, ...Object.keys(manifestB)].map((t) => `--ignore-table=${DB}.${t}`);
   const fullLive = await mysqldump(sourcePassword, "s2-source", SOURCE_USER,
-    [pinFlag(await freshPin()), ...ignore, DB], "full-live.sql", { snapshotExport: true });
+    [pinFlag(await freshPin()), ...ignoreB, DB], "full-live.sql", { snapshotExport: true });
   const plan = {};
   for (const table of archives) {
     const key = chooseRangeKey(await primaryKeyOf(root, table));
@@ -797,6 +824,26 @@ async function main() {
   check("a range missing from the copy is caught, and re-applying its piece restores equality", true,
     withGap.sha256 !== atFreezeStart[gapTable].sha256 && refill.code === 0 && refilled.sha256 === atFreezeStart[gapTable].sha256,
     `${withGap.rows} rows with one range missing, ${refilled.rows} after re-applying it, ${atFreezeStart[gapTable].rows} at the start`);
+  // A row whose key moved (here, out of every range) changes the table's digest too.
+  await fullTarget.query("UPDATE ?? SET ?? = ? WHERE ?? = ?", [extraTable, extraKey, beyond, extraKey, templateId]);
+  const withMovedKey = await digestTable(fullTarget, extraTable);
+  await fullTarget.query("UPDATE ?? SET ?? = ? WHERE ?? = ?", [extraTable, extraKey, templateId, extraKey, beyond]);
+  check("a row whose key moved in the copy is caught", true, withMovedKey.sha256 !== atFreezeStart[extraTable].sha256,
+    `${withMovedKey.rows} rows, the same count as at the start, but a different digest`);
+  // The copy's tables against the inventory at the start point, less the manifest.
+  const setB = tableSetProblems(inventoryB, manifestB, await inventoryOf(fullTarget));
+  check("Option B: the copy holds exactly the inventory at the start point, less the tables the manifest names with reasons", true,
+    setB.ok, describeTableSet(setB) ?? `${inventoryB.length} tables at the start point, ${Object.keys(manifestB).length} named exclusion`);
+  const asideTable = "distributors_legacy_archive";
+  await fullTarget.query("RENAME TABLE ?? TO s2_moved_aside", [asideTable]);
+  const setWithout = tableSetProblems(inventoryB, manifestB, await inventoryOf(fullTarget));
+  await fullTarget.query("RENAME TABLE s2_moved_aside TO ??", [asideTable]);
+  check("a table missing from the copy is caught by the inventory check", true,
+    !setWithout.ok && setWithout.missing.includes(asideTable), `missing ${JSON.stringify(setWithout.missing)}`);
+  // Every deliberate change above was undone: the copy matches the reference again.
+  const afterUndo = compareDigests(atFreezeStart, await digestAll(fullTarget, allTables));
+  check("after the deliberate changes were undone, every table equals the reference again", 0, afterUndo.length,
+    afterUndo.length ? afterUndo.slice(0, 5) : `${allTables.length} tables`);
   await fullTarget.end();
   receipt.findings.push({
     id: "freeze-evidence-is-operational",
