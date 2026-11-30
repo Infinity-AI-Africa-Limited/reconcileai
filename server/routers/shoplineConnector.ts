@@ -45,10 +45,10 @@ import { ENV } from "../_core/env";
 import { resolveOrgScope } from "../_core/tenancy";
 import {
   SHOPLINE_WEBHOOK_TOPICS,
-  SHOPLINE_REQUIRED_SCOPES,
   getShoplineBand,
   getShoplinePlanLimits,
 } from "../../shared/shoplineConstants";
+import { scopesToRecord } from "../../shared/shoplineScopes";
 
 // ─── Access control helpers ────────────────────────────────────────────────
 
@@ -171,7 +171,9 @@ export const shoplineConnectorRouter = router({
           ianaTimezone: shopMeta.iana_timezone,
           installedAt: new Date(),
           uninstalledAt: null,
-          grantedScopes: tokenResponse.scope || SHOPLINE_REQUIRED_SCOPES.join(","),
+          // What SHOPLINE reported for this grant, or unknown: never the list we
+          // asked for (shared/shoplineScopes.ts).
+          grantedScopes: scopesToRecord(tokenResponse.scope),
         })
         .where(eq(slConnectorStores.id, storeId));
 
