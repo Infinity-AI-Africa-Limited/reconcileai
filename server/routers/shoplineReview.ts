@@ -18,6 +18,7 @@ import { getAccess } from "../pocAccess";
 import { createRateLimiter } from "../rateLimiter";
 import { getClientInfo } from "./shared";
 import { publicProcedure, router } from "../_core/trpc";
+import { recordedScopes } from "../../shared/shoplineScopes";
 
 export const SHOPLINE_REVIEW_POC_KEY = "shopline_review";
 const REVIEW_ORG_CODE = "SL_RECONCILEAI_DEV";
@@ -305,7 +306,8 @@ export const shoplineReviewRouter = router({
           storeHandle: store.storeHandle,
           status: store.status,
           installedAt: store.installedAt,
-          scopes: store.grantedScopes?.split(",").map((scope) => scope.trim()).filter(Boolean) ?? [],
+          // null: SHOPLINE reported no scopes for this grant (shared/shoplineScopes.ts).
+          scopes: recordedScopes(store.grantedScopes),
           lastSyncAt: store.lastSyncAt,
           statusDetail: syncStatus,
         },
