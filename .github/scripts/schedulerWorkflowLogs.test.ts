@@ -14,6 +14,11 @@
  *
  * The stand-in is a script on PATH rather than an injected command, so the step
  * runs exactly as written. startTestMysql.test.ts does the same with `docker`.
+ *
+ * They need bash and jq, as GitHub's Ubuntu runners have (README, "Quick
+ * Start"). Where either is missing, the first tests below fail saying so, and
+ * the cases that need it are skipped. No step runs unless the stand-in won the
+ * PATH lookup: the steps POST to production.
  */
 import { describe, it, expect, vi } from "vitest";
 import { spawnSync } from "node:child_process";
@@ -144,14 +149,47 @@ function stepEnv(step: WorkflowStep, given: Record<string, string>): Record<stri
   );
 }
 
-/** Where a tool lives on this machine's PATH. */
-function which(tool: string): string {
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    const candidate = path.join(dir, tool);
-    if (dir && fs.existsSync(candidate)) return candidate;
-  }
-  throw new Error(`${tool} is not on PATH`);
-}
+/** Exit status of the outer shell when the stand-in curl lost the PATH lookup. */
+const STAND_IN_LOST = 97;
+
+/**
+ * Bash that runs around every step, and then the step itself.
+ *
+ * - It puts the stand-in curl first on PATH and stops unless the stand-in won
+ *   the lookup. The steps POST to production, so a real curl here would be a
+ *   request to the live service, not merely a wrong result.
+ * - PATH is assembled inside bash, as startTestMysql.test.ts does. Git Bash
+ *   ignores a Windows-style entry and wants `:` where Windows uses `;`;
+ *   cygpath exists only there. chmod runs here too, since on Windows
+ *   fs.chmodSync only toggles the read-only flag.
+ * - With HIDE_JQ set, PATH holds only the stand-in's directory, plus shims for
+ *   the other tools the step and the stand-in run.
+ *
+ * Then the step runs as GitHub runs it: bash --noprofile --norc -eo pipefail.
+ */
+const OUTER_SHELL = String.raw`set -e
+if command -v cygpath >/dev/null 2>&1; then FAKE_BIN="$(cygpath -u "$FAKE_BIN")"; fi
+chmod +x "$FAKE_BIN/curl"
+real_bash="$(command -v bash)"
+if [ -n "$HIDE_JQ" ]; then
+  for tool in bash cat grep sed; do
+    real="$(command -v "$tool")"
+    printf '#!%s\nexec "%s" "$@"\n' "$real_bash" "$real" > "$FAKE_BIN/$tool"
+    chmod +x "$FAKE_BIN/$tool"
+  done
+  export PATH="$FAKE_BIN"
+else
+  export PATH="$FAKE_BIN:$PATH"
+fi
+case "$(command -v curl)" in
+  "$FAKE_BIN"/*) ;;
+  *) echo "the stand-in curl is not first on PATH: $(command -v curl)" >&2; exit ${STAND_IN_LOST} ;;
+esac
+exec "$real_bash" --noprofile --norc -eo pipefail "$STEP_SCRIPT"
+`;
+
+/** Forward slashes: bash reads these paths on Windows too (Git Bash). */
+const forBash = (at: string) => at.replace(/\\/g, "/");
 
 function runStep(
   step: WorkflowStep & { run: string },
@@ -163,13 +201,11 @@ function runStep(
   try {
     const bin = path.join(dir, "bin");
     fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, "curl"), FAKE_CURL, { mode: 0o755 });
-    // Without jq, PATH holds only the tools the steps use besides it.
-    if (options.withoutJq) for (const tool of ["bash", "cat", "grep", "sed"]) fs.symlinkSync(which(tool), path.join(bin, tool));
+    fs.writeFileSync(path.join(bin, "curl"), FAKE_CURL);
     const file = (name: string, content = "") => {
       const at = path.join(dir, name);
       fs.writeFileSync(at, content);
-      return at;
+      return forBash(at);
     };
     const body = file("body", response.body);
     const calls = file("calls");
@@ -179,13 +215,16 @@ function runStep(
     const runnerTemp = path.join(dir, "runner-temp");
     fs.mkdirSync(runnerTemp);
 
-    const result = spawnSync(which("bash"), ["--noprofile", "--norc", "-eo", "pipefail", script], {
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-c", OUTER_SHELL], {
       encoding: "utf8",
       timeout: 20_000,
       env: {
-        PATH: options.withoutJq ? bin : `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
-        HOME: dir,
-        RUNNER_TEMP: runnerTemp,
+        PATH: process.env.PATH ?? "",
+        FAKE_BIN: forBash(bin),
+        STEP_SCRIPT: script,
+        ...(options.withoutJq ? { HIDE_JQ: "1" } : {}),
+        HOME: forBash(dir),
+        RUNNER_TEMP: forBash(runnerTemp),
         GITHUB_STEP_SUMMARY: summary,
         GITHUB_OUTPUT: output,
         FAKE_CURL_STATUS: String(response.status),
@@ -194,6 +233,9 @@ function runStep(
         ...stepEnv(step, given),
       },
     });
+    // No status means bash never ran or was killed: say so, rather than let a
+    // case fail on an empty log.
+    if (result.error) throw new Error(`bash could not run the step: ${result.error.message}`);
     return {
       exitCode: result.status,
       log: `${result.stdout}${result.stderr}`,
@@ -215,6 +257,47 @@ function shopline(handler: ScheduledHandler, response: Planted, catchUpFrom = ""
 function woodcore(response: Planted): Outcome {
   return runStep(curlStep(WOODCORE_STEP), SECRET, response);
 }
+
+// ─── This machine ────────────────────────────────────────────────────────────
+
+/**
+ * Why the steps cannot run here as GitHub runs them, found once by running the
+ * outer shell around a probe in place of a step. `steps` stops every step;
+ * `jq` stops the SHOPLINE step, which reads its response with jq.
+ *
+ * The first tests below fail with the reason, and the cases that need what is
+ * missing are skipped. Run anyway, they would fail on a log that says nothing
+ * about why, or pass without reading the response at all.
+ */
+function machineProblems(): { steps: string | null; jq: string | null } {
+  const probe = { key: "probe", step: {}, env: {}, run: "command -v jq >/dev/null 2>&1 || exit 3" };
+  let outcome: Outcome;
+  try {
+    outcome = runStep(probe, {}, { status: 200, body: "" });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { steps: `${reason}. These tests run each workflow step in bash, as GitHub does.`, jq: null };
+  }
+  if (outcome.exitCode === STAND_IN_LOST) {
+    return { steps: `${outcome.log.trim()}, so no step was run: a real curl would call production.`, jq: null };
+  }
+  if (outcome.exitCode === 3) {
+    return {
+      steps: null,
+      jq:
+        "jq is not on PATH. The SHOPLINE step reads its response with jq, which GitHub's Ubuntu runners include. " +
+        "Install it: `sudo apt-get install jq` (Debian, Ubuntu) or `brew install jq` (macOS).",
+    };
+  }
+  if (outcome.exitCode !== 0) return { steps: `the probe exited ${outcome.exitCode}: ${outcome.log.trim()}`, jq: null };
+  return { steps: null, jq: null };
+}
+
+const MACHINE = machineProblems();
+/** For cases that run a step. */
+const describeStep = describe.skipIf(MACHINE.steps !== null);
+/** For cases that run the SHOPLINE step, which needs jq as well. */
+const describeShoplineStep = describe.skipIf(MACHINE.steps !== null || MACHINE.jq !== null);
 
 // ─── Responses ───────────────────────────────────────────────────────────────
 
@@ -338,6 +421,16 @@ const OLD_WOODCORE_CONFLICT: Planted = {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+describe("the machine running these tests", () => {
+  it("should run each workflow step in bash, with the stand-in curl first on PATH", () => {
+    expect(MACHINE.steps).toBeNull();
+  });
+
+  it("should have jq, which the SHOPLINE step reads its response with", () => {
+    expect(MACHINE.jq).toBeNull();
+  });
+});
+
 describe("every workflow step that calls curl", () => {
   it("should be one these tests run, so a new one cannot print a response unnoticed", () => {
     expect(curlSteps().map((s) => s.key)).toEqual([SHOPLINE_STEP, WOODCORE_STEP]);
@@ -384,7 +477,7 @@ const ANY_RESPONSE: Array<[string, ScheduledHandler, Planted]> = [
   ["a gateway's error page", "shoplineDailyBatch", { status: 524, body: `<html>${PLANTED_STORE}</html>` }],
 ];
 
-describe.each(ANY_RESPONSE)("when the SHOPLINE step is answered with %s", (_label, handler, response) => {
+describeShoplineStep.each(ANY_RESPONSE)("when the SHOPLINE step is answered with %s", (_label, handler, response) => {
   it("should print nothing from the response but its status and counts", () => {
     const outcome = shopline(handler, response);
 
@@ -394,7 +487,7 @@ describe.each(ANY_RESPONSE)("when the SHOPLINE step is answered with %s", (_labe
   });
 });
 
-describe("when the 15-minute poll syncs every store", () => {
+describeShoplineStep("when the 15-minute poll syncs every store", () => {
   it("should pass and print the store counts", () => {
     const outcome = shopline("shoplineSyncCycle", answer("shoplineSyncCycle", { storesProcessed: 3, successCount: 3, caughtUpCount: 2 }));
 
@@ -413,7 +506,7 @@ describe("when the 15-minute poll syncs every store", () => {
   });
 });
 
-describe("when a store fails to sync", () => {
+describeShoplineStep("when a store fails to sync", () => {
   it.each([
     ["the poll", "shoplineSyncCycle", answer("shoplineSyncCycle", { storesProcessed: 3, successCount: 2, failCount: 1 })],
     ["the poll, answering as before", "shoplineSyncCycle", oldPollAnswer(1)],
@@ -427,7 +520,7 @@ describe("when a store fails to sync", () => {
   });
 });
 
-describe("when the webhook reconciler checks the stores", () => {
+describeShoplineStep("when the webhook reconciler checks the stores", () => {
   it("should pass and print the subscription counts when nothing failed", () => {
     const outcome = shopline(
       "shoplineWebhookReconciler",
@@ -448,7 +541,7 @@ describe("when the webhook reconciler checks the stores", () => {
   });
 });
 
-describe("when a store skipped rows it could not date", () => {
+describeShoplineStep("when a store skipped rows it could not date", () => {
   it("should pass with a warning, since the sync succeeded but is partial", () => {
     const outcome = shopline("shoplineDailyBatch", answer("shoplineDailyBatch", { storesProcessed: 3, successCount: 3, storesWithUndatedRows: 1 }));
 
@@ -457,7 +550,7 @@ describe("when a store skipped rows it could not date", () => {
   });
 });
 
-describe("when there is no active store", () => {
+describeShoplineStep("when there is no active store", () => {
   it("should pass and say so", () => {
     const outcome = shopline("shoplineDailyBatch", { status: 200, body: json({ ok: true, skipped: "no_active_stores", durationMs: 3 }) });
 
@@ -466,7 +559,7 @@ describe("when there is no active store", () => {
   });
 });
 
-describe("when a 200 answer does not hold the counts", () => {
+describeShoplineStep("when a 200 answer does not hold the counts", () => {
   it.each([
     ["a body that is not JSON", "<html>maintenance</html>"],
     ["an empty body", ""],
@@ -481,7 +574,7 @@ describe("when a 200 answer does not hold the counts", () => {
   });
 });
 
-describe("when a count is written in another JSON number form", () => {
+describeShoplineStep("when a count is written in another JSON number form", () => {
   it("should read it as the whole number it is, so a failure still fails the run", () => {
     // JSON.stringify never writes these, but jq 1.7 prints a number as it was
     // written, and the step's -gt test cannot read "1.0" or "2E+0".
@@ -496,7 +589,7 @@ describe("when a count is written in another JSON number form", () => {
   });
 });
 
-describe("when the handler fails outright", () => {
+describeShoplineStep("when the handler fails outright", () => {
   it("should fail the run and print a database error's code, which names no store", () => {
     const outcome = shopline("shoplineSyncCycle", OLD_FAILURE);
 
@@ -516,7 +609,7 @@ describe("when the handler fails outright", () => {
   });
 });
 
-describe("when the server refuses the credential", () => {
+describeShoplineStep("when the server refuses the credential", () => {
   it("should fail the run and say which secret to fix", () => {
     const outcome = shopline("shoplineSyncCycle", { status: 403, body: json({ error: "forbidden" }) });
 
@@ -525,7 +618,7 @@ describe("when the server refuses the credential", () => {
   });
 });
 
-describe("when an operator runs a catch-up", () => {
+describeShoplineStep("when an operator runs a catch-up", () => {
   const FROM = "2026-10-26T02:35:00Z";
 
   it("should send the instant, and print it with how many stores were rewound", () => {
@@ -554,7 +647,7 @@ describe("when an operator runs a catch-up", () => {
   });
 });
 
-describe("when the runner has no jq", () => {
+describeStep("when the runner has no jq", () => {
   it("should fail the run and say so, rather than report the counts as unreadable", () => {
     const outcome = shopline("shoplineSyncCycle", answer("shoplineSyncCycle", { storesProcessed: 3, successCount: 3 }), "", { withoutJq: true });
 
@@ -563,7 +656,7 @@ describe("when the runner has no jq", () => {
   });
 });
 
-describe("the Woodcore step", () => {
+describeStep("the Woodcore step", () => {
   it.each([
     ["a start", { status: 202, body: json({ started: true, planted: PLANTED_STORE }) }, 0],
     ["a sync already running, answered as before", OLD_WOODCORE_CONFLICT, 0],
