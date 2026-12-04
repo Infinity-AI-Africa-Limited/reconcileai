@@ -172,6 +172,8 @@ describe("when a store's subscriptions are listed", () => {
       expect.anything(),
       absent,
       "https://app.example.test/api/webhooks/shopline",
+      // The store's lease, re-checked before each attempt (webhookSubscriptions.ts).
+      expect.objectContaining({ beforeAttempt: expect.any(Function) }),
     );
     expect(versionsOf(line)).toEqual({ [LEGACY]: present.length });
     expect(body).toMatchObject({ totalMissing: 1, totalRegistered: 1, subscriptionsNotPinned: present.length });

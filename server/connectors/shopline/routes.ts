@@ -475,7 +475,9 @@ async function registerWebhooksForStore(slStoreId: number, opts: ShoplineApiOpti
     waitMs: INSTALL_WEBHOOK_LEASE_WAIT_MS,
   });
   if (check.status === "busy") {
-    console.warn("[shopline-webhooks] another check of this store holds its webhook lease; it registers what is missing", {
+    // The holder is registering what is missing now, or is letting its lease
+    // lapse after an unanswered registration; the reconciler checks again.
+    console.warn("[shopline-webhooks] another check of this store holds its webhook lease; registration is left to it and the reconciler", {
       code: "shopline_webhooks_install_left_to_reconciler",
       slStoreId,
     });

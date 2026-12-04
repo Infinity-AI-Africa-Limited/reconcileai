@@ -742,12 +742,25 @@ against four, and skipped the daily batch on 2026-12-02.
       `storesBusy`, not as an error;
     - an install waits up to 30 seconds for the lease instead, then lists, so it
       sees what the first check registered;
-    - the lease is renewed before each registration. A check that outlived its
-      lease stops rather than race the check that took it over.
+    - the lease is renewed right before each attempt to register, **retries
+      included** (`ShoplineAttemptGuard`, `apiClient.ts`). After a 429 the
+      client waits as long as SHOPLINE's `Retry-After` says, so renewing only
+      before each topic let a retry outlive the lease (Greptile, #250). A check
+      that lost its lease stops, with the request unsent;
+    - each attempt is abandoned after 30 seconds, so one sent just after a
+      renewal ends long before the 15-minute lease could lapse;
+    - a registration with no definite answer (a timeout, a broken connection, a
+      5xx) may still have created the subscription. The check then leaves its
+      lease to lapse rather than releasing it, so nothing lists the store again
+      for 15 minutes. Search the log for `shopline_webhook_lease_left_to_lapse`.
     - `webhookSubscriptionLease.db.test.ts` runs two checks of one store at once
       on real MySQL. Without the lease, every required topic is registered twice.
+      `webhookRegistrationAttempts.db.test.ts` runs the real client's retry: with
+      the lease checked only before the first attempt, the retry registers the
+      topic a second time.
   - **Assumed, not proven:** that SHOPLINE's `/webhooks.json` lists a
-    subscription as soon as the request registering it has answered.
+    subscription as soon as the request registering it has answered, and that
+    a request it left unanswered is acted on or dropped within 15 minutes.
 - **How to tell they are running:**
   - `/api/health` → `checks.queue.queues["shopline-daily-batch"]` and
     `["shopline-webhook-reconciler"]` each hold one `delayed` or `active` job.

@@ -43,7 +43,15 @@ vi.mock("./apiClient", async (importOriginal) => {
       await network.beforeList?.(opts.storeHandle);
       return (network.subscriptions.get(opts.storeHandle) ?? []).map(registration);
     }),
-    registerWebhook: vi.fn(async (opts: { storeHandle: string }, topic: string) => {
+    registerWebhook: vi.fn(async (
+      opts: { storeHandle: string },
+      topic: string,
+      _callbackUrl: string,
+      guard?: { beforeAttempt: () => Promise<void> },
+    ) => {
+      // As the real client does before each attempt (one attempt here; the
+      // retries are in webhookRegistrationAttempts.db.test.ts).
+      await guard?.beforeAttempt();
       await network.beforeRegister?.(opts.storeHandle, topic);
       network.registrations.push({ handle: opts.storeHandle, topic });
       network.subscriptions.set(opts.storeHandle, [...(network.subscriptions.get(opts.storeHandle) ?? []), topic]);

@@ -872,8 +872,11 @@ export async function handleShoplineWebhookReconciler(
  */
 function logStoreWebhooks(r: WebhookReconcileResult): void {
   if (r.busy) {
+    // The holder is checking the store now, or had a registration with no
+    // definite answer and is letting the lease lapse (webhookSubscriptions.ts).
     console.info(
-      `[shoplineWebhookReconciler] store=${r.storeHandle} left to another check of this store, which holds its webhook lease`,
+      `[shoplineWebhookReconciler] store=${r.storeHandle} left to another check of this store, which holds its webhook lease ` +
+        "(running now, or left to lapse after an unanswered registration)",
     );
     return;
   }
