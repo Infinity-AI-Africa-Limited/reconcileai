@@ -2335,23 +2335,37 @@ PR #68 received twice while appearing to have been reviewed. A review body
 matching `/credit limit|upgrade your plan/i` means **no review happened**; report
 that rather than treating the PR as reviewed.
 
-**Review is not approval, and a green review does not unblock a merge.** Greptile
-submits `COMMENTED`; GitHub counts only `APPROVED` toward branch protection. As
-of 2026-08-11 `origin/main` requires **1 approving review** plus the **`Tests`**
-check, with **`enforce_admins: true`** and no bypass allowances — so there is no
-break-glass path, for anyone. PRs opened with the owner's credential are authored
-by `MistaRichMan`, and GitHub forbids approving your own PR.
+**A green Greptile review now unblocks a merge by itself (observed 2026-12-04).**
+Greptile now submits `APPROVED` reviews, and GitHub counts them toward the
+approving review `main` requires. On 2026-12-04, every open PR against `main`
+that was up to date with it read `mergeable_state: clean` if Greptile had
+approved it, and `blocked` if not, even with `Tests` green. So **no human
+approval stands between a green PR and a merge.** Only the rule that the owner
+approves merges does.
 
-The practical consequence: **prepare the PR, drive CI and the review to green,
-then hand off.** Do not plan on merging. `PUT /pulls/{n}/merge` returns 405
-*"At least 1 approving review is required"*.
+- This replaces the 2026-08-11 reading. Greptile then submitted `COMMENTED`;
+  `main` required 1 approving review plus `Tests`, with `enforce_admins: true`;
+  and a merge was refused with 405 *"At least 1 approving review is required"*.
+- Not tested by merging, deliberately. `clean` is GitHub saying it would accept
+  one.
+- Every PR is authored by `MistaRichMan`, the owner's account, Claude's and
+  Manus's included, and GitHub forbids approving your own PR. So the owner
+  cannot approve these PRs himself, and requiring a human review would leave
+  them unmergeable. How to restore a structural check is the owner's decision.
 
-Re-derive these settings rather than trusting the numbers above, which change
-without notice. There is no `gh` CLI here, so borrow the credential Git already
-holds:
+The practical consequence is unchanged: **prepare the PR, drive CI and the
+review to green, then hand off.** Never merge because GitHub would allow it.
+
+Re-derive this rather than trusting the reading above, which changes without
+notice. The protection endpoint answers 403 to Claude sessions, so read the
+required checks, then each PR's state:
 
 ```bash
-tok=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | sed -n 's/^password=//p'); curl -s -H "Authorization: token $tok" https://api.github.com/repos/Infinity-AI-Africa-Limited/reconcileai/branches/main/protection
+gh api repos/Infinity-AI-Africa-Limited/reconcileai/branches/main --jq .protection
+```
+
+```bash
+gh api repos/Infinity-AI-Africa-Limited/reconcileai/pulls/248 --jq .mergeable_state
 ```
 
 ### GitHub Remotes
