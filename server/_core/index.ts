@@ -559,7 +559,9 @@ async function startServer(app: express.Express, server: Server) {
   app.post("/api/woodcore/sync", asyncHandler(async (req, res) => {
     if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { syncWoodcoreMirror, syncState } = await import("../woodcoreSync");
-    if (syncState.running) return res.status(409).json({ error: "already running", state: syncState });
+    // The state stays out of this answer: the scheduler workflow's log is public,
+    // and the state holds per-table row counts and error text. GET below has it.
+    if (syncState.running) return res.status(409).json({ error: "already running" });
     runBackgroundWork(() => syncWoodcoreMirror().catch((e) => console.error("[woodcoreSync] trigger error:", loggableError(e))));
     res.status(202).json({ started: true });
   }));
