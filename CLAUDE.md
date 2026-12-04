@@ -649,11 +649,66 @@ HTTP layer has already acked 200, so SHOPLINE's 5-second budget is untouched.
 The scheduled handlers remain as the **safety net** for missed or dropped
 deliveries (SHOPLINE explicitly does not guarantee webhook delivery):
 
-| Handler | Interval | Purpose |
-|---|---|---|
-| 15-minute polling | Every 15 min | Catch-up from each store's watermark to now, walking a long gap forward a day per step |
-| Daily batch sync | Once daily | Re-read of the last 24h for every active store. **Not** an outage catch-up |
-| Webhook subscription reconciler | Every 6 hours | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
+| Handler | Interval | Run by | Purpose |
+|---|---|---|---|
+| 15-minute poll | Every 15 min | **The server** (`pollSchedule.ts`); the workflow is the secondary trigger | Catch-up from each store's watermark to now, walking a long gap forward a day per step. Also replays stalled webhook deliveries |
+| Daily batch sync | Once daily | The workflow only | Re-read of the last 24h for every active store. **Not** an outage catch-up |
+| Webhook subscription reconciler | Every 6 hours | The workflow only | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
+
+**The server runs the poll itself (since December 2026).** GitHub's scheduler
+is best-effort. From 2026-11-20 to 2026-12-04 it ran the 15-minute poll one to
+four times a day against 96 scheduled, and once a day on 2–4 December. So a
+missed webhook could wait most of a day.
+
+- **With Redis, it runs once per interval across every instance.** The poll is
+  one delayed job on the `shopline-poll` queue, under one coalescing key.
+  - Each run books the next for 15 minutes after it ends, before it polls and
+    again when it is done. BullMQ creates the booked run however the current one
+    ends: completed, failed, or failed after stalling.
+  - Each instance asks for a poll a minute or two after boot, then every 5
+    minutes. The request is absorbed while a poll is booked, and restarts a lost
+    chain. The end-of-run booking stops a request made mid-run from shortening
+    the interval.
+- **Without Redis, each process runs it on a timer.** That deployment is one
+  instance. The in-process queue is not used: a booking held there would leave
+  it never empty, and an unfinished in-process queue refuses to close, which
+  would mark every clean shutdown incomplete.
+- **Only the deployed production service runs it** (`deployedProductionService`,
+  §12). A laptop's dev server and a Railway PR or staging environment can hold
+  production's database URL and the SHOPLINE keys. Gated on the keys alone,
+  they would poll production's stores from unmerged code. Anywhere else the log
+  says `[shopline-poll] not started:` and why.
+- **Two polls at once are safe, which is why the workflow stays as a second
+  trigger.** Each step ingests and reconciles under the store's row lock, and the
+  watermark only moves forward. `pollOverlap.db.test.ts` runs two walks of one
+  store together on real MySQL. With the ingest lock removed, every round
+  records duplicates.
+- **How to tell it is running:**
+  - `/api/health` → `checks.queue.queues["shopline-poll"].counts` holds one
+    `delayed` or `active` job between polls. None means the chain is lost until
+    an instance's next request restarts it.
+  - The server log has one line per poll, whoever started it:
+    `[shoplineSyncCycle] trigger=server`, or `trigger=workflow`.
+  - `[shopline-poll] started by a boot request` (or `watchdog`) means no poll was
+    booked and the chain had to be started.
+- **Two limits, by design:**
+  - While Redis is down no job runs, so neither this poll nor the realtime syncs
+    do. The workflow still calls the poll directly.
+  - A poll that never finishes holds the chain until it does. It is not cut off:
+    an abandoned poll keeps its database connections, and the polls after it
+    would wait on the same locks and pile up.
+- **What is proven, and what is not:**
+  - The chain is proven against a real Redis, with two instances on one queue
+    (`server/shoplinePoll.redis.test.ts`), but only locally. CI has no Redis, so
+    every `*.redis.test.ts` is skipped there.
+  - Not proven: the chain on production's Redis. Check `/api/health` and the log
+    lines above after it deploys.
+- **The daily batch and the reconciler still run only from the workflow.**
+  Neither is ready for a second trigger:
+  - Two daily batches would each email the owner about open GDPR requests.
+    `reportOpenShoplineGdprRequests` has no once-a-day guard.
+  - Two reconcilers at once could both register a missing topic. It lists, then
+    registers, with no lock.
 
 **Where each run's results are (since December 2026).** `origin` is public, so
 anyone signed in to GitHub can read the scheduler workflows' logs for 90 days.
@@ -2142,6 +2197,21 @@ delivery are queued with retry-safe artifact reset and a boot sweep for orphaned
 The BullMQ path activates the moment `REDIS_URL` is provisioned, with no code change.
 **Production has it (confirmed 2026-10-06; `/api/health` → `durability: "confirmed"`).** Keep
 it: the Shopify connector requires it (§10), and so does running more than one instance.
+
+**A timer that acts on production data by itself runs only in the deployed
+production service.** Gate it with `deployedProductionService`
+(`server/deployedService.ts`): `NODE_ENV` and `RAILWAY_ENVIRONMENT_NAME` both
+`production`, never under test or on premise, no override. Credentials prove
+nothing about where a process runs: a laptop's `.env` holds production's, and a
+Railway PR or staging environment copies them.
+
+- Gated: the demo timeline roll and the SHOPLINE poll (§2B.7).
+- **Not yet gated (December 2026):** the Shopify order backstop and the Shopify
+  privacy recovery loop. They are gated on credentials or nothing.
+  - The BullMQ workers would take production's jobs in any environment that
+    shares production's Redis.
+- Moving production off Railway's `production` environment turns every gated
+  timer off. Each logs why it did not start.
 
 ---
 

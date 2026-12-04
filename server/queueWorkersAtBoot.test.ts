@@ -89,6 +89,9 @@ describe("when the server boots", () => {
   it.each([
     ['import("../webhookDelivery")', ".then((m) => m.startWebhookDeliveryWorker())"],
     ['import("../connectors/shopify/syncQueue")', ".then((m) => m.startShopifyManualSyncWorker())"],
+    // Not a worker for retained work only: without it, no poll runs between the
+    // scheduler workflow's calls (server/connectors/shopline/pollSchedule.ts).
+    ['import("../connectors/shopline/pollSchedule")', ".then((p) => { p.startShoplinePollSchedule(); })"],
   ])("should start the worker behind %s", (module, call) => {
     const at = boot.indexOf(call);
     expect(at).toBeGreaterThan(-1);

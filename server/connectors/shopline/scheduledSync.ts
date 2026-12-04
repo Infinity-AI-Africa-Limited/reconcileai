@@ -10,6 +10,11 @@
  *
  * All handlers follow the existing syncAuthorized(req) pattern.
  *
+ * The poll itself is `runShoplinePoll`. The server runs it every 15 minutes on
+ * its own schedule (pollSchedule.ts); the first handler runs the same poll when
+ * the scheduler workflow calls, which is now the secondary trigger, and the way
+ * an operator dispatches a catch-up.
+ *
  * What they answer, and where the detail goes. Their caller is the scheduler
  * workflow (.github/workflows/shopline-sync.yml), and `origin` is a public
  * repository: anyone signed in to GitHub can read its Actions logs for 90 days.
@@ -76,7 +81,7 @@ function storesWithUndatedRows(reports: SyncReport[]): number {
   return reports.filter((r) => (r.undatedRowsSkipped ?? 0) > 0).length;
 }
 
-interface StoreRow {
+export interface StoreRow {
   id: number;
   organizationId: number;
   storeHandle: string;
@@ -191,7 +196,7 @@ export function catchUpStep(syncedThroughAt: Date | null, now: Date): { from: Da
   return { from: new Date(start), to: new Date(Math.min(start + CATCH_UP_STEP_MS, now.getTime())) };
 }
 
-interface StoreCatchUp {
+export interface StoreCatchUp {
   /** The whole walk as one report: first step's start to last step's end, counts summed. */
   report: SyncReport;
   steps: number;
@@ -210,8 +215,13 @@ interface StoreCatchUp {
  * Consecutive steps overlap by the seam, exactly as consecutive polls always
  * have. A pair split across a step boundary is therefore treated no differently
  * from one split across two polls.
+ *
+ * Two walks of one store may run at once: the server's poll beside a
+ * workflow-triggered one, or on two instances. Each step's ingest and
+ * reconciliation take the store's row lock, and the watermark only moves
+ * forward, so the second walk records nothing twice (pollOverlap.db.test.ts).
  */
-async function catchUpStore(store: StoreRow, now: Date, pollStartedAt: number): Promise<StoreCatchUp> {
+export async function catchUpStore(store: StoreRow, now: Date, pollStartedAt: number): Promise<StoreCatchUp> {
   let watermark = store.syncedThroughAt;
   const steps: SyncReport[] = [];
   for (;;) {
@@ -354,8 +364,120 @@ export function parseCatchUpFrom(
   return { ok: true, value };
 }
 
-export async function handleShoplineSyncCycle(req: Request, res: Response): Promise<void> {
+/**
+ * Who started a poll: the server's own 15-minute schedule (pollSchedule.ts), or
+ * the scheduler workflow calling /api/scheduled/shoplineSyncCycle.
+ */
+export type ShoplinePollTrigger = "server" | "workflow";
+
+/** What one poll did, in counts of stores only (see the header). */
+export interface ShoplinePollResult {
+  /** There was no active store, so nothing was walked. */
+  noActiveStores: boolean;
+  storesProcessed: number;
+  successCount: number;
+  failCount: number;
+  /** Stores whose walk reached now. One still behind resumes on the next poll. */
+  caughtUpCount: number;
+  /** Stores whose sync skipped rows it could not date: a success, but partial. */
+  storesWithUndatedRows: number;
+  catchUpRewind: CatchUpRewind | null;
+  durationMs: number;
+}
+
+/**
+ * One poll: replay stalled webhook deliveries, apply an operator's catch-up
+ * instruction if there is one, then walk every active store from its watermark
+ * to now.
+ *
+ * A store's failure is counted, never thrown. It throws only when the poll as a
+ * whole cannot run (the database is unavailable, or a catch-up instruction
+ * could not be applied).
+ */
+export async function runShoplinePoll(options: {
+  trigger: ShoplinePollTrigger;
+  /** An operator's instruction to re-read every active store from this instant (`rewindCatchUp`). */
+  catchUpFrom?: Date | null;
+}): Promise<ShoplinePollResult> {
   const startedAt = Date.now();
+  // Drain any webhook the receiver admitted but never finished, BEFORE the
+  // polling pass. The receiver stores a delivery then acknowledges, so a
+  // process restart between the two leaves the row `pending` and a throw
+  // leaves it `failed` — and SHOPLINE will not redeliver after a 2xx, so this
+  // is the only thing that comes back for them.
+  //
+  // Deliberately inside the poll rather than on its own schedule: a recovery
+  // path gated on someone remembering to configure a cron is a recovery path
+  // that is not there.
+  //
+  // Its counts are logged, not returned: they count one store's deliveries
+  // as readily as many (see the header).
+  const replayDb = await getDb();
+  if (replayDb) {
+    try {
+      const replay = await replayStalledWebhookEvents(replayDb);
+      if (replay.examined > 0) {
+        console.log(
+          `[shoplineSyncCycle] webhook replay: examined=${replay.examined} processed=${replay.processed} failed=${replay.failed} dlq=${replay.movedToDlq}`,
+        );
+      }
+    } catch (err) {
+      // Recovery failing must not take the polling pass down with it.
+      console.error("[shoplineSyncCycle] webhook replay failed:", loggableError(err));
+    }
+  }
+
+  // An operator pointing the poll back at an earlier instant. This is the
+  // recovery for a gap that older code wrote past (rewindCatchUp). Done here,
+  // before the stores are read, so this very poll starts walking from there.
+  let rewind: CatchUpRewind | null = null;
+  if (options.catchUpFrom) {
+    const db = await getDb();
+    if (!db) throw new Error("Database unavailable — catchUpFrom was not applied");
+    const storesRewound = await rewindCatchUp(db, options.catchUpFrom);
+    rewind = { to: options.catchUpFrom.toISOString(), storesRewound };
+    console.warn(
+      `[shoplineSyncCycle] catch-up rewound to ${rewind.to} for ${storesRewound} store(s) on an operator's instruction`,
+    );
+  }
+
+  const stores = await getActiveStores();
+  const now = new Date();
+  const walks: StoreCatchUp[] = [];
+  for (const store of stores) {
+    // Each store catches up from its own watermark.
+    walks.push(await catchUpStore(store, now, startedAt));
+  }
+  const reports = walks.map((w) => w.report);
+
+  const successCount = reports.filter((r) => r.success).length;
+  const failCount = reports.filter((r) => !r.success).length;
+  const caughtUpCount = walks.filter((w) => w.caughtUp).length;
+  const undatedStores = storesWithUndatedRows(reports);
+
+  // Per store, here and nowhere else (see the header). An operator's catch-up
+  // run logs every store.
+  for (const walk of walks) logStoreWalk(walk, rewind !== null);
+  // One line per poll, whoever started it, so a poll that has stopped running
+  // shows as a gap in these lines.
+  console.log(
+    `[shoplineSyncCycle] trigger=${options.trigger} ${successCount}/${stores.length} store(s) OK, ${caughtUpCount} caught up, ` +
+      `${failCount} failed, ${undatedStores} skipped undated rows, ${Date.now() - startedAt}ms`,
+  );
+
+  return {
+    noActiveStores: stores.length === 0,
+    storesProcessed: stores.length,
+    successCount,
+    failCount,
+    caughtUpCount,
+    storesWithUndatedRows: undatedStores,
+    catchUpRewind: rewind,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+export async function handleShoplineSyncCycle(req: Request, res: Response): Promise<void> {
   // Refused before anything runs, so a typo is an error the operator sees rather
   // than a poll that quietly did something else.
   const catchUpFrom = parseCatchUpFrom(req.query?.catchUpFrom, new Date());
@@ -364,86 +486,23 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
     return;
   }
   try {
-    // Drain any webhook the receiver admitted but never finished, BEFORE the
-    // polling pass. The receiver stores a delivery then acknowledges, so a
-    // process restart between the two leaves the row `pending` and a throw
-    // leaves it `failed` — and SHOPLINE will not redeliver after a 2xx, so this
-    // is the only thing that comes back for them.
-    //
-    // Deliberately inside the existing 15-minute cycle rather than on its own
-    // schedule: a recovery path gated on someone remembering to configure a
-    // cron is a recovery path that is not there.
-    //
-    // Its counts are logged, not returned: they count one store's deliveries
-    // as readily as many (see the header).
-    const replayDb = await getDb();
-    if (replayDb) {
-      try {
-        const replay = await replayStalledWebhookEvents(replayDb);
-        if (replay.examined > 0) {
-          console.log(
-            `[shoplineSyncCycle] webhook replay: examined=${replay.examined} processed=${replay.processed} failed=${replay.failed} dlq=${replay.movedToDlq}`,
-          );
-        }
-      } catch (err) {
-        // Recovery failing must not take the polling pass down with it.
-        console.error("[shoplineSyncCycle] webhook replay failed:", loggableError(err));
-      }
-    }
-
-    // An operator pointing the poll back at an earlier instant. This is the
-    // recovery for a gap that older code wrote past (rewindCatchUp). Done here,
-    // before the stores are read, so this very poll starts walking from there.
-    let rewind: CatchUpRewind | null = null;
-    if (catchUpFrom.value) {
-      const db = await getDb();
-      if (!db) throw new Error("Database unavailable — catchUpFrom was not applied");
-      const storesRewound = await rewindCatchUp(db, catchUpFrom.value);
-      rewind = { to: catchUpFrom.value.toISOString(), storesRewound };
-      console.warn(
-        `[shoplineSyncCycle] catch-up rewound to ${rewind.to} for ${storesRewound} store(s) on an operator's instruction`,
-      );
-    }
-
-    const stores = await getActiveStores();
-    if (stores.length === 0) {
-      res.json({ ok: true, skipped: "no_active_stores", catchUpRewind: rewind, durationMs: Date.now() - startedAt });
+    const poll = await runShoplinePoll({ trigger: "workflow", catchUpFrom: catchUpFrom.value });
+    if (poll.noActiveStores) {
+      res.json({ ok: true, skipped: "no_active_stores", catchUpRewind: poll.catchUpRewind, durationMs: poll.durationMs });
       return;
     }
-
-    const now = new Date();
-    const walks: StoreCatchUp[] = [];
-    for (const store of stores) {
-      // Each store catches up from its own watermark.
-      walks.push(await catchUpStore(store, now, startedAt));
-    }
-    const reports = walks.map((w) => w.report);
-
-    const successCount = reports.filter((r) => r.success).length;
-    const failCount = reports.filter((r) => !r.success).length;
-    const caughtUpCount = walks.filter((w) => w.caughtUp).length;
-    const undatedStores = storesWithUndatedRows(reports);
-
-    // Per store, here and nowhere else (see the header). An operator's catch-up
-    // run logs every store.
-    for (const walk of walks) logStoreWalk(walk, rewind !== null);
-    console.log(
-      `[shoplineSyncCycle] ${successCount}/${stores.length} store(s) OK, ${caughtUpCount} caught up, ` +
-        `${failCount} failed, ${undatedStores} skipped undated rows, ${Date.now() - startedAt}ms`,
-    );
-
     const answer: ScheduledResponse<"shoplineSyncCycle"> = {
       ok: true,
-      storesProcessed: stores.length,
-      successCount,
-      failCount,
+      storesProcessed: poll.storesProcessed,
+      successCount: poll.successCount,
+      failCount: poll.failCount,
       // A store still behind after a successful walk resumes on the next poll.
-      caughtUpCount,
+      caughtUpCount: poll.caughtUpCount,
       // A sync that skipped rows it could not date succeeds, but is partial.
       // Which stores, and how many rows, is in the log.
-      storesWithUndatedRows: undatedStores,
-      catchUpRewind: rewind,
-      durationMs: Date.now() - startedAt,
+      storesWithUndatedRows: poll.storesWithUndatedRows,
+      catchUpRewind: poll.catchUpRewind,
+      durationMs: poll.durationMs,
     };
     res.json(answer);
   } catch (err) {
