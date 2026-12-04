@@ -86,7 +86,7 @@ vi.mock("./webhookHandler", () => ({
     skipped: 0,
   })),
 }));
-vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequests: vi.fn() }));
+vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequestsOncePerDay: vi.fn() }));
 vi.mock("./tokenStore", () => ({
   getValidToken: vi.fn(async (_db: unknown, slStoreId: number) => (state.tokenless.has(slStoreId) ? null : "token")),
 }));

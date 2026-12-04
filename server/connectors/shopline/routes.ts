@@ -30,8 +30,9 @@ import { verifyOAuthSignature, verifyWebhookHmac } from "./signature";
 import { onboardShoplineMerchant } from "./onboarding";
 import { admitWebhook, processAdmittedWebhook } from "./webhookHandler";
 import { processGdprRequest, verifyGdprSignature, type GdprKind } from "./gdpr";
-import { fetchStoreMetadata, registerWebhook as apiRegisterWebhook } from "./apiClient";
+import { fetchStoreMetadata } from "./apiClient";
 import type { ShoplineApiOptions } from "./apiClient";
+import { ensureShoplineWebhooks } from "./webhookSubscriptions";
 import { loggableError } from "../../dbErrors";
 
 /**
@@ -268,7 +269,7 @@ export function createShoplineRouter(): Router {
       });
 
       // Register webhooks for this store (fire-and-forget)
-      runBackgroundWork(() => registerWebhooksForStore(apiOpts).catch((err: unknown) => {
+      runBackgroundWork(() => registerWebhooksForStore(result.slStoreId, apiOpts).catch((err: unknown) => {
         console.error("[shopline-callback] Webhook registration failed:", loggableError(err));
       }));
 
@@ -436,11 +437,23 @@ export function createShoplineRouter(): Router {
 }
 
 // ─── Helper: Register webhooks for a newly installed store ──────────────────
-async function registerWebhooksForStore(
-  opts: ShoplineApiOptions,
-): Promise<void> {
-  const { SHOPLINE_WEBHOOK_TOPICS, SHOPLINE_BILLING_WEBHOOK_TOPICS } = await import("../../../shared/shoplineConstants");
+/**
+ * How long an install waits for a webhook check of the same store already in
+ * progress (the reconciler's) before leaving the store to it.
+ */
+const INSTALL_WEBHOOK_LEASE_WAIT_MS = 30_000;
 
+/**
+ * Subscribe a newly installed store to every required topic, under the store's
+ * webhook lease (webhookSubscriptions.ts). The reconciler may be checking the
+ * same store at that moment: without the lease, both could register a topic
+ * the store lacks.
+ *
+ * It lists first and registers only what is missing, so a reinstall that kept
+ * its subscriptions adds none. Until December 2026 it registered every topic
+ * without looking.
+ */
+async function registerWebhooksForStore(slStoreId: number, opts: ShoplineApiOptions): Promise<void> {
   // Build the webhook callback URL
   // In production this should be the public domain; for now use the app's configured URL
   const appUrl = process.env.APP_URL || process.env.VITE_APP_URL || "";
@@ -448,18 +461,34 @@ async function registerWebhooksForStore(
     console.warn("[shopline-webhooks] APP_URL not set — skipping webhook registration");
     return;
   }
+  const { getDb } = await import("../../db");
+  const db = await getDb();
+  if (!db) {
+    console.warn("[shopline-webhooks] database unavailable — skipping webhook registration; the reconciler registers what is missing");
+    return;
+  }
 
-  const callbackUrl = `${appUrl}/api/webhooks/shopline`;
-
-  // Subscription lifecycle topics are required to keep native SHOPLINE billing
-  // aligned with merchant access. They use the same documented webhook
-  // subscription API and callback contract as store reconciliation topics.
-  const topics = [...SHOPLINE_WEBHOOK_TOPICS, ...SHOPLINE_BILLING_WEBHOOK_TOPICS];
-  for (const topic of topics) {
-    try {
-      await apiRegisterWebhook(opts, topic, callbackUrl);
-    } catch (err) {
-      console.error(`[shopline-webhooks] Failed to register ${topic}:`, loggableError(err));
-    }
+  const check = await ensureShoplineWebhooks(db, {
+    slStoreId,
+    api: opts,
+    callbackUrl: `${appUrl}/api/webhooks/shopline`,
+    waitMs: INSTALL_WEBHOOK_LEASE_WAIT_MS,
+  });
+  if (check.status === "busy") {
+    console.warn("[shopline-webhooks] another check of this store holds its webhook lease; it registers what is missing", {
+      code: "shopline_webhooks_install_left_to_reconciler",
+      slStoreId,
+    });
+    return;
+  }
+  // Each entry is already summarised (errorSummary), never an error's raw text.
+  // The reconciler registers whatever this left missing.
+  if (check.errors.length > 0) {
+    console.error("[shopline-webhooks] install left topics unregistered; the reconciler retries them", {
+      code: "shopline_webhooks_install_incomplete",
+      slStoreId,
+      registered: check.registered.length,
+      failures: check.errors,
+    });
   }
 }

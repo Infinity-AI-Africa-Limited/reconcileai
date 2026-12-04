@@ -11,7 +11,7 @@ import { scriptedDb } from "../shopify/scriptedDb.testkit";
 
 const state = vi.hoisted(() => ({ db: null as unknown, report: vi.fn(), runSyncCycle: vi.fn() }));
 vi.mock("../../db", () => ({ getDb: async () => state.db }));
-vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequests: state.report }));
+vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequestsOncePerDay: state.report }));
 vi.mock("./syncOrchestrator", () => ({ runSyncCycle: state.runSyncCycle }));
 vi.mock("./apiClient", () => ({ listWebhooks: vi.fn(), registerWebhook: vi.fn() }));
 vi.mock("./tokenStore", () => ({ getValidToken: vi.fn() }));

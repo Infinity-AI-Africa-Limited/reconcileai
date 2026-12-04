@@ -10,10 +10,19 @@
  *
  * All handlers follow the existing syncAuthorized(req) pattern.
  *
- * The poll itself is `runShoplinePoll`. The server runs it every 15 minutes on
- * its own schedule (pollSchedule.ts); the first handler runs the same poll when
- * the scheduler workflow calls, which is now the secondary trigger, and the way
- * an operator dispatches a catch-up.
+ * Each handler's work is a function the server also runs on its own schedule,
+ * since December 2026: `runShoplinePoll` every 15 minutes (pollSchedule.ts),
+ * `runShoplineDailyBatch` daily at 02:20 UTC (dailyBatchSchedule.ts), and
+ * `runShoplineWebhookReconciler` every 6 hours from 01:40 UTC
+ * (webhookReconcilerSchedule.ts). The handlers run the same work when the
+ * scheduler workflow calls, which is now the secondary trigger, and the way an
+ * operator dispatches a run (a catch-up, for the poll).
+ *
+ * Each is safe to run twice at once, because the server and the workflow can:
+ * - the poll and the batch sync each store under its row lock;
+ * - the batch's GDPR reminder goes out at most once per UTC day;
+ * - the reconciler checks each store under the store's webhook lease, and a
+ *   store another check holds is left to it, counted in `storesBusy`.
  *
  * What they answer, and where the detail goes. Their caller is the scheduler
  * workflow (.github/workflows/shopline-sync.yml), and `origin` is a public
@@ -43,16 +52,13 @@ import { eq, and } from "drizzle-orm";
 import { getDb } from "../../db";
 import { slConnectorStores } from "../../../drizzle/connector_schema";
 import { rewindCatchUp, runSyncCycle, SHOPLINE_BACKFILL_DAYS, type SyncReport } from "./syncOrchestrator";
-import { listWebhooks, registerWebhook, type ShoplineApiOptions } from "./apiClient";
+import { listWebhooks, type ShoplineApiOptions, type ShoplineWebhookRegistration } from "./apiClient";
 import { getValidToken } from "./tokenStore";
 import { replayStalledWebhookEvents } from "./webhookHandler";
-import { reportOpenShoplineGdprRequests } from "./gdprDeadlines";
+import { reportOpenShoplineGdprRequestsOncePerDay } from "./gdprDeadlines";
 import type { CatchUpRewind, ScheduledResponse } from "./scheduledResponses";
-import {
-  SHOPLINE_API_VERSION,
-  SHOPLINE_BILLING_WEBHOOK_TOPICS,
-  SHOPLINE_WEBHOOK_TOPICS,
-} from "../../../shared/shoplineConstants";
+import { ensureShoplineWebhooks, SHOPLINE_REQUIRED_WEBHOOK_TOPICS } from "./webhookSubscriptions";
+import { SHOPLINE_API_VERSION } from "../../../shared/shoplineConstants";
 import { ENV } from "../../_core/env";
 import { loggableError } from "../../dbErrors";
 import { stackFrames, errorSummary, isDatabaseError } from "../../errorText";
@@ -365,10 +371,12 @@ export function parseCatchUpFrom(
 }
 
 /**
- * Who started a poll: the server's own 15-minute schedule (pollSchedule.ts), or
- * the scheduler workflow calling /api/scheduled/shoplineSyncCycle.
+ * Who started a scheduled run: the server's own schedule (pollSchedule.ts,
+ * dailyBatchSchedule.ts, webhookReconcilerSchedule.ts), or the scheduler
+ * workflow calling /api/scheduled/*. Each run's summary line in the server log
+ * names it.
  */
-export type ShoplinePollTrigger = "server" | "workflow";
+export type ShoplineScheduledTrigger = "server" | "workflow";
 
 /** What one poll did, in counts of stores only (see the header). */
 export interface ShoplinePollResult {
@@ -395,7 +403,7 @@ export interface ShoplinePollResult {
  * could not be applied).
  */
 export async function runShoplinePoll(options: {
-  trigger: ShoplinePollTrigger;
+  trigger: ShoplineScheduledTrigger;
   /** An operator's instruction to re-read every active store from this instant (`rewindCatchUp`). */
   catchUpFrom?: Date | null;
 }): Promise<ShoplinePollResult> {
@@ -513,6 +521,18 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
 
 // ─── 2. Daily Batch Sync (full 24h window) ──────────────────────────────────
 
+/** What one daily batch did, in counts of stores only (see the header). */
+export interface ShoplineDailyBatchResult {
+  /** There was no active store, so nothing was re-read. */
+  noActiveStores: boolean;
+  storesProcessed: number;
+  successCount: number;
+  failCount: number;
+  /** Stores whose sync skipped rows it could not date: a success, but partial. */
+  storesWithUndatedRows: number;
+  durationMs: number;
+}
+
 /**
  * Re-read the last 24 hours for every store. This picks up records SHOPLINE
  * changed after the poll first read them.
@@ -521,76 +541,100 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
  * and nothing older. Behind a gap it also leaves the watermark where it is
  * (`recordSyncOutcome`), so it can no longer hide the gap from the poll that
  * walks it.
+ *
+ * Two batches at once are safe, which is why the server and the workflow can
+ * both run it:
+ * - each store's sync ingests and reconciles under the store's row lock, as the
+ *   poll's steps do (pollOverlap.db.test.ts);
+ * - the GDPR reminder it sends goes out at most once per UTC day, whoever sends
+ *   it (gdprDeadlines.ts).
+ *
+ * A store's failure is counted, never thrown. It throws only when the stores
+ * cannot be read.
  */
-export async function handleShoplineDailyBatch(_req: Request, res: Response): Promise<void> {
+export async function runShoplineDailyBatch(options: { trigger: ShoplineScheduledTrigger }): Promise<ShoplineDailyBatchResult> {
   const startedAt = Date.now();
   // Open GDPR requests are re-reported every day until they are met. First, and
   // whatever the stores' state: a shop/redact arrives after its store is
   // uninstalled, so a batch with no active store is exactly when one is open.
-  // Background work: logged and emailed, never put in this response, which
-  // holds store counts only (see the header).
-  reportOpenShoplineGdprRequests();
+  // Background work: logged and emailed, never put in a response, which holds
+  // store counts only (see the header).
+  reportOpenShoplineGdprRequestsOncePerDay();
+
+  const stores = await getActiveStores();
+  const reports: SyncReport[] = [];
+  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const now = new Date();
+
+  for (const store of stores) {
+    try {
+      const report = await runSyncCycle({
+        organizationId: store.organizationId,
+        slStoreId: store.id,
+        from: twentyFourHoursAgo,
+        to: now,
+        triggeredBy: 0,
+      });
+      // runSyncCycle records the outcome on the store row itself.
+      reports.push(report);
+    } catch (err) {
+      reports.push({
+        success: false,
+        organizationId: store.organizationId,
+        storeHandle: store.storeHandle,
+        window: { from: twentyFourHoursAgo, to: now },
+        ordersIngested: 0,
+        paymentsIngested: 0,
+        payoutsIngested: 0,
+        totalPersisted: 0,
+        matchedCount: 0,
+        exceptionCount: 0,
+        durationMs: Date.now() - startedAt,
+        error: errorSummary(err),
+      });
+    }
+  }
+
+  const successCount = reports.filter((r) => r.success).length;
+  const failCount = reports.filter((r) => !r.success).length;
+  const totalReconciled = reports.reduce((sum, r) => sum + r.matchedCount, 0);
+  const totalExceptions = reports.reduce((sum, r) => sum + r.exceptionCount, 0);
+
+  // Per store, here and nowhere else (see the header). Until December 2026 a
+  // store's failure was reported only in the response, so nothing in the
+  // server log said which store failed or why.
+  for (const report of reports) logStoreBatch(report);
+  // One line per batch, whoever started it, so a batch that has stopped
+  // running shows as a gap in these lines.
+  console.log(
+    `[shoplineDailyBatch] trigger=${options.trigger} ${successCount}/${stores.length} store(s) OK, ` +
+      `${totalReconciled} matched, ${totalExceptions} exceptions, ${Date.now() - startedAt}ms`,
+  );
+
+  return {
+    noActiveStores: stores.length === 0,
+    storesProcessed: stores.length,
+    successCount,
+    failCount,
+    storesWithUndatedRows: storesWithUndatedRows(reports),
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+export async function handleShoplineDailyBatch(_req: Request, res: Response): Promise<void> {
   try {
-    const stores = await getActiveStores();
-    if (stores.length === 0) {
-      res.json({ ok: true, skipped: "no_active_stores", durationMs: Date.now() - startedAt });
+    const batch = await runShoplineDailyBatch({ trigger: "workflow" });
+    if (batch.noActiveStores) {
+      res.json({ ok: true, skipped: "no_active_stores", durationMs: batch.durationMs });
       return;
     }
-
-    const reports: SyncReport[] = [];
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const now = new Date();
-
-    for (const store of stores) {
-      try {
-        const report = await runSyncCycle({
-          organizationId: store.organizationId,
-          slStoreId: store.id,
-          from: twentyFourHoursAgo,
-          to: now,
-          triggeredBy: 0,
-        });
-        // runSyncCycle records the outcome on the store row itself.
-        reports.push(report);
-      } catch (err) {
-        reports.push({
-          success: false,
-          organizationId: store.organizationId,
-          storeHandle: store.storeHandle,
-          window: { from: twentyFourHoursAgo, to: now },
-          ordersIngested: 0,
-          paymentsIngested: 0,
-          payoutsIngested: 0,
-          totalPersisted: 0,
-          matchedCount: 0,
-          exceptionCount: 0,
-          durationMs: Date.now() - startedAt,
-          error: errorSummary(err),
-        });
-      }
-    }
-
-    const successCount = reports.filter((r) => r.success).length;
-    const failCount = reports.filter((r) => !r.success).length;
-    const totalReconciled = reports.reduce((sum, r) => sum + r.matchedCount, 0);
-    const totalExceptions = reports.reduce((sum, r) => sum + r.exceptionCount, 0);
-
-    // Per store, here and nowhere else (see the header). Until December 2026 a
-    // store's failure was reported only in the response, so nothing in the
-    // server log said which store failed or why.
-    for (const report of reports) logStoreBatch(report);
-    console.log(
-      `[shoplineDailyBatch] Completed: ${successCount}/${stores.length} stores OK, ` +
-        `${totalReconciled} matched, ${totalExceptions} exceptions, ${Date.now() - startedAt}ms`,
-    );
-
     const answer: ScheduledResponse<"shoplineDailyBatch"> = {
       ok: true,
-      storesProcessed: stores.length,
-      successCount,
-      failCount,
-      storesWithUndatedRows: storesWithUndatedRows(reports),
-      durationMs: Date.now() - startedAt,
+      storesProcessed: batch.storesProcessed,
+      successCount: batch.successCount,
+      failCount: batch.failCount,
+      storesWithUndatedRows: batch.storesWithUndatedRows,
+      durationMs: batch.durationMs,
     };
     res.json(answer);
   } catch (err) {
@@ -612,6 +656,12 @@ function logStoreBatch(r: SyncReport): void {
 
 interface WebhookReconcileResult {
   storeHandle: string;
+  /**
+   * Another check of this store held its lease (webhookSubscriptions.ts), so
+   * this run left the store to it. Not an error: that check lists and
+   * registers in this one's place.
+   */
+  busy: boolean;
   existingCount: number;
   /**
    * Each subscription `/webhooks.json` listed: its topic, and the API version
@@ -634,127 +684,180 @@ interface WebhookReconcileResult {
   errors: string[];
 }
 
+/** What one reconciler run did, in counts of stores and subscriptions only (see the header). */
+export interface ShoplineWebhookReconcilerResult {
+  /** There was no active store, so nothing was checked. */
+  noActiveStores: boolean;
+  storesChecked: number;
+  /** Stores another check held at the time, so this run left them to it. */
+  storesBusy: number;
+  storesWithErrors: number;
+  totalMissing: number;
+  totalRegistered: number;
+  totalErrors: number;
+  subscriptionsListed: number;
+  /** Listed at a version other than SHOPLINE_API_VERSION, so created somewhere else. */
+  subscriptionsNotPinned: number;
+  durationMs: number;
+}
+
+/**
+ * Check every active store's webhook subscriptions, and register each required
+ * topic missing from them (webhookSubscriptions.ts).
+ *
+ * Two runs at once are safe, which is why the server and the workflow can both
+ * run it: each store is checked under that store's lease, so a second run
+ * leaves a store another is checking (`storesBusy`) instead of registering its
+ * missing topics a second time (webhookSubscriptionLease.db.test.ts).
+ *
+ * `callbackBase` is the app's public origin; the subscriptions deliver to
+ * `<callbackBase>/api/webhooks/shopline`. Without one nothing is registered:
+ * every store is listed, and each missing topic is reported as an error.
+ *
+ * A store's failure is counted, never thrown. It throws only when the database
+ * is unavailable or the stores cannot be read.
+ */
+export async function runShoplineWebhookReconciler(options: {
+  trigger: ShoplineScheduledTrigger;
+  callbackBase: string;
+}): Promise<ShoplineWebhookReconcilerResult> {
+  const startedAt = Date.now();
+  const db = await getDb();
+  if (!db) throw new Error("Database unavailable");
+
+  const stores = await getActiveStores();
+  const webhookCallbackUrl = `${options.callbackBase}/api/webhooks/shopline`;
+  const results: WebhookReconcileResult[] = [];
+
+  for (const store of stores) {
+    const result: WebhookReconcileResult = {
+      storeHandle: store.storeHandle,
+      busy: false,
+      existingCount: 0,
+      subscriptions: [],
+      apiVersions: {},
+      missingTopics: [],
+      registeredCount: 0,
+      errors: [],
+    };
+
+    try {
+      // Get a valid token for this store
+      const accessToken = await getValidToken(
+        db,
+        store.id,
+        store.organizationId,
+        store.storeHandle,
+      );
+      if (!accessToken) {
+        result.errors.push("No valid token — cannot check webhooks");
+        results.push(result);
+        continue;
+      }
+      const api: ShoplineApiOptions = { storeHandle: store.storeHandle, accessToken };
+
+      if (!options.callbackBase) {
+        // No address to register at. List only, so the inventory is still logged.
+        const existing = await listWebhooks(api);
+        recordListed(result, existing);
+        result.missingTopics = SHOPLINE_REQUIRED_WEBHOOK_TOPICS.filter((t) => !existing.some((w) => w.topic === t));
+        if (result.missingTopics.length > 0) {
+          result.errors.push("APP_URL is not configured, so no missing topic was registered");
+        }
+      } else {
+        const check = await ensureShoplineWebhooks(db, {
+          slStoreId: store.id,
+          api,
+          callbackUrl: webhookCallbackUrl,
+        });
+        if (check.status === "busy") {
+          result.busy = true;
+        } else {
+          recordListed(result, check.existing);
+          result.missingTopics = check.missing;
+          result.registeredCount = check.registered.length;
+          result.errors.push(...check.errors);
+        }
+      }
+    } catch (err) {
+      result.errors.push(errorSummary(err));
+    }
+
+    results.push(result);
+  }
+
+  const totalMissing = results.reduce((sum, r) => sum + r.missingTopics.length, 0);
+  const totalRegistered = results.reduce((sum, r) => sum + r.registeredCount, 0);
+  const totalErrors = results.reduce((sum, r) => sum + r.errors.length, 0);
+  const storesBusy = results.filter((r) => r.busy).length;
+  const subscriptionsListed = results.reduce((sum, r) => sum + r.subscriptions.length, 0);
+  const subscriptionsNotPinned = results.reduce(
+    (sum, r) => sum + r.subscriptions.filter((s) => s.apiVersion !== SHOPLINE_API_VERSION).length,
+    0,
+  );
+
+  // Every store, every run: the inventory the development-store rehearsal
+  // reads (CLAUDE.md §2B.14) lives here and nowhere else (see the header).
+  for (const result of results) logStoreWebhooks(result);
+  // One line per run, whoever started it, so a run that has stopped happening
+  // shows as a gap in these lines.
+  console.log(
+    `[shoplineWebhookReconciler] trigger=${options.trigger} ${stores.length} store(s) checked, ${storesBusy} left to another check, ` +
+      `${totalMissing} topic(s) missing, ${totalRegistered} registered, ${totalErrors} error(s), ${Date.now() - startedAt}ms`,
+  );
+
+  return {
+    noActiveStores: stores.length === 0,
+    storesChecked: stores.length,
+    storesBusy,
+    storesWithErrors: results.filter((r) => r.errors.length > 0).length,
+    totalMissing,
+    totalRegistered,
+    totalErrors,
+    subscriptionsListed,
+    subscriptionsNotPinned,
+    durationMs: Date.now() - startedAt,
+  };
+}
+
+/** Record what `/webhooks.json` listed for a store: each subscription's topic and version. */
+function recordListed(result: WebhookReconcileResult, existing: ShoplineWebhookRegistration[]): void {
+  result.existingCount = existing.length;
+  result.subscriptions = existing
+    .map((w) => ({ topic: w.topic, apiVersion: w.api_version || null }))
+    .sort((a, b) => a.topic.localeCompare(b.topic) || (a.apiVersion ?? "").localeCompare(b.apiVersion ?? ""));
+  for (const { apiVersion } of result.subscriptions) {
+    const version = apiVersion ?? "none";
+    result.apiVersions[version] = (result.apiVersions[version] ?? 0) + 1;
+  }
+}
+
 export async function handleShoplineWebhookReconciler(
   req: Request,
   res: Response,
 ): Promise<void> {
-  const startedAt = Date.now();
   try {
-    const db = await getDb();
-    if (!db) {
-      res.status(500).json({ error: "DB unavailable" });
+    const run = await runShoplineWebhookReconciler({
+      trigger: "workflow",
+      callbackBase: ENV.appUrl || req.headers.origin || "",
+    });
+    if (run.noActiveStores) {
+      res.json({ ok: true, skipped: "no_active_stores", durationMs: run.durationMs });
       return;
     }
-
-    const stores = await getActiveStores();
-    if (stores.length === 0) {
-      res.json({ ok: true, skipped: "no_active_stores", durationMs: Date.now() - startedAt });
-      return;
-    }
-
-    const callbackBase = ENV.appUrl || req.headers.origin || "";
-    const webhookCallbackUrl = `${callbackBase}/api/webhooks/shopline`;
-
-    const results: WebhookReconcileResult[] = [];
-
-    for (const store of stores) {
-      const result: WebhookReconcileResult = {
-        storeHandle: store.storeHandle,
-        existingCount: 0,
-        subscriptions: [],
-        apiVersions: {},
-        missingTopics: [],
-        registeredCount: 0,
-        errors: [],
-      };
-
-      try {
-        // Get a valid token for this store
-        const accessToken = await getValidToken(
-          db,
-          store.id,
-          store.organizationId,
-          store.storeHandle,
-        );
-        if (!accessToken) {
-          result.errors.push("No valid token — cannot check webhooks");
-          results.push(result);
-          continue;
-        }
-
-        const apiOpts: ShoplineApiOptions = {
-          storeHandle: store.storeHandle,
-          accessToken,
-        };
-
-        // List existing webhooks
-        const existing = await listWebhooks(apiOpts);
-        result.existingCount = existing.length;
-        result.subscriptions = existing
-          .map((w) => ({ topic: w.topic, apiVersion: w.api_version || null }))
-          .sort((a, b) => a.topic.localeCompare(b.topic) || (a.apiVersion ?? "").localeCompare(b.apiVersion ?? ""));
-        for (const { apiVersion } of result.subscriptions) {
-          const version = apiVersion ?? "none";
-          result.apiVersions[version] = (result.apiVersions[version] ?? 0) + 1;
-        }
-
-        // Determine which required topics are missing
-        const existingTopics = new Set(existing.map((w) => w.topic));
-        // Reconcile both operational settlement events and native app-plan
-        // lifecycle events. Missing billing topics would leave subscription
-        // access stale even when order reconciliation webhooks remain healthy.
-        const requiredTopics = [...SHOPLINE_WEBHOOK_TOPICS, ...SHOPLINE_BILLING_WEBHOOK_TOPICS];
-        const missing = requiredTopics.filter((t) => !existingTopics.has(t));
-        result.missingTopics = missing;
-
-        // Re-register missing webhooks
-        for (const topic of missing) {
-          try {
-            await registerWebhook(apiOpts, topic, webhookCallbackUrl);
-            result.registeredCount++;
-          } catch (regErr) {
-            result.errors.push(
-              `Failed to register ${topic}: ${errorSummary(regErr)}`,
-            );
-          }
-        }
-      } catch (err) {
-        result.errors.push(errorSummary(err));
-      }
-
-      results.push(result);
-    }
-
-    const totalMissing = results.reduce((sum, r) => sum + r.missingTopics.length, 0);
-    const totalRegistered = results.reduce((sum, r) => sum + r.registeredCount, 0);
-    const totalErrors = results.reduce((sum, r) => sum + r.errors.length, 0);
-    const subscriptionsListed = results.reduce((sum, r) => sum + r.subscriptions.length, 0);
-    const subscriptionsNotPinned = results.reduce(
-      (sum, r) => sum + r.subscriptions.filter((s) => s.apiVersion !== SHOPLINE_API_VERSION).length,
-      0,
-    );
-
-    // Every store, every run: the inventory the development-store rehearsal
-    // reads (CLAUDE.md §2B.14) lives here and nowhere else (see the header).
-    for (const result of results) logStoreWebhooks(result);
-    if (totalErrors > 0) {
-      console.warn(
-        `[shoplineWebhookReconciler] ${totalErrors} errors across ${stores.length} stores`,
-      );
-    }
-
     const answer: ScheduledResponse<"shoplineWebhookReconciler"> = {
       ok: true,
-      storesChecked: stores.length,
-      storesWithErrors: results.filter((r) => r.errors.length > 0).length,
-      totalMissing,
-      totalRegistered,
-      totalErrors,
-      subscriptionsListed,
+      storesChecked: run.storesChecked,
+      storesBusy: run.storesBusy,
+      storesWithErrors: run.storesWithErrors,
+      totalMissing: run.totalMissing,
+      totalRegistered: run.totalRegistered,
+      totalErrors: run.totalErrors,
+      subscriptionsListed: run.subscriptionsListed,
       // Listed at a version other than SHOPLINE_API_VERSION, so created
       // somewhere else. Which store and topic is in the log.
-      subscriptionsNotPinned,
-      durationMs: Date.now() - startedAt,
+      subscriptionsNotPinned: run.subscriptionsNotPinned,
+      durationMs: run.durationMs,
     };
     res.json(answer);
   } catch (err) {
@@ -768,6 +871,12 @@ export async function handleShoplineWebhookReconciler(
  * with its API version, what was missing and re-registered, and any error.
  */
 function logStoreWebhooks(r: WebhookReconcileResult): void {
+  if (r.busy) {
+    console.info(
+      `[shoplineWebhookReconciler] store=${r.storeHandle} left to another check of this store, which holds its webhook lease`,
+    );
+    return;
+  }
   const versions = Object.entries(r.apiVersions).map(([version, n]) => `${version}:${n}`).join(",");
   const listed = r.subscriptions.map((s) => `${s.topic}@${s.apiVersion ?? "none"}`).join(",");
   const line =

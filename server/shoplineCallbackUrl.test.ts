@@ -40,6 +40,9 @@ const fetchStoreMetadata = vi.hoisted(() => vi.fn());
 vi.mock("./connectors/shopline/apiClient", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./connectors/shopline/apiClient")>()),
   fetchStoreMetadata,
+  // The install lists the store's subscriptions before registering what is
+  // missing (webhookSubscriptions.ts): a fresh store has none.
+  listWebhooks: vi.fn(async () => []),
   registerWebhook: vi.fn(async () => undefined),
 }));
 

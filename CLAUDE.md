@@ -580,6 +580,8 @@ The SHOPLINE connector follows the same pattern as `server/connectors/woodcore/`
 | `settlementSync.ts` | Settlement-specific sync: normalises settlement records and runs retail reconciliation |
 | `onboarding.ts` | Self-serve provisioning: creates org (segment `retail_commerce`), admin user, channels, connector rows, seeds templates |
 | `routes.ts` | Express routes: `/api/shopline/install`, `/api/shopline/callback`, `/api/webhooks/shopline`, GDPR endpoints |
+| `webhookSubscriptions.ts` | List a store's webhook subscriptions and register the missing required topics, under the store's lease in `scheduled_work_leases` (the reconciler and an install both use it; §2B.7) |
+| `pollSchedule.ts`, `dailyBatchSchedule.ts`, `webhookReconcilerSchedule.ts` | The server's own schedules for the poll, the daily batch and the reconciler, on `server/scheduledChain.ts` (§2B.7) |
 
 ### 2B.5 Database Schema (4 Phase 1 tables, plus the charge ledger)
 
@@ -652,8 +654,8 @@ deliveries (SHOPLINE explicitly does not guarantee webhook delivery):
 | Handler | Interval | Run by | Purpose |
 |---|---|---|---|
 | 15-minute poll | Every 15 min | **The server** (`pollSchedule.ts`); the workflow is the secondary trigger | Catch-up from each store's watermark to now, walking a long gap forward a day per step. Also replays stalled webhook deliveries |
-| Daily batch sync | Once daily | The workflow only | Re-read of the last 24h for every active store. **Not** an outage catch-up |
-| Webhook subscription reconciler | Every 6 hours | The workflow only | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
+| Daily batch sync | Daily, 02:20 UTC | **The server** (`dailyBatchSchedule.ts`); the workflow (03:00 UTC) is the secondary trigger | Re-read of the last 24h for every active store, and the daily reminder of open GDPR requests. **Not** an outage catch-up |
+| Webhook subscription reconciler | Every 6 hours, from 01:40 UTC | **The server** (`webhookReconcilerSchedule.ts`); the workflow (on the hour) is the secondary trigger | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures), and register any required topic that is missing |
 
 **The server runs the poll itself (since December 2026).** GitHub's scheduler
 is best-effort. From 2026-11-20 to 2026-12-04 it ran the 15-minute poll one to
@@ -703,12 +705,65 @@ missed webhook could wait most of a day.
     every `*.redis.test.ts` is skipped there.
   - Not proven: the chain on production's Redis. Check `/api/health` and the log
     lines above after it deploys.
-- **The daily batch and the reconciler still run only from the workflow.**
-  Neither is ready for a second trigger:
-  - Two daily batches would each email the owner about open GDPR requests.
-    `reportOpenShoplineGdprRequests` has no once-a-day guard.
-  - Two reconcilers at once could both register a missing topic. It lists, then
-    registers, with no lock.
+
+**The server runs the daily batch and the reconciler too (since December 2026).**
+From 2026-11-20 to 2026-12-04 GitHub ran the reconciler one to three times a day
+against four, and skipped the daily batch on 2026-12-02.
+
+- **Same machinery as the poll** (`server/scheduledChain.ts`): one delayed job
+  per schedule on its own queue (`shopline-daily-batch`,
+  `shopline-webhook-reconciler`) with Redis, a timer without it, and only in the
+  deployed production service with the SHOPLINE keys. The poll's own tests run
+  unchanged on it.
+- **Their runs fall on fixed UTC times**, unlike the poll's 15 minutes after the
+  last one ends:
+  - the daily batch at 02:20, before the workflow's 03:00;
+  - the reconciler at 01:40, 07:40, 13:40 and 19:40, between the workflow's runs
+    on the hour.
+  - A run books the first such time at least half a period after it began. A boot
+    or watchdog request books the next such time, so a deploy never runs one
+    early.
+  - Proven on a real Redis with two instances (`server/scheduledChain.redis.test.ts`):
+    one run per time, never two at once, a lost booking replaced at the next time.
+- **Each is safe to run twice at once, which is what made the move possible:**
+  - **The GDPR reminder goes out at most once per UTC day**, whoever runs the batch
+    (`checkShoplineGdprDeadlinesOncePerDay`, `gdprDeadlines.ts`). The day is
+    claimed in `scheduled_work_leases`:
+    - kept once the email is sent, or when nothing is open;
+    - given back if the email or the count fails, so a later run that day tries
+      again.
+    - Until this change each batch emailed. `gdprReminderOncePerDay.db.test.ts`
+      runs two batches at once on real MySQL; without the claim, the owner gets
+      two emails.
+  - **One check of a store's webhooks at a time** (`ensureShoplineWebhooks`,
+    `webhookSubscriptions.ts`). Each check holds the store's lease in
+    `scheduled_work_leases` from before it lists until it has registered:
+    - a second check finds the store busy and leaves it, counted in
+      `storesBusy`, not as an error;
+    - an install waits up to 30 seconds for the lease instead, then lists, so it
+      sees what the first check registered;
+    - the lease is renewed before each registration. A check that outlived its
+      lease stops rather than race the check that took it over.
+    - `webhookSubscriptionLease.db.test.ts` runs two checks of one store at once
+      on real MySQL. Without the lease, every required topic is registered twice.
+  - **Assumed, not proven:** that SHOPLINE's `/webhooks.json` lists a
+    subscription as soon as the request registering it has answered.
+- **How to tell they are running:**
+  - `/api/health` → `checks.queue.queues["shopline-daily-batch"]` and
+    `["shopline-webhook-reconciler"]` each hold one `delayed` or `active` job.
+  - One server log line per run, whoever started it:
+    `[shoplineDailyBatch] trigger=server` and
+    `[shoplineWebhookReconciler] trigger=server`, or `trigger=workflow`.
+  - `[shopline-daily-batch] not started:` or
+    `[shopline-webhook-reconciler] not started:` says why one is off.
+- **Limits, beyond the poll's:**
+  - A run cut off by a restart is not retried; the next is at its next time.
+  - A chain lost just before one of its times, and restarted after it, misses
+    that run. The workflow still calls each.
+  - The reconciler registers to `APP_URL`. Without it a run lists only, and
+    reports each missing topic as an error.
+  - Not proven: either chain on production's Redis. Check `/api/health` and the
+    log lines above after it deploys.
 
 **Where each run's results are (since December 2026).** `origin` is public, so
 anyone signed in to GitHub can read the scheduler workflows' logs for 90 days.
@@ -1154,10 +1209,14 @@ Re-check this table when a new notice arrives, and add a row for it.
     configuration, deleting or altering an existing subscription (its event
     version included), or subscribing a topic outside the required list.
   - **Exempt: restoring what SHOPLINE deleted.** `shoplineWebhookReconciler`
-    (every 6 hours on schedule, or dispatched by hand) registers only the
-    required topics (`SHOPLINE_WEBHOOK_TOPICS` + `SHOPLINE_BILLING_WEBHOOK_TOPICS`,
-    12 in all) missing from a store's `/webhooks.json` list, at the pinned version.
-    It never deletes or alters one. Its last green run before the outage
+    (every 6 hours on the server's schedule and the workflow's, or dispatched by
+    hand) registers only the required topics (`SHOPLINE_WEBHOOK_TOPICS` +
+    `SHOPLINE_BILLING_WEBHOOK_TOPICS`, 12 in all) missing from a store's
+    `/webhooks.json` list, at the pinned version. It never deletes or alters one.
+    Since December 2026 it does so under the store's webhook lease (§2B.7), as
+    does an install. So two checks at once cannot both register a missing topic,
+    which would create exactly the parallel set the rehearsal below has to rule
+    out. Its last green run before the outage
     (2026-10-26 02:16 UTC) found both installed stores, `reconcileai` and
     `slapptest`, holding all 12 with nothing missing. So a re-registration only
     replaces a subscription SHOPLINE deleted, and adds no overlap. The replacement
@@ -2205,7 +2264,9 @@ production service.** Gate it with `deployedProductionService`
 nothing about where a process runs: a laptop's `.env` holds production's, and a
 Railway PR or staging environment copies them.
 
-- Gated: the demo timeline roll and the SHOPLINE poll (§2B.7).
+- Gated: the demo timeline roll, and the SHOPLINE poll, daily batch and webhook
+  reconciler (§2B.7). The three SHOPLINE schedules share `server/scheduledChain.ts`,
+  which applies the gate; a new scheduled job built on it inherits the gate.
 - **Not yet gated (December 2026):** the Shopify order backstop and the Shopify
   privacy recovery loop. They are gated on credentials or nothing.
   - The BullMQ workers would take production's jobs in any environment that
