@@ -16,11 +16,20 @@ name: SHOPLINE scheduled sync
 #      SHOPLINE_SYNC_SECRET is the legacy name, still read as a fallback but
 #      IGNORED whenever CRON_SECRET exists. Delete it once CRON_SECRET works.
 #
-# Note on cadence: GitHub's scheduler is best-effort and routinely runs late
-# under load, so "*/15" is a floor, not a guarantee. It is adequate as a
-# catch-up net behind real-time webhooks. If the recovery window ever needs to
-# be tight, move these to Railway Cron (same endpoints, same header) or to
-# BullMQ once REDIS_URL is provisioned — see CLAUDE.md §10.
+# Note on cadence: GitHub's scheduler is best-effort, and a "*/15" schedule is
+# the most delayed of all. From 2026-11-20 to 2026-12-04 it ran the sync cycle
+# one to four times a day against 96 scheduled. So since December 2026 the
+# server runs that poll itself, every 15 minutes, on the shared BullMQ queue
+# (server/connectors/shopline/pollSchedule.ts), and the syncCycle schedule here
+# is the secondary trigger. It stays because it costs nothing when the server's
+# poll is healthy (a second poll records nothing twice, CLAUDE.md §2B.7), and
+# it still runs if Redis is down. Use workflow_dispatch for an operator's
+# catch-up (catch_up_from below).
+#
+# The daily batch and the webhook reconciler still run only from here. Neither
+# is ready for a second trigger: two daily batches would each email the owner
+# about open GDPR requests, and two reconcilers at once could both register a
+# missing webhook topic. Both need fixing before they move to the server.
 
 on:
   schedule:
@@ -45,7 +54,9 @@ on:
         default: ""
         type: string
 
-# A long daily batch must not overlap the 15-minute cycle.
+# A long daily batch must not overlap the 15-minute cycle, nor the reconciler
+# itself. (The server's own poll can run beside any of these. That is safe:
+# server/connectors/shopline/pollOverlap.db.test.ts.)
 concurrency:
   group: shopline-sync
   cancel-in-progress: false
