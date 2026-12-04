@@ -655,6 +655,38 @@ deliveries (SHOPLINE explicitly does not guarantee webhook delivery):
 | Daily batch sync | Once daily | Re-read of the last 24h for every active store. **Not** an outage catch-up |
 | Webhook subscription reconciler | Every 6 hours | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
 
+**Where each run's results are (since December 2026).** `origin` is public, so
+anyone signed in to GitHub can read the scheduler workflows' logs for 90 days.
+Until this change both workflows printed every response whole. Every successful
+SHOPLINE run published our stores' handles, and the sync runs each store's order
+and payment counts. During the October outage, 33 runs published stack frames.
+Now:
+
+- **The workflow log shows counts only:** the HTTP status, and how many stores
+  were processed, synced, failed and caught up (for the reconciler, how many
+  subscriptions are listed and how many are not at the pinned version). A
+  failure prints a database error's code, never other text.
+- **A run fails when any store failed** (for the reconciler, any error). Before
+  this, a 200 passed even then, and the failure showed only in the printed
+  response.
+- **Each store's result is in the server log (Railway)**, one line per store:
+  search `[shoplineSyncCycle] store=`, `[shoplineDailyBatch] store=` or
+  `[shoplineWebhookReconciler] store=`.
+  - A routine poll logs only the stores that failed, fell behind or skipped
+    rows. A catch-up run logs every store. The reconciler logs every store's
+    subscriptions.
+- **The handlers answer counts only**, listed per handler in
+  `scheduledResponses.ts`. Each answer is typed against that list, so a new
+  field does not compile until it is added there, which is where to ask
+  whether it is safe in a public log. A total of orders or payments is not: with
+  one real merchant among our test stores, a total IS that merchant's figure.
+- `.github/scripts/schedulerWorkflowLogs.test.ts` runs each workflow step that
+  calls `curl` against planted responses and fails CI if anything from them
+  reaches the log. It also fails if a new workflow step calls `curl` without
+  being added to it.
+- The Woodcore workflow discards its response; its sync's result is in the
+  server log (`[woodcoreSync]`).
+
 **The catch-up watermark is `sl_connector_stores.syncedThroughAt`, not
 `lastSyncAt` (since 2026-10-27, migration 0118).** `lastSyncAt` is "the last sync
 that succeeded" and stays the display value.
@@ -692,7 +724,9 @@ The rules now:
   manually: target `syncCycle`, with `catch_up_from` set to a UTC instant within
   the last 90 days. `rewindCatchUp` moves every active store's watermark back to
   that instant; it never moves one forward, and leaves never-synced stores
-  alone.
+  alone. The run logs every store's `steps` and `caughtUp` to the server log
+  (Railway): search `[shoplineSyncCycle] store=`. The workflow log shows only
+  how many stores were rewound, synced and caught up.
 - **Re-reading is safe.** Ingest skips records it already holds. Inline
   reconciliation never raises an exception that is already raised for the same
   transaction and category.
@@ -718,7 +752,8 @@ The rules now:
 > at recovery moved every store's watermark past the gap, which migration 0118
 > copies into `syncedThroughAt`. Run `SHOPLINE scheduled sync` with target
 > `syncCycle` and `catch_up_from` = `2026-10-26T02:35:00Z` (just before the last
-> green run, 02:40 UTC), then check each store's `steps` and `caughtUp`.
+> green run, 02:40 UTC), then check each store's `steps` and `caughtUp` in the
+> server log (Railway): search `[shoplineSyncCycle] store=`.
 > `catch_up_from` refuses anything over 90 days old, so this must happen
 > **before 2027-01-24**. Delete this note once it has run.
 
@@ -1077,8 +1112,10 @@ Re-check this table when a new notice arrives, and add a row for it.
     backstop. The doc order could not hold it back anyway: the 6-hour schedule
     runs it on its own once the database answers.
   - **What the rehearsal must settle.** Since #213 the reconciler reports each
-    subscription `/webhooks.json` lists, with its topic and API version
-    (`subscriptions`, `apiVersions`). A version other than the pinned one was
+    subscription `/webhooks.json` lists, with its topic and API version. Since
+    December 2026 that inventory is in the server log, one line per store
+    (`[shoplineWebhookReconciler] store=`). Its response holds counts only,
+    `subscriptionsNotPinned` among them. A version other than the pinned one was
     created somewhere else. But a subscription that exists only in the legacy
     page may not be listed at all. So it is still **not known** whether that page
     shows those same 12 or a second, parallel set.

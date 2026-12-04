@@ -69,6 +69,13 @@ pnpm db:migrate
 
 # 5. Start development server
 pnpm dev
+
+# 6. Run the tests
+#    Needs bash and jq on PATH as well: the tests in .github/scripts run the
+#    GitHub workflow steps the way GitHub does, and GitHub's Ubuntu runners
+#    include both. Install jq with `sudo apt-get install jq` (Debian, Ubuntu)
+#    or `brew install jq` (macOS). Without one, a test says which is missing.
+pnpm test
 ```
 
 The app will be available at `http://localhost:3000`.

@@ -19,6 +19,7 @@
   "include": [],
   "files": [
     ".github/scripts/startTestMysql.test.ts",
+    ".github/scripts/schedulerWorkflowLogs.test.ts",
     "scripts/bootstrapAdminGuard.test.ts",
     "scripts/closeDuplicateRetailExceptions.test.ts",
     "client/src/lib/dailyControlPage.test.ts",
@@ -95,6 +96,7 @@
     "server/connectors/shopline/syncIngestLock.test.ts",
     "server/connectors/shopline/webhookReconcilerVersions.test.ts",
     "server/connectors/shopline/catchUpWalk.test.ts",
+    "server/connectors/shopline/scheduledResponses.test.ts",
     "server/connectors/shopline/catchUpSeam.db.test.ts",
     "server/connectors/shopline/reconcileRace.db.test.ts",
     "server/connectors/shopline/syncedThroughWatermark.db.test.ts",
