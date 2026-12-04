@@ -701,8 +701,9 @@ missed webhook could wait most of a day.
     would wait on the same locks and pile up.
 - **What is proven, and what is not:**
   - The chain is proven against a real Redis, with two instances on one queue
-    (`server/shoplinePoll.redis.test.ts`), but only locally. CI has no Redis, so
-    every `*.redis.test.ts` is skipped there.
+    (`server/shoplinePoll.redis.test.ts`). CI runs it, with every other
+    `*.redis.test.ts` file, in the Tests job's Redis step (§16). Until December
+    2026 CI had no Redis and skipped them all.
   - Not proven: the chain on production's Redis. Check `/api/health` and the log
     lines above after it deploys.
 
@@ -723,7 +724,7 @@ against four, and skipped the daily batch on 2026-12-02.
   - A run books the first such time at least half a period after it began. A boot
     or watchdog request books the next such time, so a deploy never runs one
     early.
-  - Proven on a real Redis with two instances (`server/scheduledChain.redis.test.ts`):
+  - Proven on a real Redis with two instances, in CI (`server/scheduledChain.redis.test.ts`):
     one run per time, never two at once, a lost booking replaced at the next time.
 - **Each is safe to run twice at once, which is what made the move possible:**
   - **The GDPR reminder goes out at most once per UTC day**, whoever runs the batch
@@ -2508,6 +2509,23 @@ sandbox.
   legitimately must is listed there with its reason.
 - **Split routers** when any router file exceeds 150 lines — use `server/routers/<feature>.ts`
 - **Vitest tests required** for every new procedure and engine function
+- **A test that needs a real Redis goes in a file named `*.redis.test.ts`**, and
+  skips when `REDIS_URL` is unset. CI's Tests job runs the full suite without
+  Redis, then runs every `*.redis.test.ts` file, and only those, in a step that
+  sets `REDIS_URL`. Not for the whole job: production code picks its queue
+  backend from `REDIS_URL`, and some tests behave differently when it is set
+  (the Tests job in `.github/workflows/ci.yml` names them).
+  - **CI fails unless every test ran** (`.github/scripts/testRunReport.ts`). The
+    full suite may skip only tests in `*.redis.test.ts` files, and the Redis step
+    may skip nothing. So a real-Redis test in a file named anything else fails CI
+    instead of never running. Three such files did, unnoticed, until December 2026.
+  - Run them locally against a throwaway Redis on loopback, never a shared one.
+    The maintenance tests also insist on `RECONCILEAI_TEST_REDIS_URL`, set to the
+    same exact `redis://127.0.0.1:<port>`:
+
+    ```bash
+    REDIS_URL=redis://127.0.0.1:6379 RECONCILEAI_TEST_REDIS_URL=redis://127.0.0.1:6379 pnpm test:redis
+    ```
 - **Never use `&&` for conditional rendering in JSX** — use a ternary with an
   explicit `null`. `{count && <X/>}` renders a literal `0` when `count` is `0`,
   because `0` is falsy but still a valid React child. The bug only appears on the

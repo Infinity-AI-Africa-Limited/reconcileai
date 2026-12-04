@@ -12,6 +12,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "vitest run",
+    "test:redis": "vitest run .redis.test.ts",
     "db:push": "tsx scripts/guardLocalDb.ts && drizzle-kit generate && drizzle-kit migrate",
     "db:migrate": "drizzle-kit migrate",
     "db:drift": "node scripts/check-migration-drift.mjs",

@@ -13,6 +13,7 @@ import {
  * and reconciliationQueue.sweepTimeout.test.ts cover runner/sweep recovery policy
  * with injected helpers and scripted DB assertions; they are NOT integrated DB proof.
  * Opt in ONLY with a parent-owned disposable Redis, outside the repo. No FLUSHDB.
+ * CI's Redis step is one: a container started for that job alone.
  */
 const configured = process.env.RECONCILEAI_TEST_REDIS_URL;
 const fixtureUrl = configured === undefined ? undefined : loopbackRedisUrl(configured);
