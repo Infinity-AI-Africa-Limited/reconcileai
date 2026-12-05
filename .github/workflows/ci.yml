@@ -75,7 +75,8 @@ jobs:
       - name: Build
         run: pnpm build
 
-  # BLOCKING. Runs the full suite against a throwaway MySQL service.
+  # BLOCKING. Runs the full suite against a throwaway MySQL service, then the
+  # Redis-backed tests against a throwaway Redis (see below).
   #
   # This was `continue-on-error: true` ("best-effort until DB/secret-dependent
   # tests are fully wired"). That premise expired, and the flag was actively
@@ -113,7 +114,34 @@ jobs:
   # with `Tests` red and no test results at all. The script retries the pull
   # over a window several times longer. See .github/scripts/start-test-mysql.sh
   # for why our own Docker Hub credentials would NOT have helped, and why the
-  # image stays pinned rather than using the MySQL the runner ships.
+  # image stays pinned rather than using the MySQL the runner ships. Redis is
+  # started the same way, for the same reason, by the same loop.
+  #
+  # REDIS IS FOR THE *.redis.test.ts FILES ONLY. Until December 2026 CI had no
+  # Redis, so every test that proves BullMQ behaves as production relies on
+  # (coalescing, cross-instance deduplication, the SHOPLINE poll's chain, the
+  # durable-queue contract) was skipped here and reported green, having only
+  # ever run on a developer's machine. They now run in their own step, with
+  # REDIS_URL set for that step alone.
+  #
+  # Not for the whole job, because production code picks its queue backend
+  # from REDIS_URL. Measured with it set for the full suite:
+  #   * server/api/gateway.test.ts fails: it pins the in-process backend;
+  #   * webhookTenancy.db, webhookDestination.db and governedDailyControl.db
+  #     still pass, but their webhook deliveries and reconciliation runs move
+  #     onto real BullMQ queues under the production names `webhook-delivery`
+  #     and `reconciliation-runs`, which every test file running in parallel
+  #     shares, so one file's worker can take another file's jobs.
+  #
+  # And because a skipped test passes, both runs' reports are read
+  # (.github/scripts/testRunReport.ts): the full suite may skip only tests in
+  # *.redis.test.ts files, and the Redis step must run every one of those files
+  # and skip nothing. Together: every test in the repository runs here. A test
+  # that needs a real Redis in a file named anything else fails the first check
+  # instead of never running, which is how three such files went unnoticed.
+  #
+  # The reporters are named in full because naming any replaces vitest's
+  # defaults, which in GitHub Actions include the one that annotates failures.
   test:
     name: Tests
     runs-on: ubuntu-latest
@@ -125,6 +153,8 @@ jobs:
       # install, and the pull runs while nothing else needs the runner.
       - name: Start test MySQL
         run: .github/scripts/start-test-mysql.sh
+      - name: Start test Redis
+        run: .github/scripts/start-test-redis.sh
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -134,4 +164,15 @@ jobs:
       - name: Push schema to test DB
         run: pnpm db:push
       - name: Run tests
-        run: pnpm test
+        run: pnpm test --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"
+      - name: Check that every test ran
+        run: pnpm exec tsx .github/scripts/check-test-run.ts without-redis "$RUNNER_TEMP/tests.json"
+      # The only step with REDIS_URL. The maintenance tests also insist that
+      # RECONCILEAI_TEST_REDIS_URL names the same loopback Redis, exactly.
+      - name: Run Redis-backed tests
+        env:
+          REDIS_URL: "redis://127.0.0.1:6379"
+          RECONCILEAI_TEST_REDIS_URL: "redis://127.0.0.1:6379"
+        run: pnpm test:redis --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/redis-tests.json"
+      - name: Check that every Redis-backed test ran
+        run: pnpm exec tsx .github/scripts/check-test-run.ts redis "$RUNNER_TEMP/redis-tests.json"

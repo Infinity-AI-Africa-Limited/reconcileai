@@ -21,6 +21,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobQueue } from "./jobQueue";
 import type { ScheduledChainCadence, ScheduledChainPayload } from "./scheduledChain";
 
+// Longer than every wait below, for shoplinePoll.redis.test.ts's reason: on a
+// slow machine the test should pass slowly, and a stall should fail naming
+// what it waited for, not with vitest's bare 5-second timeout.
+vi.setConfig({ testTimeout: 60_000 });
+
 const REDIS_URL = process.env.REDIS_URL?.trim();
 const PERIOD_MS = 600;
 const RUN_MS = 100;
