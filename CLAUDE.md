@@ -1939,10 +1939,23 @@ Most of the original launch-blocking debt is now **resolved**. Current status:
 > The boot log `BullMQ backend active` for `shopify-privacy` also shows it.
 > **Never** infer it from webhooks returning 200: they return 200 either way.
 >
-> An unreachable Redis **hangs** rather than failing, because BullMQ's default
-> retry never gives up and the connection (`{ url }` only) keeps ioredis's
-> default offline queue. So every queue call the server makes that can reach
-> Redis carries a deadline (`raceDeadline` in `server/jobQueue.ts`):
+> An unreachable Redis **hangs** rather than failing. How it hangs depends on
+> the outage. The connection is `{ url }` only, so every ioredis default
+> applies, and no command has a timeout:
+>
+> - **Never reachable** (nothing listening, or a proxy that accepts and never
+>   answers): BullMQ waits for a ready connection, and its retry never gives up.
+>   ioredis's connect timeout ends at the TCP handshake, so a proxy that accepts
+>   the connection never trips it.
+> - **Stops answering mid-session** (overloaded, stalled or cut off): commands
+>   are sent, and Redis acts on them, but no answer comes back.
+> - **Restarts** (every connection dropped): ioredis holds each command until it
+>   reconnects, then sends it. That covers a command it could not send (its
+>   offline queue) and one sent but never answered
+>   (`autoResendUnfulfilledCommands`).
+>
+> So every queue call the server makes that can reach Redis carries a deadline
+> (`raceDeadline` in `server/jobQueue.ts`):
 >
 > - the health and readiness count reads (`allQueueStats` via `boundedStats`,
 >   and `confirmShopifyRuntimeQueues`), so `/api/health` reports `unreachable`
@@ -1955,8 +1968,54 @@ Most of the original launch-blocking debt is now **resolved**. Current status:
 > **A deadline ends the wait, not the command.** An enqueue refused on time can
 > still land once Redis answers. That is logged ("completed after its
 > deadline"), and a rejection means "not known to be queued", never "will not
-> run". So job names must make a repeat harmless (`uniqueJobNames`,
-> `coalesceKey`) or handlers must claim their work conditionally.
+> run". A command can also run twice: ioredis resends one whose answer was lost
+> when its connection dropped, so if Redis had already run it, it runs again.
+> That follows from the resend; no test shows it. So job names must make a
+> repeat harmless (`uniqueJobNames`, `coalesceKey`) or handlers must claim
+> their work conditionally.
+>
+> **Proven against the real BullMQ and ioredis (December 2026):**
+>
+> - `server/jobQueue.redisNeverAnswers.test.ts`, in the main suite (it needs no
+>   Redis). A fake Redis accepts and never answers, or nothing listens:
+>   - `enqueue()`, `remove()` and the count read answer on time;
+>   - `confirmShopifyRuntimeQueues` answers `queue_timeout`, from the real
+>     Shopify queues;
+>   - closing a stuck queue leaves no connection open, no reconnect timer
+>     running and no rejection unhandled, including when a connection that
+>     never became ready fails after the close (the BullMQ bug below).
+> - `server/jobQueue.redisStopsAnswering.redis.test.ts`, in the Redis step
+>   (§16). A proxy in front of a real Redis holds its answers, or drops every
+>   connection and comes back:
+>   - each refused operation was already done: the enqueue queued, the removal
+>     removed, the redelivery re-armed. Each completes once Redis answers, and
+>     that is logged;
+>   - an enqueue refused while Redis restarts reaches Redis only once it is
+>     back, and then runs.
+> - With the deadline removed, every one of these tests fails, naming the wait
+>   nothing ended. The exception is the test for the BullMQ bug below, which
+>   involves no deadline.
+>
+> **A BullMQ 5 bug, patched (December 2026).**
+> - **The bug:** closing a queue whose Redis had been unreachable since the
+>   queue was created could leave a rejection unhandled. A connection that
+>   never became ready failed after `close()` had removed its listeners. BullMQ
+>   then re-emitted the failure as an `error` with no listener, which throws.
+> - **Why it matters:** the server has no `unhandledRejection` handler, so Node
+>   would end the process partway through shutdown. `closeApplicationResources`
+>   closes the queues and then the database pools.
+> - **The fix:** `patches/bullmq@5.79.3.patch` backports BullMQ 6's fix, which
+>   emits only when something is listening. No 5.x release has it (checked up to
+>   5.81.6). When upgrading bullmq, drop the patch for 6, or redo it for
+>   another 5.x. pnpm refuses an install whose patch matches no installed
+>   version (`ERR_PNPM_PATCH_NOT_APPLIED`), so an upgrade cannot lose it
+>   silently.
+> - **The proof:** the last test in `jobQueue.redisNeverAnswers.test.ts` fails
+>   without the patch. It was found because the close test failed once in ten
+>   runs on an overloaded machine.
+>
+> **Not proven:** production's Redis; a failover to a replica; and a Redis that
+> answers slowly rather than not at all.
 >
 > Never add a queue call outside these bounds, never treat a refused enqueue
 > as proof the work will not run, and never await a Redis probe before
