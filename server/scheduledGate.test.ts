@@ -223,13 +223,17 @@ describe("when the scheduler gate stands in front of the scheduled routes", () =
   });
 
   describe("when the authorizer itself throws", () => {
-    it("should fail closed: no route runs, and the scheduler is told to retry", async () => {
+    it.each([
+      "/api/scheduled/weeklyAssessmentDigest",
+      // Express routes this spelling to the same handler, so it must get the same answer.
+      "/API/Scheduled/weeklyAssessmentDigest",
+    ])("should fail closed at %s: no route runs, and the scheduler is told to retry", async (urlPath) => {
       const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
       authorize = async () => {
         throw new Error("verifier unavailable");
       };
       try {
-        expect(await call("POST", "/api/scheduled/weeklyAssessmentDigest", { "x-sync-secret": SECRET })).toBe(503);
+        expect(await call("POST", urlPath, { "x-sync-secret": SECRET })).toBe(503);
         expect(reached).toEqual([]);
       } finally {
         quiet.mockRestore();
