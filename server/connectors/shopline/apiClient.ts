@@ -61,14 +61,34 @@ function parseNextPageInfo(linkHeader: string | null): string | null {
   return null;
 }
 
+/**
+ * What a request must re-establish before each attempt is sent, retries
+ * included, and how long any one attempt may run.
+ *
+ * A retry can come long after the first attempt: the wait after a 429 is as
+ * long as SHOPLINE's `Retry-After` says, doubled each time. A webhook
+ * registration sends each attempt only while its check still holds the store's
+ * lease (webhookSubscriptions.ts), so it re-checks the lease here, before every
+ * attempt, not only before the first.
+ */
+export interface ShoplineAttemptGuard {
+  /** Runs right before each attempt is sent; a throw stops the request, unsent. */
+  beforeAttempt: () => Promise<void>;
+  /** How long one attempt may take, its response body included, before it is abandoned. */
+  attemptTimeoutMs: number;
+}
+
 async function shoplineRequest<T>(
   opts: ShoplineApiOptions,
   path: string,
   init: RequestInit = {},
+  guard?: ShoplineAttemptGuard,
   attempt = 0,
 ): Promise<{ data: T; nextPageInfo: string | null }> {
   await waitForShoplineRequestSlot(opts.storeHandle);
+  await guard?.beforeAttempt();
   const url = `https://${opts.storeHandle}.myshopline.com/admin/openapi/${SHOPLINE_API_VERSION}${path}`;
+  const attemptDeadline = guard ? AbortSignal.timeout(guard.attemptTimeoutMs) : undefined;
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -76,6 +96,9 @@ async function shoplineRequest<T>(
       "Authorization": `Bearer ${opts.accessToken}`,
       ...(init.headers ?? {}),
     },
+    ...(attemptDeadline
+      ? { signal: init.signal ? AbortSignal.any([init.signal, attemptDeadline]) : attemptDeadline }
+      : {}),
   });
 
   // Log traceId for debugging (SHOPLINE includes it on every response)
@@ -85,7 +108,7 @@ async function shoplineRequest<T>(
   if (response.status === 429 && attempt < 3) {
     const retryAfter = parseInt(response.headers.get("Retry-After") ?? "2", 10);
     await new Promise((r) => setTimeout(r, retryAfter * 1000 * Math.pow(2, attempt)));
-    return shoplineRequest<T>(opts, path, init, attempt + 1);
+    return shoplineRequest<T>(opts, path, init, guard, attempt + 1);
   }
 
   if (!response.ok) {
@@ -457,11 +480,14 @@ export interface ShoplineWebhookRegistration {
 /**
  * Register a webhook subscription for a store.
  * Per spec §A6: body = { webhook: { api_version, topic, address } }
+ *
+ * `guard` runs before each attempt, retries included (ShoplineAttemptGuard).
  */
 export async function registerWebhook(
   opts: ShoplineApiOptions,
   topic: string,
   callbackUrl: string,
+  guard?: ShoplineAttemptGuard,
 ): Promise<ShoplineWebhookRegistration> {
   const { data } = await shoplineRequest<{ webhook: ShoplineWebhookRegistration }>(
     opts,
@@ -476,6 +502,7 @@ export async function registerWebhook(
         },
       }),
     },
+    guard,
   );
   return data.webhook;
 }

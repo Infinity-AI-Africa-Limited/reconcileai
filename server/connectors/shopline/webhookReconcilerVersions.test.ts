@@ -32,6 +32,13 @@ vi.mock("./apiClient", async (importOriginal) => ({
   listWebhooks: vi.fn(),
   registerWebhook: vi.fn(async () => ({})),
 }));
+// Every check here holds its store's webhook lease. The lease itself is proven
+// on a real database (webhookSubscriptionLease.db.test.ts).
+vi.mock("../../scheduledWorkLease", () => ({
+  acquireWorkLease: vi.fn(async (_db: unknown, workKey: string) => ({ workKey, leaseId: "synthetic-lease" })),
+  renewWorkLease: vi.fn(async () => true),
+  releaseWorkLease: vi.fn(async () => undefined),
+}));
 // Belt and braces: any request that still escapes fails the suite loudly.
 vi.stubGlobal("fetch", vi.fn(async () => {
   throw new Error("webhookReconcilerVersions.test.ts must not reach the network");
@@ -39,6 +46,7 @@ vi.stubGlobal("fetch", vi.fn(async () => {
 
 import { SHOPLINE_API_VERSION, SHOPLINE_BILLING_WEBHOOK_TOPICS, SHOPLINE_WEBHOOK_TOPICS } from "../../../shared/shoplineConstants";
 import { scriptedDb } from "../shopify/scriptedDb.testkit";
+import { acquireWorkLease } from "../../scheduledWorkLease";
 import { listWebhooks, registerWebhook, type ShoplineWebhookRegistration } from "./apiClient";
 import { handleShoplineWebhookReconciler } from "./scheduledSync";
 
@@ -51,7 +59,10 @@ const subscription = (topic: string, apiVersion: string | undefined): ShoplineWe
 let logSpies: MockInstance[] = [];
 
 /** What one run answered, and the one line it logged for the store. */
-async function runReconciler(): Promise<{ body: Record<string, unknown>; line: string }> {
+async function runReconciler(
+  /** The request's origin; null for a request without one. */
+  origin: string | null = "https://app.example.test",
+): Promise<{ body: Record<string, unknown>; line: string }> {
   let body: Record<string, unknown> = {};
   const res = {
     status: vi.fn(() => res),
@@ -60,7 +71,10 @@ async function runReconciler(): Promise<{ body: Record<string, unknown>; line: s
       return res;
     }),
   };
-  await handleShoplineWebhookReconciler({ headers: {}, url: "/api/scheduled/shoplineWebhookReconciler" } as unknown as Request, res as unknown as Response);
+  // The app's origin, which the subscriptions deliver to. Without one the
+  // reconciler registers nothing (it would otherwise register a relative URL).
+  const req = { headers: origin ? { origin } : {}, url: "/api/scheduled/shoplineWebhookReconciler" };
+  await handleShoplineWebhookReconciler(req as unknown as Request, res as unknown as Response);
   expect(res.status).not.toHaveBeenCalled();
   const lines = logSpies
     .flatMap((spy) => spy.mock.calls.map((args) => args.map(String).join(" ")))
@@ -96,6 +110,7 @@ function subscriptionsOf(line: string): string[] {
 beforeEach(() => {
   vi.mocked(listWebhooks).mockReset();
   vi.mocked(registerWebhook).mockClear();
+  vi.mocked(acquireWorkLease).mockClear();
   state.db = scriptedDb({
     standing: {
       sl_connector_stores: [{ id: 5, organizationId: 42, storeHandle: "shop", storeId: "1", currency: "USD", apiVersion: SHOPLINE_API_VERSION, lastSyncAt: null }],
@@ -153,7 +168,41 @@ describe("when a store's subscriptions are listed", () => {
     expect(field(line, "missing")).toBe(absent);
     expect(field(line, "registered")).toBe("1");
     expect(vi.mocked(registerWebhook)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(registerWebhook)).toHaveBeenCalledWith(
+      expect.anything(),
+      absent,
+      "https://app.example.test/api/webhooks/shopline",
+      // The store's lease, re-checked before each attempt (webhookSubscriptions.ts).
+      expect.objectContaining({ beforeAttempt: expect.any(Function) }),
+    );
     expect(versionsOf(line)).toEqual({ [LEGACY]: present.length });
     expect(body).toMatchObject({ totalMissing: 1, totalRegistered: 1, subscriptionsNotPinned: present.length });
+  });
+});
+
+describe("when another check of the store holds its webhook lease", () => {
+  it("should leave the store to it, and count it as busy rather than as an error", async () => {
+    vi.mocked(acquireWorkLease).mockResolvedValueOnce(null);
+
+    const { body, line } = await runReconciler();
+
+    expect(line).toContain("left to another check of this store");
+    expect(vi.mocked(listWebhooks)).not.toHaveBeenCalled();
+    expect(vi.mocked(registerWebhook)).not.toHaveBeenCalled();
+    expect(body).toMatchObject({ storesChecked: 1, storesBusy: 1, storesWithErrors: 0, totalErrors: 0 });
+  });
+});
+
+describe("when there is no app URL to register subscriptions at", () => {
+  it("should list only, and report each store with a missing topic as an error", async () => {
+    const [absent, ...present] = REQUIRED;
+    vi.mocked(listWebhooks).mockResolvedValue(present.map((topic) => subscription(topic, SHOPLINE_API_VERSION)));
+
+    const { body, line } = await runReconciler(null);
+
+    expect(field(line, "missing")).toBe(absent);
+    expect(vi.mocked(registerWebhook)).not.toHaveBeenCalled();
+    expect(vi.mocked(acquireWorkLease)).not.toHaveBeenCalled();
+    expect(body).toMatchObject({ totalMissing: 1, totalRegistered: 0, totalErrors: 1, storesWithErrors: 1 });
   });
 });

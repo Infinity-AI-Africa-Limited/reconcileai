@@ -2640,3 +2640,34 @@ export const platformAuditLogs = mysqlTable("platform_audit_logs", {
 ]);
 export type PlatformAuditLog = typeof platformAuditLogs.$inferSelect;
 export type InsertPlatformAuditLog = typeof platformAuditLogs.$inferInsert;
+
+// ─── Scheduled work leases ───────────────────────────────────────────
+/**
+ * Scheduled work that must not run in two processes at once, or must run at
+ * most once a day, across every process and instance that shares the database
+ * (server/scheduledWorkLease.ts).
+ *
+ * Since December 2026 the server runs the SHOPLINE daily batch and webhook
+ * check on its own schedule, and the scheduler workflow still calls the same
+ * handlers. So two runs can overlap. Two uses:
+ * - A store's webhook check holds `shopline:webhooks:store:<id>` while it lists
+ *   the store's subscriptions and registers what is missing. Two checks that
+ *   both listed before either registered would register a topic twice, and
+ *   SHOPLINE would then deliver each of its events twice.
+ * - The daily GDPR reminder takes `shopline:gdpr-reminder:<UTC day>`, and keeps
+ *   it once the email is sent, so the owner gets one reminder a day.
+ *
+ * A lease that expires is taken over by the next claimant, so a process that
+ * dies holding one blocks nothing for longer than its time to live.
+ *
+ * Holds a key, a random lease id and an expiry only: no tenant data.
+ */
+export const scheduledWorkLeases = mysqlTable("scheduled_work_leases", {
+  workKey: varchar("workKey", { length: 128 }).primaryKey(),
+  leaseId: varchar("leaseId", { length: 64 }).notNull(),
+  expiresAt: timestamp("expiresAt").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, (table) => [
+  index("idx_scheduled_work_leases_expires").on(table.expiresAt),
+]);
+export type ScheduledWorkLease = typeof scheduledWorkLeases.$inferSelect;
