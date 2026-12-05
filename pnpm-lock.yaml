@@ -10,6 +10,9 @@ overrides:
   dompurify@>=3.0.0 <3.4.9: '>=3.4.9'
 
 patchedDependencies:
+  bullmq@5.79.3:
+    hash: 723596a7b7ab82b62295d00e406a257b80c8466346421ea070edbaea7ed06533
+    path: patches/bullmq@5.79.3.patch
   wouter@3.7.1:
     hash: 4e16e6ff3fde7d6c1024d3e0c8605dc9eb6afb690d0d49958c2f449091813072
     path: patches/wouter@3.7.1.patch
@@ -122,7 +125,7 @@ importers:
         version: 1.19.0
       bullmq:
         specifier: ^5.79.3
-        version: 5.79.3
+        version: 5.79.3(patch_hash=723596a7b7ab82b62295d00e406a257b80c8466346421ea070edbaea7ed06533)
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
@@ -8176,7 +8179,7 @@ snapshots:
   buildcheck@0.0.7:
     optional: true
 
-  bullmq@5.79.3:
+  bullmq@5.79.3(patch_hash=723596a7b7ab82b62295d00e406a257b80c8466346421ea070edbaea7ed06533):
     dependencies:
       cron-parser: 4.9.0
       ioredis: 5.10.1
