@@ -20,8 +20,9 @@
  * Two batches at once, the server's and the workflow's, are safe:
  * - each store's sync ingests and reconciles under the store's row lock, and
  *   skips what it already holds (CLAUDE.md §2B.7);
- * - the GDPR reminder goes out at most once per UTC day, whoever asks
- *   (`checkShoplineGdprDeadlinesOncePerDay`, gdprReminderOncePerDay.db.test.ts).
+ * - the GDPR reminder goes out at most once per UTC day, whoever asks, except
+ *   in the two cases `checkShoplineGdprDeadlinesOncePerDay` names
+ *   (gdprReminderOncePerDay.db.test.ts).
  */
 import type { EnqueueOptions, JobQueue } from "../../jobQueue";
 import {

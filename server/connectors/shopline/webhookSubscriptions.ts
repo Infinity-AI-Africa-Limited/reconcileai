@@ -36,6 +36,9 @@
  * Assumed, not proven: that SHOPLINE's `/webhooks.json` lists a subscription
  * as soon as the request registering it has answered, and that a request left
  * unanswered has been acted on or dropped within SHOPLINE_WEBHOOK_LEASE_MS.
+ * The lease is checked here, never by SHOPLINE, which does not see it. So it
+ * also assumes that no check stalls for SHOPLINE_WEBHOOK_LEASE_MS between
+ * renewing the lease and sending.
  */
 import type { DbExecutor } from "../../db";
 import { loggableError } from "../../dbErrors";

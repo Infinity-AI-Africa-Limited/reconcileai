@@ -15,9 +15,11 @@
  * or other request content.
  *
  * The daily reminder goes out at most once per UTC day, whoever triggers it
- * (`checkShoplineGdprDeadlinesOncePerDay`). Since December 2026 the server runs
- * the daily batch on its own schedule, and the scheduler workflow still calls
- * it too; until then each batch emailed, so two batches meant two reminders.
+ * (`checkShoplineGdprDeadlinesOncePerDay`), except in the two cases that
+ * function names, where a second can follow. Since December 2026 the server
+ * runs the daily batch on its own schedule, and the scheduler workflow still
+ * calls it too; until then each batch emailed, so two batches meant two
+ * reminders.
  */
 import { count, eq, min, sql } from "drizzle-orm";
 import { slConnectorGdprRequests } from "../../../drizzle/connector_schema";
@@ -171,6 +173,17 @@ export function shoplineGdprReminderKey(now: Date): string {
  * - given back when there was something to say and the email was not sent, or
  *   the count failed, so a later trigger that day tries again.
  *
+ * Not exactly once. A second reminder can follow the same day when:
+ * - this run sends, then dies or loses the database before it keeps the claim.
+ *   The claim lapses after SHOPLINE_GDPR_REMINDER_SENDING_MS, and a later
+ *   trigger that day sends again. Losing the database is logged
+ *   (`shopline_gdpr_reminder_keep_failed`); dying is not;
+ * - the send outlasts SHOPLINE_GDPR_REMINDER_SENDING_MS and another process
+ *   takes the day over (`shopline_gdpr_reminder_claim_lost`).
+ * Both repeat a reminder rather than miss one: a claim that was not kept
+ * lapses, so a run that failed stops no later run that day. Exactly once would
+ * need the email service itself to refuse a repeat; nothing here asks it to.
+ *
  * Throws only if the claim or the count fails.
  */
 export async function checkShoplineGdprDeadlinesOncePerDay(
@@ -215,9 +228,22 @@ export async function checkShoplineGdprDeadlinesOncePerDay(
     return { claimed: true, ...result };
   }
 
-  // Done for today. Renewing fails only if the send outlasted the claim and
-  // another process took the day over, which it then also reports.
-  const kept = await renewWorkLease(db, lease, SHOPLINE_GDPR_REMINDER_KEPT_MS, now);
+  // Done for today. Keeping the claim undoes nothing this run did if it fails,
+  // so a failure is logged, not thrown. Renewing answers false if the send
+  // outlasted the claim and another process took the day over, which it then
+  // also reports. It throws if the database is lost; the claim then lapses,
+  // and a later trigger today checks again.
+  let kept: boolean;
+  try {
+    kept = await renewWorkLease(db, lease, SHOPLINE_GDPR_REMINDER_KEPT_MS, now);
+  } catch (error) {
+    console.warn("[shopline-gdpr] today's check is done but could not be recorded; a later trigger today may repeat it", {
+      code: "shopline_gdpr_reminder_keep_failed",
+      notified: result.notified,
+      ...loggableError(error),
+    });
+    return { claimed: true, ...result };
+  }
   if (!kept) {
     console.warn("[shopline-gdpr] the daily reminder outlasted its claim; another process may have sent one too", {
       code: "shopline_gdpr_reminder_claim_lost",
@@ -236,7 +262,7 @@ export async function checkShoplineGdprDeadlinesOncePerDay(
 /**
  * The daily batch's reminder, as tracked background work: the batch neither
  * waits for the email nor fails with it. At most once per UTC day across every
- * process (see above).
+ * process, except in the two cases named above.
  */
 export function reportOpenShoplineGdprRequestsOncePerDay(deps: ShoplineGdprDeadlineDeps = {}): void {
   runBackgroundWork(async () => {

@@ -690,7 +690,8 @@ missed webhook could wait most of a day.
     `delayed` or `active` job between polls. None means the chain is lost until
     an instance's next request restarts it.
   - The server log has one line per poll, whoever started it:
-    `[shoplineSyncCycle] trigger=server`, or `trigger=workflow`.
+    `[shoplineSyncCycle] trigger=server`, or `trigger=workflow` for any
+    authenticated HTTP call (see "Other callers" below).
   - `[shopline-poll] started by a boot request` (or `watchdog`) means no poll was
     booked and the chain had to be started.
 - **Two limits, by design:**
@@ -736,6 +737,14 @@ against four, and skipped the daily batch on 2026-12-02.
     - Until this change each batch emailed. `gdprReminderOncePerDay.db.test.ts`
       runs two batches at once on real MySQL; without the claim, the owner gets
       two emails.
+    - **Not exactly once.** A second reminder can follow the same day when a
+      run sends, then dies or loses the database before it keeps the claim
+      (the claim lapses after 30 minutes, and a later run sends again), or when
+      a send outlasts the 30-minute claim. Search the log for
+      `shopline_gdpr_reminder_keep_failed` and
+      `shopline_gdpr_reminder_claim_lost`; a run that dies logs nothing. Both
+      repeat a reminder rather than miss one. Exactly once would need the email
+      service itself to refuse a repeat; nothing asks it to.
   - **One check of a store's webhooks at a time** (`ensureShoplineWebhooks`,
     `webhookSubscriptions.ts`). Each check holds the store's lease in
     `scheduled_work_leases` from before it lists until it has registered:
@@ -762,12 +771,15 @@ against four, and skipped the daily batch on 2026-12-02.
   - **Assumed, not proven:** that SHOPLINE's `/webhooks.json` lists a
     subscription as soon as the request registering it has answered, and that
     a request it left unanswered is acted on or dropped within 15 minutes.
+    SHOPLINE never sees the lease, so it also assumes that no check stalls for
+    15 minutes between renewing its lease and sending.
 - **How to tell they are running:**
   - `/api/health` → `checks.queue.queues["shopline-daily-batch"]` and
     `["shopline-webhook-reconciler"]` each hold one `delayed` or `active` job.
   - One server log line per run, whoever started it:
     `[shoplineDailyBatch] trigger=server` and
-    `[shoplineWebhookReconciler] trigger=server`, or `trigger=workflow`.
+    `[shoplineWebhookReconciler] trigger=server`, or `trigger=workflow` for any
+    authenticated HTTP call.
   - `[shopline-daily-batch] not started:` or
     `[shopline-webhook-reconciler] not started:` says why one is off.
 - **Limits, beyond the poll's:**
@@ -778,6 +790,27 @@ against four, and skipped the daily batch on 2026-12-02.
     reports each missing topic as an error.
   - Not proven: either chain on production's Redis. Check `/api/health` and the
     log lines above after it deploys.
+
+**Other callers: the Manus heartbeat jobs (inventory, 2026-12-05).** Four HTTP
+cron jobs on the owner's Manus project are enabled. Three call the SHOPLINE
+handlers: `/api/scheduled/shoplineSyncCycle` every 15 minutes,
+`shoplineDailyBatch` daily at 02:00 UTC, and `shoplineWebhookReconciler`
+hourly. The fourth calls `weeklyAssessmentDigest` on Mondays at 07:00 UTC. The
+inventory shows when each job fired, not what happened. Which deployment the
+calls reach, and whether it accepts them, is not known.
+
+- **To this code they are just more callers.** These three handlers require
+  `syncAuthorized`, on `main` too.
+  - A call without a credential is refused, with a `[syncAuth] refused` log line.
+  - A call that passes runs the same handler, under the same row locks, day
+    claim and webhook lease, and logs `trigger=workflow`.
+  - GitHub Actions lists every workflow run. A `[syncAuth] authorized` line on
+    these paths when no workflow ran means some other caller.
+- **The safeguards bind only code that has them.** Another deployment, of older
+  code, running these jobs against production's database takes neither the GDPR
+  day claim nor the webhook lease. Rule that out before relying on either.
+- Retiring or pausing the jobs is the owner's decision. Nothing here changes
+  them.
 
 **Where each run's results are (since December 2026).** `origin` is public, so
 anyone signed in to GitHub can read the scheduler workflows' logs for 90 days.
@@ -1228,11 +1261,11 @@ Re-check this table when a new notice arrives, and add a row for it.
     `SHOPLINE_BILLING_WEBHOOK_TOPICS`, 12 in all) missing from a store's
     `/webhooks.json` list, at the pinned version. It never deletes or alters one.
     Since December 2026 it does so under the store's webhook lease (§2B.7), as
-    does an install. So two checks at once cannot both register a missing topic,
-    which would create exactly the parallel set the rehearsal below has to rule
-    out. Its last green run before the outage
-    (2026-10-26 02:16 UTC) found both installed stores, `reconcileai` and
-    `slapptest`, holding all 12 with nothing missing. So a re-registration only
+    does an install. So two checks at once cannot both register a missing topic
+    (given the lease's assumptions, §2B.7), which would create exactly the
+    parallel set the rehearsal below has to rule out. Its last green run before
+    the outage (2026-10-26 02:16 UTC) found both installed stores, `reconcileai`
+    and `slapptest`, holding all 12 with nothing missing. So a re-registration only
     replaces a subscription SHOPLINE deleted, and adds no overlap. The replacement
     is created at the pinned version, which is the migration's own target and may
     differ from the deleted one's (see below). Holding it back would leave each
