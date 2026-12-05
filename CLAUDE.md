@@ -2410,17 +2410,16 @@ PR #68 received twice while appearing to have been reviewed. A review body
 matching `/credit limit|upgrade your plan/i` means **no review happened**; report
 that rather than treating the PR as reviewed.
 
-**Keep Greptile's summary when you change a PR's description.** Greptile writes
-its summary into the description itself, between `<!-- greptile_comment -->` and
-`<!-- /greptile_comment -->`. Replacing the description deletes it, and it stays
-gone until Greptile next reviews, which takes a new commit. So read the live
-description first, and put its Greptile block back at the end of the new text:
+**Once Greptile has reviewed a PR, don't replace its description.** Greptile
+writes its summary into the description itself, between `<!-- greptile_comment -->`
+and `<!-- /greptile_comment -->`, and writes it again only at its next review, such
+as after a new commit. Replacing the description deletes the summary. Copying the
+block back does not work from a Claude session: the session's GitHub connection
+rewrites HTML and some links in a description, so the block arrives garbled. Post
+later evidence, such as CI results, as a comment on the PR instead.
 
-```bash
-gh api repos/Infinity-AI-Africa-Limited/reconcileai/pulls/251 --jq .body | sed -n '/<!-- greptile_comment -->/,/<!-- \/greptile_comment -->/p'
-```
-
-Learned on 2026-12-05: adding CI results to #251's description deleted its summary.
+Learned on 2026-12-05 on #251: adding CI results to its description deleted the
+summary, and copying it back garbled it.
 
 **A green Greptile review now unblocks a merge by itself (observed 2026-12-04).**
 Greptile now submits `APPROVED` reviews, and GitHub counts them toward the
