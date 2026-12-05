@@ -12,8 +12,14 @@ import { applicationLifecycle, MaintenanceAdmissionError } from "../maintenance/
 
 export type AsyncRouteHandler = (req: Request, res: Response, next: NextFunction) => unknown;
 
+/**
+ * 503 tells a scheduler or a webhook sender to retry. Express matches routes in
+ * any case, so `/API/Scheduled/…` reaches the same handlers (and the scheduler
+ * gate) as `/api/scheduled/…`, and must get the same answer.
+ */
 function statusFor(req: Request): number {
-  return req.path.startsWith("/api/scheduled/") || req.path.startsWith("/api/webhooks/") ? 503 : 500;
+  const path = req.path.toLowerCase();
+  return path.startsWith("/api/scheduled/") || path.startsWith("/api/webhooks/") ? 503 : 500;
 }
 
 export function asyncHandler(fn: AsyncRouteHandler): AsyncRouteHandler {

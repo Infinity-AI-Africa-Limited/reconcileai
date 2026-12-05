@@ -135,6 +135,18 @@ describe("when a route handler's promise rejects", () => {
     }
   });
 
+  it("should give those paths the same 503 in any case, because Express routes them in any case", async () => {
+    for (const path of ["/API/Scheduled/shoplineSyncCycle", "/Api/Webhooks/shopline"]) {
+      const { res, saw } = fakeRes();
+      await withRejectionWatch(() => {
+        asyncHandler(async () => {
+          throw new Error("nope");
+        })(fakeReq(path), res as never, (() => {}) as never);
+      });
+      expect(saw.statusCode, path).toBe(503);
+    }
+  });
+
   it("should end a stream rather than try to set headers twice", async () => {
     // The SSE monitor has already written headers by the time its work runs.
     // Calling res.status() there throws ERR_HTTP_HEADERS_SENT — which would be
