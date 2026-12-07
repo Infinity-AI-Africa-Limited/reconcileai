@@ -86,7 +86,7 @@ vi.mock("./webhookHandler", () => ({
     skipped: 0,
   })),
 }));
-vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequests: vi.fn() }));
+vi.mock("./gdprDeadlines", () => ({ reportOpenShoplineGdprRequestsOncePerDay: vi.fn() }));
 vi.mock("./tokenStore", () => ({
   getValidToken: vi.fn(async (_db: unknown, slStoreId: number) => (state.tokenless.has(slStoreId) ? null : "token")),
 }));
@@ -199,7 +199,7 @@ describe("when the 15-minute poll syncs a store that fails and one that skipped 
     expect(partial.level).toBe("warn");
     expect(partial.line).toContain(`orders=${planted.volume} `);
     expect(partial.line).toContain("undatedSkipped=3 ");
-    expect(logged().map(({ line }) => line)).toContainEqual(expect.stringMatching(/^\[shoplineSyncCycle\] 1\/2 store\(s\) OK, 1 caught up, 1 failed, 1 skipped undated rows, \d+ms$/));
+    expect(logged().map(({ line }) => line)).toContainEqual(expect.stringMatching(/^\[shoplineSyncCycle\] trigger=workflow 1\/2 store\(s\) OK, 1 caught up, 1 failed, 1 skipped undated rows, \d+ms$/));
   });
 });
 

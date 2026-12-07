@@ -16,11 +16,21 @@ name: SHOPLINE scheduled sync
 #      SHOPLINE_SYNC_SECRET is the legacy name, still read as a fallback but
 #      IGNORED whenever CRON_SECRET exists. Delete it once CRON_SECRET works.
 #
-# Note on cadence: GitHub's scheduler is best-effort and routinely runs late
-# under load, so "*/15" is a floor, not a guarantee. It is adequate as a
-# catch-up net behind real-time webhooks. If the recovery window ever needs to
-# be tight, move these to Railway Cron (same endpoints, same header) or to
-# BullMQ once REDIS_URL is provisioned — see CLAUDE.md §10.
+# Note on cadence: GitHub's scheduler is best-effort, and a "*/15" schedule is
+# the most delayed of all. From 2026-11-20 to 2026-12-04 it ran the sync cycle
+# one to four times a day against 96 scheduled, ran the reconciler one to three
+# times a day against four, and skipped the daily batch on 2026-12-02. So since
+# December 2026 the server runs all three itself, on shared BullMQ queues: the
+# poll every 15 minutes (server/connectors/shopline/pollSchedule.ts), the daily
+# batch at 02:20 UTC (dailyBatchSchedule.ts) and the reconciler every 6 hours
+# from 01:40 UTC (webhookReconcilerSchedule.ts). Every schedule here is now the
+# secondary trigger. They stay because a second run costs only API calls when
+# the server's are healthy, and they still run if Redis is down:
+# - a second poll or batch records nothing twice (CLAUDE.md §2B.7);
+# - the batch's GDPR reminder goes out at most once per UTC day, whoever asks;
+# - a reconciler run finds a store the server is checking busy and leaves it
+#   (counted below as "left to another check", not as an error).
+# Use workflow_dispatch for an operator's run, or a catch-up (catch_up_from).
 
 on:
   schedule:
@@ -45,7 +55,9 @@ on:
         default: ""
         type: string
 
-# A long daily batch must not overlap the 15-minute cycle.
+# A long daily batch must not overlap the 15-minute cycle, nor the reconciler
+# itself. (The server's own runs can overlap any of these. That is safe: see the
+# note on cadence above.)
 concurrency:
   group: shopline-sync
   cancel-in-progress: false
@@ -225,6 +237,7 @@ jobs:
             stores=$(count storesChecked)
             failed=$(count totalErrors)
             echo "Stores checked: $stores. Errors: $failed."
+            echo "Left to another check of the same store, which held its webhook lease (not an error): $(count storesBusy)."
             echo "Topics missing: $(count totalMissing); re-registered: $(count totalRegistered)."
             echo "Subscriptions listed: $(count subscriptionsListed); at an API version other than the pinned one: $(count subscriptionsNotPinned)."
           else

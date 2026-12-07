@@ -37,6 +37,7 @@ export const SCHEDULED_RESPONSE_FIELDS = {
   shoplineWebhookReconciler: [
     "ok",
     "storesChecked",
+    "storesBusy",
     "storesWithErrors",
     "totalMissing",
     "totalRegistered",
