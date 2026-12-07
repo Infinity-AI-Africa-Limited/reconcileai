@@ -21,6 +21,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JobQueue } from "./jobQueue";
 import type { ShoplinePollPayload } from "./connectors/shopline/pollSchedule";
 
+// Longer than every wait below, so a stalled test fails naming what it waited
+// for, not with vitest's bare 5-second timeout. These run on real timers: on a
+// slow or busy machine the polls arrive late, and the test should pass slowly.
+// At vitest's default, CI's Redis step, run on a machine whose CPUs were four
+// times oversubscribed, failed 7 runs in 10 on the first test below.
+vi.setConfig({ testTimeout: 60_000 });
+
 const REDIS_URL = process.env.REDIS_URL?.trim();
 const INTERVAL_MS = 400;
 const RUN_MS = 100;

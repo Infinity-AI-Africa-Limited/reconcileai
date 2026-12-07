@@ -1,7 +1,7 @@
 /**
  * The SHOPLINE realtime trigger against a real BullMQ, as two instances.
- * Skipped unless REDIS_URL is set (CI included), like
- * server/jobQueue.durability.test.ts. Locally:
+ * Skipped unless REDIS_URL is set, which in CI is the Redis step, like
+ * server/jobQueue.durability.redis.test.ts. Locally:
  *
  *   REDIS_URL=redis://127.0.0.1:6379 npx vitest run server/shoplineRealtimeSync.redis.test.ts
  *
@@ -18,6 +18,10 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { JobQueue } from "./jobQueue";
 import type { ShoplineRealtimeSyncPayload } from "./connectors/shopline/realtimeSync";
+
+// Longer than every wait below, for shoplinePoll.redis.test.ts's reason. This
+// test takes about 4 seconds on an idle machine, close to vitest's default of 5.
+vi.setConfig({ testTimeout: 60_000 });
 
 const REDIS_URL = process.env.REDIS_URL?.trim();
 const QUEUE_NAME = `test-shopline-realtime-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

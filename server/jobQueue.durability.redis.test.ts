@@ -13,17 +13,26 @@
  *
  * ─── Running these ───────────────────────────────────────────────────────────
  *
- * Skipped unless REDIS_URL is set, so CI and laptops without Redis stay green,
- * and the suite activates the moment the addon is provisioned. Locally:
+ * Skipped unless REDIS_URL is set. Provisioning production's Redis never ran
+ * them: until December 2026 they had run only on developers' machines. CI's
+ * Tests job now runs every *.redis.test.ts file in a step of its own, against
+ * a throwaway Redis, and fails if any test in them is skipped
+ * (.github/workflows/ci.yml). Locally:
  *
- *   docker run -d --rm --name reconcileai-test-redis -p 6380:6379 redis:7-alpine
- *   REDIS_URL=redis://127.0.0.1:6380 npx vitest run server/jobQueue.durability.test.ts
+ *   docker run -d --rm --name reconcileai-test-redis -p 6380:6379 redis:7.4-alpine
+ *   REDIS_URL=redis://127.0.0.1:6380 npx vitest run server/jobQueue.durability.redis.test.ts
  *
  * Uses its own queue names per test run, so it never collides with a real
  * deployment's queues if pointed at a shared Redis.
  */
-import { describe, it, expect, afterAll } from "vitest";
+import { describe, it, expect, afterAll, vi } from "vitest";
 import { createQueue, type JobQueue } from "./jobQueue";
+
+// Longer than every wait below, for shoplinePoll.redis.test.ts's reason: on a
+// slow machine the test should pass slowly, and a stall should fail naming
+// what it waited for, not with vitest's bare 5-second timeout. The two tests
+// that set their own timeout keep it.
+vi.setConfig({ testTimeout: 60_000 });
 
 const REDIS_URL = process.env.REDIS_URL?.trim();
 

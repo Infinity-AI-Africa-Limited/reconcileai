@@ -7,6 +7,9 @@
  * fake below behaves that way for one queue, and the snapshot (what
  * /api/health and the pilot gate read) must still answer, on time, with that
  * queue reported as failing.
+ *
+ * jobQueue.redisNeverAnswers.test.ts and
+ * jobQueue.redisStopsAnswering.redis.test.ts run the real library instead.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
