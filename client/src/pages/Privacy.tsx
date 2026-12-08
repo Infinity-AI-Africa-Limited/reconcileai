@@ -63,46 +63,48 @@ export default function Privacy() {
             <p>
               We do not sell Shopify or merchant data. We share it only with service providers that operate the hosting,
               database, secure storage, and communications infrastructure needed to provide ReconcileAI, or where disclosure
-              is required by applicable law. Those providers process data only on our instructions for the stated purpose.
+              is required by applicable law. Provider custody, processing locations, transfer terms, and contractual
+              safeguards require owner confirmation. We do not claim a verified processing region in this notice.
             </p>
           </section>
 
           <section>
             <h2 className="text-xl font-semibold mt-8 mb-4">5. Security</h2>
             <p>
-              We use technical and organizational safeguards appropriate to the Scope A service, including encrypted transport,
-              access controls, tenant separation, protected token storage, and audit evidence. No system can be guaranteed
-              perfectly secure; please contact us promptly if you believe an account or data has been exposed.
+              The application includes access controls, tenant separation, encrypted Shopify token and privacy-selector
+              storage, and audit evidence. These application controls do not establish verified encryption at rest,
+              transport configuration, or key custody for every infrastructure provider and retained copy. Please contact
+              us promptly if you believe an account or data has been exposed.
             </p>
           </section>
 
           <section>
             <h2 className="text-xl font-semibold mt-8 mb-4">6. Retention and deletion</h2>
             <p>
-              We retain Scope A data only for as long as it is needed to operate the reconciliation workspace, meet an
-              applicable legal obligation, resolve a security or operational issue, or complete a valid deletion request.
-              We do not retain raw Shopify webhook payloads, and the settlement evidence file is parsed in memory rather
-              than stored as the original uploaded file.
+              The application does not persist raw Shopify webhook payloads. The settlement importer parses the uploaded
+              file in memory rather than storing the original file. This describes application behavior, not verified
+              disposal of proxy buffers, infrastructure logs, temporary files, or operator copies. Separate retention
+              and disposal decisions remain pending for those holdings and for operational records and recovery copies.
             </p>
             <p className="mt-2">
               For the current Scope A service, field-minimized Shopify order and refund evidence, merchant settlement rows,
-              and their finished reconciliation outputs are removed <strong>90 days</strong> after the latest of the
+              and their finished reconciliation outputs become eligible for removal <strong>90 days</strong> after the latest of the
               evidence&apos;s source date, its most recent Shopify update, and the date we recorded it. A reconciled pair, such
               as an order and the settlement matched to it, is removed together, once both halves have reached that point.
-              We keep evidence for as long as it is still needed: while an exception on it is open, while a governed review
+              The control defers removal while an exception on it is open, while a governed review
               of it is in progress, while a match or anomaly on it is awaiting review, while a reconciliation run that reads
               it is queued or running, while a governed control relies on it, while a customer data request for your store
-              is not yet answered, while a customer redaction request for your store remains unresolved, or while a legal,
-              security, or operational matter requires it. We retain limited
-              de-identified operational and audit evidence separately to operate and demonstrate the deletion control; it
-              does not contain order values, customer identifiers, raw payloads, source-file content, or direct provider
-              identifiers.
+              is not yet answered, or while a customer redaction request for your store remains unresolved. These deferrals
+              are not a legally required retention decision or a completed privacy response. The control does not guarantee
+              deletion on day 90 or cover every holding. Separately retained receipts use bounded operational counts;
+              receipts, keyed suppression identifiers, and audit records still require purpose and retention review.
             </p>
             <p className="mt-2">
-              If Shopify sends a <code>shop/redact</code> request, ReconcileAI immediately fences the affected workspace,
-              revokes its Shopify credentials, blocks further processing, and records the deletion work for controlled
-              completion. We treat a deletion request as complete only when the relevant deletion steps and evidence have
-              completed; a fence or a request receipt is not represented as completion.
+              An authenticated, correctly scoped <code>shop/redact</code> request is admitted with a workspace fence,
+              credential revocation, and queued deletion work. Delayed requests and changed installations require scope
+              checks before admission. The worker addresses known application database and current-object holdings;
+              versions, replicas, logs, operator copies, and recovery copies require separate custody and disposition
+              evidence. A fence, queued job, application receipt, or manual-review state is not proof of full fulfillment.
             </p>
           </section>
 
@@ -116,8 +118,8 @@ export default function Privacy() {
               </a>.
             </p>
             <p className="mt-2">
-              Shopify also sends us the mandatory privacy requests described in its platform requirements. Neither customer-level
-              request restricts your use of the app:
+              Shopify also sends us the mandatory privacy requests described in its platform requirements. Customer-level
+              requests do not uninstall the app. A redaction may temporarily pause writes for its store while the worker runs:
             </p>
             <ul className="list-disc pl-6 mt-2 space-y-1">
               <li>
@@ -125,7 +127,10 @@ export default function Privacy() {
                 export of the order evidence we hold. Once it is ready, your store&apos;s ReconcileAI administrator can download it
                 for up to 7 days. Where a named order already has reconciliation records (a match, an exception, or an anomaly
                 review), or no administrator can receive the export, our team handles the request manually before any export is
-                available.
+                available. The current download verifies the active ReconcileAI administrator, not independently the current
+                Shopify store owner. Direct store-owner verification and delivery remain pending acceptance. Generating an
+                export or allowing an administrator download does not establish complete rights-request fulfillment.
+                Shopify requires completion within 30 days of receipt; the download window does not extend that deadline.
               </li>
               <li>
                 <strong><code>customers/redact</code>:</strong> We record the request and, where validated order selectors can

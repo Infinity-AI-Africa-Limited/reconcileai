@@ -117,6 +117,18 @@ describe("when the policies describe Shopify's privacy requests", () => {
     expect(privacy).toContain("Last updated: October 16, 2026");
   });
 
+  it("should distinguish administrator downloads from independently verified store-owner fulfillment", () => {
+    const text = prose(privacy);
+    expect(text).toContain("current download verifies the active ReconcileAI administrator, not independently the current Shopify store owner");
+    expect(text).toContain("Direct store-owner verification and delivery remain pending acceptance");
+    expect(text).toContain("Shopify requires completion within 30 days of receipt; the download window does not extend that deadline");
+    const source = read("server/connectors/shopify/privacyCompletion.ts");
+    expect(source).toContain("actor.id === artifact.claimedByUserId");
+    expect(source).toContain('actor.role === "admin"');
+    expect(text).not.toContain("Neither customer-level request restricts your use of the app");
+    expect(text).toContain("redaction may temporarily pause writes for its store");
+  });
+
   it("should describe uninstall as deleting the Shopify credentials, as the webhook does", () => {
     const webhooks = read("server/connectors/shopify/webhooks.ts");
     const uninstall = webhooks.slice(webhooks.indexOf("if (topic === SHOPIFY_UNINSTALL_TOPIC)"));
@@ -147,7 +159,7 @@ describe("when the privacy notice describes Scope A evidence retention", () => {
     expect(holds.sort()).toEqual(Object.keys(named).sort());
 
     const text = prose(privacy);
-    expect(text).toContain(`removed ${days} days after the latest of`);
+    expect(text).toContain(`become eligible for removal ${days} days after the latest of`);
     for (const hold of holds) expect(text, hold).toMatch(named[hold]!);
     // The two holds that are not per-record: unresolved customer privacy
     // requests, and the pair rule that keeps a reconciled pair together.
@@ -156,5 +168,26 @@ describe("when the privacy notice describes Scope A evidence retention", () => {
     expect(text).toMatch(/while a customer redaction request for your store remains unresolved/);
     expect(source).toContain("export function deletableAfterPairing");
     expect(text).toMatch(/A reconciled pair, such as an order and the settlement matched to it, is removed together/);
+  });
+
+  it("should not turn operational deferrals into a legal retention exemption or a deletion guarantee", () => {
+    const text = prose(privacy);
+    expect(text).toContain("These deferrals are not a legally required retention decision or a completed privacy response");
+    expect(text).toContain("does not guarantee deletion on day 90 or cover every holding");
+    expect(text).not.toContain("removed 90 days after the latest of");
+    expect(text).not.toContain("We retain Scope A data only for as long as it is needed");
+    expect(text).toContain("Separate retention and disposal decisions remain pending");
+  });
+
+  it("should identify unverified infrastructure and copy custody without universal encryption or regional promises", () => {
+    const text = prose(privacy);
+    expect(text).toContain("Provider custody, processing locations, transfer terms, and contractual safeguards require owner confirmation");
+    expect(text).toContain("We do not claim a verified processing region");
+    expect(text).toContain("do not establish verified encryption at rest, transport configuration, or key custody for every infrastructure provider and retained copy");
+    expect(text).toContain("versions, replicas, logs, operator copies, and recovery copies require separate custody and disposition evidence");
+    expect(text).toContain("manual-review state is not proof of full fulfillment");
+    expect(text).not.toContain("Those providers process data only on our instructions");
+    expect(text).not.toContain("ReconcileAI immediately fences the affected workspace");
+    expect(read("server/storage.ts")).toContain("ListObjectsV2Command");
   });
 });
