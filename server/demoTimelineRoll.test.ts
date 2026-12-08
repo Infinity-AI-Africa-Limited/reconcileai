@@ -66,6 +66,7 @@ const dialect = new MySqlDialect();
 function fakeDb(script: Script) {
   const log: string[] = [];
   const inserts: { table: string; values: Record<string, unknown> }[] = [];
+  const upserts: { table: string; values: Record<string, unknown>; set: Record<string, unknown> }[] = [];
   let storeReads = 0;
   type Where = { table: string; fields: string[]; params: unknown[]; sql?: string; locked?: boolean };
   const wheres: Where[] = [];
@@ -150,14 +151,33 @@ function fakeDb(script: Script) {
     insert(t: Parameters<typeof getTableName>[0]) {
       const table = getTableName(t);
       return {
-        // The audit writer creates its chain's lock row with INSERT IGNORE.
-        ignore: () => ({ values: async () => { log.push(`insert-ignore ${table}`); } }),
-        values: async (v: Record<string, unknown>) => { log.push(`insert ${table}`); inserts.push({ table, values: v }); },
+        // Both values() and onDuplicateKeyUpdate() return a query builder.
+        // Record the chosen insert/upsert only when that builder is awaited.
+        values: (v: Record<string, unknown>) => {
+          let conflictSet: Record<string, unknown> | undefined;
+          const q = {
+            onDuplicateKeyUpdate: ({ set }: { set: Record<string, unknown> }) => {
+              conflictSet = set;
+              return q;
+            },
+            then: (resolve: (value: void) => unknown, reject: (e: unknown) => unknown) => {
+              if (conflictSet) {
+                log.push(`upsert-lock ${table} ${v.chainKey}`);
+                upserts.push({ table, values: v, set: conflictSet });
+              } else {
+                log.push(`insert ${table}`);
+                inserts.push({ table, values: v });
+              }
+              return Promise.resolve().then(resolve, reject);
+            },
+          };
+          return q;
+        },
       };
     },
     async transaction<T>(fn: (tx: unknown) => Promise<T>) { log.push("begin"); const r = await fn(db); log.push("commit"); return r; },
   };
-  return { db: db as unknown as Parameters<typeof rollDemoTimeline>[0], log, sqlLog, inserts, wheres };
+  return { db: db as unknown as Parameters<typeof rollDemoTimeline>[0], log, sqlLog, inserts, upserts, wheres };
 }
 
 /** The audit entry a roll wrote, parsed, or undefined. */
@@ -298,11 +318,29 @@ describe("when a roll rewrites a tenant's timestamps", () => {
   it("should record it in that tenant's audit trail, inside the same transaction", async () => {
     // Otherwise a timestamp that moved overnight is indistinguishable from one a
     // person or a source system changed.
-    const { db, log, inserts } = fakeDb({ org: globus, newest: HOUR_AGO, jobIds: [5] });
+    const { db, log, inserts, upserts, wheres } = fakeDb({ org: globus, newest: HOUR_AGO, jobIds: [5] });
     await rollDemoTimeline(db, 1, { commit: true, now: NOW, trigger: "operator_cli" });
     const audit = auditOf(inserts);
     expect(audit).toMatchObject({ organizationId: 1, userId: null, action: "demo_timeline_rolled", entityType: "organization", entityId: 1 });
     expect(audit?.details).toMatchObject({ seconds: 3600, direction: "forward", trigger: "operator_cli", clampedTo: "2026-09-21 12:00:00" });
+    // Exclusive no-op upserts take the GLOBAL audit gate before the tenant's
+    // chain key. Both precede the current, tenant-scoped head read and append.
+    expect(upserts).toEqual([
+      { table: "audit_chain_locks", values: { chainKey: 0 }, set: { chainKey: 0 } },
+      { table: "audit_chain_locks", values: { chainKey: 1 }, set: { chainKey: 1 } },
+    ]);
+    expect(log.filter((line) => line === "begin" || line === "commit" || line.includes("audit_"))).toEqual([
+      "begin",
+      "upsert-lock audit_chain_locks 0",
+      "upsert-lock audit_chain_locks 1",
+      "lock audit_logs update",
+      "read audit_logs",
+      "insert audit_logs",
+      "commit",
+    ]);
+    expect(wheres.filter((w) => w.table === "audit_logs")).toEqual([
+      { table: "audit_logs", fields: ["seq", "hash"], params: [1], locked: true },
+    ]);
     // Committed with the rewrite, not after it.
     const at = log.indexOf("insert audit_logs");
     expect(at).toBeGreaterThan(log.indexOf("begin"));
