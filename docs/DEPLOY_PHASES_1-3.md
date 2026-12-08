@@ -1,4 +1,14 @@
-# Deployment Runbook — Phases 1–3 (reconcileai.vip)
+# Historical Deployment Runbook — Phases 1–3 (reconcileai.vip)
+
+> **HISTORICAL — NOT RELEASE 1 EXECUTION GUIDANCE.** This is the older feature-release
+> record, including its obsolete domain, manual migration, automatic-deploy and `pnpm start`
+> instructions. Do not execute them for the held recipe-only cutover. The recipe cutover is not completed;
+> December-key adoption is not proved. Current proposed recipe, recovery/key gates and approval
+> boundaries: [DEPLOYMENT_RAILWAY.md](DEPLOYMENT_RAILWAY.md) and CLAUDE.md §12.
+> No live smoke write, drift query, feature release or deployment is authorized by this record.
+
+<details>
+<summary>Historical Phases 1–3 instructions — preserved for provenance only</summary>
 
 This release ships the PTB-critical + investor work across phases 1–3. The DB
 changes are **purely additive** (migration `drizzle/0041_late_microbe.sql` — 3 new
@@ -41,11 +51,12 @@ is worth setting now; everything else defaults correctly.
 
 ## 2. Database migration — no longer a manual step
 
-> ⚠️ **Superseded.** `railway.json` now carries
-> `preDeployCommand: pnpm db:migrate`, so deploying `main` migrates the
-> production schema before the new code starts. **There is nothing to run by
-> hand here.** This section is kept as the record of how release `0041` was
-> applied, back when release did not migrate.
+> ⚠️ **Superseded.** The Railway service's pre-deploy command is
+> `pnpm db:migrate` (historically carried by `railway.json`; settings adoption is
+> proposed by the held Release 1 candidate, not proved complete), so an authorized deployment migrates the production schema
+> before the new code starts. **There is nothing to run by hand here.** This
+> section is kept as the record of how release `0041` was applied, back when
+> release did not migrate.
 >
 > If a deploy fails during its pre-deploy step, run `pnpm db:drift` to see which
 > statement will collide, fix the migration, and redeploy. Do not reach for a
@@ -122,3 +133,5 @@ pnpm start         # node dist/index.js  (host injects PORT)
 
 Code: redeploy the previous commit. Schema: the migration is additive, so a code
 rollback needs no DB rollback (new columns/tables are simply unused).
+
+</details>
