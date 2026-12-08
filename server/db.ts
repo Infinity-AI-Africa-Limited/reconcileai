@@ -1488,8 +1488,16 @@ const auditRefusesPool: AuditAcceptsPool = false;
 void auditRefusesPool;
 
 /**
- * Take an organisation's audit-chain lock (null: the global chain) inside `db`.
+ * Take the audit index gate, then the organisation's chain lock, inside `db`.
  *
+ * InnoDB REPEATABLE READ locks gaps on the head query, including an empty
+ * chain's range. Different tenants can lock the SAME gap and then deadlock
+ * when both insert. Key 0 (also the global chain) serialises these reads and
+ * appends across tenants. Keep the locking read: TiDB needs its current view.
+ * This intentionally trades cross-tenant audit throughput for correctness.
+ *
+ * The no-op upsert takes an exclusive lock immediately. INSERT IGNORE on an
+ * existing key takes a shared lock, letting waiters deadlock on upgrade.
  * Every audit write takes this first and then locks the chain's newest row. A
  * transaction that also reads the chain's rows under lock must take it BEFORE
  * those reads, or it can hold the newest row while a writer holding this lock
@@ -1498,12 +1506,10 @@ void auditRefusesPool;
  */
 export async function lockAuditChain(db: DbTransaction, organizationId: number | null): Promise<void> {
   const chainKey = organizationId ?? 0;
-  await db.insert(auditChainLocks).ignore().values({ chainKey });
-  await db
-    .select({ chainKey: auditChainLocks.chainKey })
-    .from(auditChainLocks)
-    .where(eq(auditChainLocks.chainKey, chainKey))
-    .for("update");
+  for (const key of chainKey === 0 ? [0] : [0, chainKey]) {
+    await db.insert(auditChainLocks).values({ chainKey: key })
+      .onDuplicateKeyUpdate({ set: { chainKey: key } });
+  }
 }
 
 /**
@@ -1515,9 +1521,8 @@ export async function lockAuditChain(db: DbTransaction, organizationId: number |
  * sequence number: 8 forks in the global chain as of 2026-09-21 (a
  * double-clicked "revoke" among them), each breaking verification.
  *
- * Now every writer takes the chain's row in `audit_chain_locks` first — created
- * on first use by INSERT IGNORE, which itself waits on a concurrent first
- * insert of the same key — and reads the head with a LOCKING read. That read
+ * Now every writer takes the shared index gate and its chain's row in
+ * `audit_chain_locks` first, then reads the head with a LOCKING read. That read
  * matters: on TiDB a plain SELECT in a transaction reads the snapshot from
  * BEGIN, and would miss the entry the previous lock holder just committed.
  * Rows written here are signed as writer 3, so the verifier's allowance for

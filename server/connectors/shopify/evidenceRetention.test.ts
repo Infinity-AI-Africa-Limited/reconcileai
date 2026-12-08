@@ -309,10 +309,14 @@ describe("when Shopify Scope A evidence reaches its retention cutoff", () => {
     await sweep(fake);
     const receiptTx = fake.writes("insert", RECEIPTS)[0]?.txId;
     expect(receiptTx).toBeDefined();
-    const inReceiptTx = fake.ops.filter(op => op.txId === receiptTx && op.kind === "select" && op.locked);
-    const chain = inReceiptTx.findIndex(op => op.table === "audit_chain_locks");
-    const firstAuditRow = inReceiptTx.findIndex(op => op.table === "audit_logs");
-    expect(chain).toBeGreaterThanOrEqual(0);
+    const inReceiptTx = fake.ops.filter(op => op.txId === receiptTx);
+    const locks = inReceiptTx.filter(op => op.table === "audit_chain_locks");
+    expect(locks.map(op => ({ data: op.data, upsert: op.upsert }))).toEqual([
+      { data: { chainKey: 0 }, upsert: true },
+      { data: { chainKey: ORG_ID }, upsert: true },
+    ]);
+    const chain = inReceiptTx.indexOf(locks[1]);
+    const firstAuditRow = inReceiptTx.findIndex(op => op.table === "audit_logs" && op.kind === "select" && op.locked);
     expect(firstAuditRow).toBeGreaterThan(chain);
   });
 
