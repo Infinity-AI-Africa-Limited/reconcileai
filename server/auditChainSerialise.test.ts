@@ -44,8 +44,14 @@ function recordingExecutor(head: { seq: number; hash: string } | null) {
   const executor = {
     select,
     insert: (t: Parameters<typeof getTableName>[0]) => ({
-      ignore: () => ({ values: async (v: Record<string, unknown>) => { log.push(`insert-ignore ${getTableName(t)} ${JSON.stringify(v)}`); } }),
-      values: async (v: Record<string, unknown>) => { log.push(`insert ${getTableName(t)}`); inserted.push(v); },
+      values: (v: Record<string, unknown>) => ({
+        onDuplicateKeyUpdate: async () => { log.push(`upsert-lock ${getTableName(t)} ${JSON.stringify(v)}`); },
+        then: (resolve: (value: void) => unknown) => {
+          log.push(`insert ${getTableName(t)}`);
+          inserted.push(v);
+          return Promise.resolve().then(resolve);
+        },
+      }),
     }),
   } as unknown as DbTransaction;
   return { executor, log, inserted, whereParams };
@@ -55,12 +61,10 @@ describe("when an audit entry is appended", () => {
   it("should take the chain's lock, then read the head with a LOCKING read, then append", async () => {
     const { executor, log, inserted, whereParams } = recordingExecutor({ seq: 41, hash: "h41" });
     await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, executor);
-    // The lock taken is THIS chain's row, not merely some row.
-    expect(whereParams.audit_chain_locks).toEqual([30001]);
+    expect(whereParams.audit_logs).toEqual([30001]);
     expect(log).toEqual([
-      'insert-ignore audit_chain_locks {"chainKey":30001}',
-      "lock-read audit_chain_locks update",
-      "read audit_chain_locks",
+      'upsert-lock audit_chain_locks {"chainKey":0}',
+      'upsert-lock audit_chain_locks {"chainKey":30001}',
       "lock-read audit_logs update",
       "read audit_logs",
       "insert audit_logs",
@@ -71,7 +75,7 @@ describe("when an audit entry is appended", () => {
   it("should lock the global chain under key 0, since it has no organisation row", async () => {
     const { executor, log } = recordingExecutor(null);
     await createAuditLog({ userId: 7, organizationId: null, action: "a", entityType: "e" }, executor);
-    expect(log[0]).toBe('insert-ignore audit_chain_locks {"chainKey":0}');
+    expect(log.filter(line => line.startsWith("upsert-lock"))).toEqual(['upsert-lock audit_chain_locks {"chainKey":0}']);
   });
 
   it("should sign the entry as the serialised writer, so no old allowance can apply to it", async () => {

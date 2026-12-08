@@ -11,7 +11,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { getTableName } from "drizzle-orm";
 import { auditTimestamp, computeRecordHash, verifyChain, type AuditChainFields, type ChainRow } from "./auditChain";
-import { createAuditLog, type DbExecutor } from "./db";
+import { createAuditLog, type DbTransaction } from "./db";
 
 /** What a timestamp(0) column does to a value on insert. */
 const storedByColumn = (d: Date) => new Date(Math.round(d.getTime() / 1000) * 1000);
@@ -54,11 +54,16 @@ describe("when createAuditLog writes an entry", () => {
     const executor = {
       select: () => q,
       insert: (t: Parameters<typeof getTableName>[0]) => ({
-        // The chain's lock row (audit_chain_locks) is created with INSERT IGNORE.
-        ignore: () => ({ values: async () => {} }),
-        values: async (v: Record<string, unknown>) => { expect(getTableName(t)).toBe("audit_logs"); inserted.push(v); },
+        values: (v: Record<string, unknown>) => ({
+          onDuplicateKeyUpdate: async () => {},
+          then: (resolve: (value: void) => unknown) => {
+            expect(getTableName(t)).toBe("audit_logs");
+            inserted.push(v);
+            return Promise.resolve().then(resolve);
+          },
+        }),
       }),
-    } as unknown as DbExecutor;
+    } as unknown as DbTransaction;
 
     await createAuditLog({ userId: 7, organizationId: 30001, action: "exception_resolved", entityType: "exception", entityId: 901, details: "{}" }, executor);
 
