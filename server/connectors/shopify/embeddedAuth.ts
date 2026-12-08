@@ -5,6 +5,7 @@ import { shopifyConnectorStores } from "../../../drizzle/shopify_schema";
 import { ENV } from "../../_core/env";
 import { getDb } from "../../db";
 import { normalizeShopDomain } from "./auth";
+import { authorizeShopifyCurrentStaffOrders, ShopifyCurrentStaffError } from "./currentStaffAuthorization";
 
 export interface ShopifyEmbeddedContext {
   storeId: number;
@@ -38,6 +39,7 @@ export type ShopifyEmbeddedAuthErrorCode =
   | "CLAIMS_INVALID"
   | "SHOP_MISMATCH"
   | "STORE_UNAVAILABLE"
+  | "CURRENT_STAFF_PERMISSION_DENIED"
   | "SERVICE_UNAVAILABLE";
 
 /**
@@ -52,7 +54,8 @@ export class ShopifyEmbeddedAuthError extends Error {
   }
 }
 
-export function shopifyEmbeddedAuthHttpStatus(error: ShopifyEmbeddedAuthError): 401 | 503 {
+export function shopifyEmbeddedAuthHttpStatus(error: ShopifyEmbeddedAuthError): 401 | 403 | 503 {
+  if (error.code === "CURRENT_STAFF_PERMISSION_DENIED") return 403;
   return error.code === "CONFIG_UNAVAILABLE" || error.code === "SERVICE_UNAVAILABLE" ? 503 : 401;
 }
 
@@ -68,6 +71,8 @@ export interface ShopifyIdTokenVerificationDeps {
 
 export interface ShopifyEmbeddedAuthDeps extends ShopifyIdTokenVerificationDeps {
   getDatabase?: () => Promise<Db | null>;
+  /** Test seam; production always performs online exchange and permission probe. */
+  authorizeCurrentStaff?: typeof authorizeShopifyCurrentStaffOrders;
 }
 
 function configuredValue(override: string | undefined, configured: string): string {
@@ -104,7 +109,7 @@ function httpsUrl(value: unknown): URL | null {
 }
 
 /**
- * Verify one App Bridge ID token and return only its authority-bearing identity.
+ * Verify one App Bridge ID token and return only its signed identity, NOT permissions.
  * This performs no provider call. Managed installation uses it before any store
  * exists; App Home then binds the same verified shop to an active store below.
  */
@@ -165,9 +170,9 @@ export async function verifyShopifyIdToken(
 }
 
 /**
- * Authenticate one Shopify App Bridge ID token and bind it to the active store
- * selected by its signed `dest`/`iss` claims. This performs no provider call and
- * keeps neither the bearer token nor its decoded claims after returning.
+ * Bind the signed identity to its active store, then authorize CURRENT staff
+ * order access with a fresh online session. Neither an ID token nor the store's
+ * offline credentials authorize embedded data access. Tokens never leave here.
  */
 export async function authenticateShopifyEmbeddedRequest(
   authorization: Request["headers"]["authorization"],
@@ -201,6 +206,13 @@ export async function authenticateShopifyEmbeddedRequest(
       )
       .limit(1);
     if (!store) throw new ShopifyEmbeddedAuthError("STORE_UNAVAILABLE");
+    if (store.shopDomain !== verified.shopDomain) throw new ShopifyEmbeddedAuthError("SHOP_MISMATCH");
+    await (deps.authorizeCurrentStaff ?? authorizeShopifyCurrentStaffOrders)({
+      identity: verified,
+      idToken: bearerToken(authorization),
+      clientId: configuredValue(deps.clientId, ENV.shopifyClientId),
+      clientSecret: configuredValue(deps.clientSecret, ENV.shopifyClientSecret),
+    });
     return {
       storeId: store.storeId,
       organizationId: store.organizationId,
@@ -211,6 +223,11 @@ export async function authenticateShopifyEmbeddedRequest(
     };
   } catch (error) {
     if (error instanceof ShopifyEmbeddedAuthError) throw error;
+    if (error instanceof ShopifyCurrentStaffError) {
+      throw new ShopifyEmbeddedAuthError(error.code === "PERMISSION_DENIED"
+        ? "CURRENT_STAFF_PERMISSION_DENIED"
+        : error.code === "AUTHENTICATION_REQUIRED" ? "AUTHORIZATION_REQUIRED" : "SERVICE_UNAVAILABLE");
+    }
     throw new ShopifyEmbeddedAuthError("SERVICE_UNAVAILABLE");
   }
 }

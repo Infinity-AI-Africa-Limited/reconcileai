@@ -68,8 +68,20 @@ function embeddedDatabase() {
   return { cases, auth };
 }
 
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(NOW); });
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); state.db = null; });
+beforeEach(() => {
+  vi.useFakeTimers(); vi.setSystemTime(NOW);
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === "https://store7.myshopify.com/admin/oauth/access_token") return Response.json({
+      access_token: "synthetic-online-token", scope: "read_orders", expires_in: 3600,
+      associated_user_scope: "read_orders", associated_user: { id: 123 },
+    });
+    if (url === "https://store7.myshopify.com/admin/api/2026-07/graphql.json") return Response.json({
+      data: { orders: { pageInfo: { hasNextPage: false } } },
+    });
+    throw new Error("unexpected synthetic fetch");
+  }));
+});
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); state.db = null; });
 
 describe("when customer-redaction review and embedded case reads coexist", () => {
   it("should reopen view-only evidence after the worker releases its own fence, without claiming privacy completion", async () => {

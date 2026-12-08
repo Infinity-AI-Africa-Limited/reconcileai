@@ -24,10 +24,10 @@ import { createShopifyCaseProcedures } from "./shopifyAppHomeCases";
 /**
  * Shopify App Home: the workspace embedded in Shopify Admin.
  *
- * Its authority is a Shopify App Bridge ID token, sent fresh with every call as
- * `Authorization: Bearer …` — NOT the ReconcileAI session. So these procedures
- * never read `ctx.user`: a browser that also holds a ReconcileAI cookie gains
- * nothing here, and the tenant and store come only from the verified token.
+ * App Bridge's fresh ID token supplies identity, not permission. The shared
+ * authenticator also exchanges it for a current-user ONLINE token and checks
+ * order access before any protected procedure. These procedures never read
+ * `ctx.user`; tenant/store binding comes only from the verified Shopify shop.
  */
 export const embeddedProcedure = publicProcedure.use(async ({ ctx, next }) => {
   try {
@@ -36,6 +36,9 @@ export const embeddedProcedure = publicProcedure.use(async ({ ctx, next }) => {
   } catch (error) {
     if (error instanceof ShopifyEmbeddedAuthError && shopifyEmbeddedAuthHttpStatus(error) === 401) {
       throw appHomeError("UNAUTHORIZED", "authentication_required");
+    }
+    if (error instanceof ShopifyEmbeddedAuthError && shopifyEmbeddedAuthHttpStatus(error) === 403) {
+      throw appHomeError("FORBIDDEN", "required_permissions_not_granted");
     }
     // A refused token is an answer; an outage is a failure and is logged. The
     // auth error's own code is static (CONFIG_UNAVAILABLE says the deployment
