@@ -23,11 +23,14 @@
 import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import { parse } from "yaml";
 
 const ROOT = path.join(__dirname, "..");
+const PNPM = "pnpm@10.4.1+sha512.c753b6c3ad7afa13af388fa6d808035a008e30ea9993f58c6663e2bc5ff21679aa834db094987129aa4d488b86df57f7b634981b2f827cdcacc698cc0cfb88af";
 
 type PackageJson = {
   packageManager?: string;
+  scripts?: Record<string, string>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
@@ -42,6 +45,13 @@ const BUILD_CHANGING_ROOT_FILES = [
   "railway.toml",
   "railpack.json",
   "nixpacks.toml",
+  ".node-version",
+  ".tool-versions",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
 ];
 
 describe("when the repository root is read", () => {
@@ -62,21 +72,45 @@ describe("when package.json is read", () => {
       peerDependencies: pkg.peerDependencies,
     };
     const listing = Object.entries(sections)
-      .filter(([, deps]) => deps !== undefined && Object.hasOwn(deps, "pnpm"))
+      .filter(([, deps]) => Object.entries(deps ?? {}).some(([name, value]) => name === "pnpm" || /^npm:(?:@pnpm\/exe|pnpm)(?:@|$)/.test(value)))
       .map(([name]) => name);
     expect(listing).toEqual([]);
   });
 
-  it("should pin pnpm to one exact version with its integrity hash", () => {
-    expect(pkg.packageManager).toMatch(/^pnpm@\d+\.\d+\.\d+\+sha512\.[0-9a-f]{128}$/);
+  it("should retain the exact reviewed pnpm version and integrity", () => {
+    expect(pkg.packageManager).toBe(PNPM);
+  });
+
+  it("should retain reviewed build and pre-deploy commands without lifecycle hooks", () => {
+    expect(pkg.scripts?.build).toBe("vite build && esbuild server/_core/bootstrap.ts --platform=node --packages=external --bundle --format=esm --splitting --outdir=dist --entry-names=index --chunk-names=server-[name]-[hash]");
+    expect(pkg.scripts?.["db:migrate"]).toBe("drizzle-kit migrate");
+    for (const hook of ["prebuild", "postbuild", "predb:migrate", "postdb:migrate", "preinstall", "install", "postinstall", "prepare"]) {
+      expect(pkg.scripts?.[hook], hook).toBeUndefined();
+    }
   });
 });
 
 describe("when Railpack looks for the Node version", () => {
-  it("should find one major version in .nvmrc", () => {
+  it("should retain Node major 22 in .nvmrc", () => {
     // Without it, Railpack falls back to the newest LTS rather than the Node 22
     // production runs.
     const nvmrc = fs.readFileSync(path.join(ROOT, ".nvmrc"), "utf8").trim();
-    expect(nvmrc).toMatch(/^\d+$/);
+    expect(nvmrc).toBe("22");
+  });
+
+  it("should retain no project pnpm entry or snapshot in the frozen lockfile", () => {
+    const lock = parse(fs.readFileSync(path.join(ROOT, "pnpm-lock.yaml"), "utf8")) as {
+      importers?: Record<string, Record<string, Record<string, { specifier?: string }>>>;
+      packages?: Record<string, unknown>;
+      snapshots?: Record<string, unknown>;
+    };
+    for (const importer of Object.values(lock.importers ?? {})) {
+      for (const section of ["dependencies", "devDependencies", "optionalDependencies"]) {
+        expect(Object.entries(importer[section] ?? {}).filter(([name, entry]) => name === "pnpm" || /^(?:npm:)?(?:@pnpm\/exe|pnpm)@/.test(entry.specifier ?? ""))).toEqual([]);
+      }
+    }
+    for (const section of [lock.packages, lock.snapshots]) {
+      expect(Object.keys(section ?? {}).filter(name => /^(?:@pnpm\/exe|pnpm)@/.test(name))).toEqual([]);
+    }
   });
 });
