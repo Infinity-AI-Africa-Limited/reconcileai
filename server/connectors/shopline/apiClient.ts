@@ -4,7 +4,12 @@
  * Wraps all SHOPLINE API calls with:
  *   - Automatic token injection (Authorization: Bearer)
  *   - API version pinning (v20260601)
- *   - Rate limit awareness (leaky bucket: burst 40, drain 4 req/s per store)
+ *   - Rate limit awareness (leaky bucket: burst 40, drain 4 req/s per store):
+ *     one request per store every 250 ms (rateLimiter.ts), and a 429 retried
+ *     up to three times, each after a wait of at most SHOPLINE_MAX_RETRY_WAIT_MS
+ *   - A deadline on every attempt, its body included (requestDeadline.ts). With
+ *     the capped waits, one call ends within about three and a half minutes
+ *     however SHOPLINE answers, or fails to
  *   - Link-header cursor pagination (per spec §A5)
  *   - Structured error parsing with traceId logging
  *
@@ -23,6 +28,7 @@
 
 import { SHOPLINE_API_VERSION } from "../../../shared/shoplineConstants";
 import { waitForShoplineRequestSlot } from "./rateLimiter";
+import { SHOPLINE_REQUEST_TIMEOUT_MS, withShoplineDeadline } from "./requestDeadline";
 
 export interface ShoplineApiOptions {
   storeHandle: string;
@@ -65,30 +71,106 @@ function parseNextPageInfo(linkHeader: string | null): string | null {
  * What a request must re-establish before each attempt is sent, retries
  * included, and how long any one attempt may run.
  *
- * A retry can come long after the first attempt: the wait after a 429 is as
- * long as SHOPLINE's `Retry-After` says, doubled each time. A webhook
- * registration sends each attempt only while its check still holds the store's
- * lease (webhookSubscriptions.ts), so it re-checks the lease here, before every
- * attempt, not only before the first.
+ * A retry can come well after the first attempt: the wait after a 429 is as
+ * long as SHOPLINE's `Retry-After` says, doubled each time, up to
+ * SHOPLINE_MAX_RETRY_WAIT_MS. A webhook registration sends each attempt only
+ * while its check still holds the store's lease (webhookSubscriptions.ts), so
+ * it re-checks the lease here, before every attempt, not only before the first.
  */
 export interface ShoplineAttemptGuard {
   /** Runs right before each attempt is sent; a throw stops the request, unsent. */
   beforeAttempt: () => Promise<void>;
-  /** How long one attempt may take, its response body included, before it is abandoned. */
+  /**
+   * How long one attempt may take, its response body included, before it is
+   * abandoned. It can only shorten SHOPLINE_REQUEST_TIMEOUT_MS, the deadline
+   * every attempt runs under, guarded or not.
+   */
   attemptTimeoutMs: number;
 }
+
+/** The longest a 429 is waited out before the next attempt, whatever `Retry-After` asks. */
+export const SHOPLINE_MAX_RETRY_WAIT_MS = 30_000;
+
+/** The wait, in seconds, after a 429 that carries no usable `Retry-After`. */
+const DEFAULT_RETRY_AFTER_SECONDS = 2;
+
+/** How many times a 429 is retried before it is reported. */
+const MAX_RATE_LIMIT_RETRIES = 3;
+
+/**
+ * How long to wait before retrying a 429, after `retriesMade` earlier retries.
+ *
+ * `Retry-After` is used when it is a whole number of seconds (RFC 9110
+ * delay-seconds), doubled for each retry already made, and capped at
+ * SHOPLINE_MAX_RETRY_WAIT_MS. Anything else, an HTTP-date included, gets the
+ * default of 2 seconds. `parseInt` used to read an HTTP-date as NaN, which
+ * waited about a millisecond, and a large value as a wait that long, with no
+ * cap.
+ */
+function retryWaitMs(retryAfter: string | null, retriesMade: number): number {
+  const value = retryAfter?.trim() ?? "";
+  const seconds = /^\d+$/.test(value) ? Number(value) : DEFAULT_RETRY_AFTER_SECONDS;
+  return Math.min(seconds * 1000 * 2 ** retriesMade, SHOPLINE_MAX_RETRY_WAIT_MS);
+}
+
+/** How long each attempt may run: the default, or a guard's shorter limit. */
+function attemptDeadlineMs(guard?: ShoplineAttemptGuard): number {
+  const limit = guard?.attemptTimeoutMs;
+  return limit !== undefined && limit > 0 && limit < SHOPLINE_REQUEST_TIMEOUT_MS ? limit : SHOPLINE_REQUEST_TIMEOUT_MS;
+}
+
+/** One attempt's complete answer: the data, or SHOPLINE's refusal. */
+type ShoplineAnswer<T> =
+  | { ok: true; data: T; nextPageInfo: string | null }
+  | { ok: false; error: ShoplineApiError; retryAfter: string | null };
 
 async function shoplineRequest<T>(
   opts: ShoplineApiOptions,
   path: string,
   init: RequestInit = {},
   guard?: ShoplineAttemptGuard,
-  attempt = 0,
 ): Promise<{ data: T; nextPageInfo: string | null }> {
-  await waitForShoplineRequestSlot(opts.storeHandle);
-  await guard?.beforeAttempt();
   const url = `https://${opts.storeHandle}.myshopline.com/admin/openapi/${SHOPLINE_API_VERSION}${path}`;
-  const attemptDeadline = guard ? AbortSignal.timeout(guard.attemptTimeoutMs) : undefined;
+  // Errors name the endpoint (query string stripped — it carries no diagnostic
+  // value and can be long). Without it, an error like
+  // `404 {"errors":"Resource not found: merchant"}` gives no clue WHICH of
+  // the several calls in a sync cycle failed.
+  const endpoint = path.split("?")[0];
+  const timeoutMs = attemptDeadlineMs(guard);
+
+  for (let retriesMade = 0; ; retriesMade += 1) {
+    await waitForShoplineRequestSlot(opts.storeHandle);
+    await guard?.beforeAttempt();
+    // A ShoplineRequestTimeoutError is not retried: SHOPLINE may still be
+    // working on the request, and retrying it would only stretch the wait.
+    const answer = await withShoplineDeadline({ endpoint, timeoutMs, signal: init.signal }, (signal) =>
+      sendAttempt<T>(opts, url, endpoint, init, signal),
+    );
+    if (answer.ok) return { data: answer.data, nextPageInfo: answer.nextPageInfo };
+
+    // Rate limit — exponential backoff (leaky bucket: burst 40, drain 4/s)
+    if (answer.error.status === 429 && retriesMade < MAX_RATE_LIMIT_RETRIES) {
+      const waitMs = retryWaitMs(answer.retryAfter, retriesMade);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+    throw answer.error;
+  }
+}
+
+/**
+ * Send one attempt and read its whole answer, body included, so the deadline
+ * around it covers the body as well as the headers. It throws only when there
+ * is no answer: the deadline passed, the connection failed, or a successful
+ * response's body is not JSON.
+ */
+async function sendAttempt<T>(
+  opts: ShoplineApiOptions,
+  url: string,
+  endpoint: string,
+  init: RequestInit,
+  signal: AbortSignal,
+): Promise<ShoplineAnswer<T>> {
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -96,47 +178,38 @@ async function shoplineRequest<T>(
       "Authorization": `Bearer ${opts.accessToken}`,
       ...(init.headers ?? {}),
     },
-    ...(attemptDeadline
-      ? { signal: init.signal ? AbortSignal.any([init.signal, attemptDeadline]) : attemptDeadline }
-      : {}),
+    signal,
   });
 
   // Log traceId for debugging (SHOPLINE includes it on every response)
   const traceId = response.headers.get("traceId") ?? response.headers.get("x-request-id") ?? undefined;
 
-  // Rate limit — exponential backoff (leaky bucket: burst 40, drain 4/s)
-  if (response.status === 429 && attempt < 3) {
-    const retryAfter = parseInt(response.headers.get("Retry-After") ?? "2", 10);
-    await new Promise((r) => setTimeout(r, retryAfter * 1000 * Math.pow(2, attempt)));
-    return shoplineRequest<T>(opts, path, init, guard, attempt + 1);
-  }
-
   if (!response.ok) {
+    // Read before a retry too, which frees the connection. The status is
+    // SHOPLINE's answer either way: a body that fails, or stalls until the
+    // deadline, only leaves the message without it.
     const body = await response.text().catch(() => "");
     let shoplineCode: string | undefined;
     try {
       const parsed = JSON.parse(body);
       shoplineCode = parsed?.errors ?? parsed?.error_code ?? parsed?.code;
     } catch { /* ignore */ }
-    // Include the endpoint (query string stripped — it carries no diagnostic
-    // value and can be long). Without it, an error like
-    // `404 {"errors":"Resource not found: merchant"}` gives no clue WHICH of
-    // the several calls in a sync cycle failed.
-    const endpoint = path.split("?")[0];
-    throw new ShoplineApiError(
-      response.status,
-      shoplineCode,
-      traceId,
-      `SHOPLINE API ${response.status} on ${endpoint} [trace:${traceId}]: ${body}`,
-    );
+    return {
+      ok: false,
+      retryAfter: response.headers.get("Retry-After"),
+      error: new ShoplineApiError(
+        response.status,
+        shoplineCode,
+        traceId,
+        `SHOPLINE API ${response.status} on ${endpoint} [trace:${traceId}]: ${body}`,
+      ),
+    };
   }
 
   // Parse link header for pagination cursor
-  const linkHeader = response.headers.get("link");
-  const nextPageInfo = parseNextPageInfo(linkHeader);
-
-  const data = await response.json() as T;
-  return { data, nextPageInfo };
+  const nextPageInfo = parseNextPageInfo(response.headers.get("link"));
+  const data = (await response.json()) as T;
+  return { ok: true, data, nextPageInfo };
 }
 
 // ─── Per-endpoint page-size limits ──────────────────────────────────────────

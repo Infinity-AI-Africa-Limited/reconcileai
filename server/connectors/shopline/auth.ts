@@ -38,6 +38,7 @@ import {
   SHOPLINE_REQUIRED_SCOPES,
   SHOPLINE_TOKEN_TTL_HOURS,
 } from "../../../shared/shoplineConstants";
+import { SHOPLINE_REQUEST_TIMEOUT_MS, withShoplineDeadline } from "./requestDeadline";
 import { verifyOAuthSignature, buildPostSignature } from "./signature";
 
 export interface ShoplineTokenResponse {
@@ -107,23 +108,32 @@ export async function exchangeCodeForToken(
   const timestamp = Date.now();
   const sign = buildPostSignature(body, timestamp, ENV.shoplineAppSecret);
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "appkey": ENV.shoplineAppKey,
-      "timestamp": String(timestamp),
-      "sign": sign,
+  // Abandoned after SHOPLINE_REQUEST_TIMEOUT_MS, its body included
+  // (requestDeadline.ts): the OAuth callback waits on this request, and must
+  // fail with a reason rather than wait on one nobody answers.
+  const json = await withShoplineDeadline(
+    { endpoint: "/admin/oauth/token/create", timeoutMs: SHOPLINE_REQUEST_TIMEOUT_MS },
+    async (signal) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "appkey": ENV.shoplineAppKey,
+          "timestamp": String(timestamp),
+          "sign": sign,
+        },
+        body,
+        signal,
+      });
+
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`SHOPLINE token create failed (${response.status}): ${text}`);
+      }
+
+      return (await response.json()) as { data?: ShoplineTokenResponse; code?: string; message?: string };
     },
-    body,
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`SHOPLINE token create failed (${response.status}): ${text}`);
-  }
-
-  const json = await response.json() as { data?: ShoplineTokenResponse; code?: string; message?: string };
+  );
 
   if (!json.data?.accessToken) {
     throw new Error(`SHOPLINE token create returned error: ${json.code} — ${json.message}`);
@@ -156,28 +166,40 @@ export async function refreshAccessToken(
   // (HMAC of "" + timestamp, or of "{}" + timestamp), so try the docs-literal
   // empty body first and fall back to "{}". A wrong guess here would kill
   // every token at the 10-hour mark, so both are attempted.
-  const attempt = async (body: string) => {
-    const timestamp = Date.now();
-    const sign = buildPostSignature(body, timestamp, ENV.shoplineAppSecret);
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "appkey": ENV.shoplineAppKey,
-        "timestamp": String(timestamp),
-        "sign": sign,
+  //
+  // Each attempt is abandoned after SHOPLINE_REQUEST_TIMEOUT_MS, its body
+  // included (requestDeadline.ts): a refresh runs at the start of a sync, and a
+  // request nobody answers would hold the sync's scheduled run. A timeout
+  // throws, so the fallback is not tried. The caller (`getValidToken`) then
+  // keeps the current token, which outlives a refresh SHOPLINE did complete
+  // by 5 minutes, and the next sync refreshes again.
+  const attempt = (body: string) =>
+    withShoplineDeadline(
+      { endpoint: "/admin/oauth/token/refresh", timeoutMs: SHOPLINE_REQUEST_TIMEOUT_MS },
+      async (signal) => {
+        const timestamp = Date.now();
+        const sign = buildPostSignature(body, timestamp, ENV.shoplineAppSecret);
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "appkey": ENV.shoplineAppKey,
+            "timestamp": String(timestamp),
+            "sign": sign,
+          },
+          body: body === "" ? undefined : body,
+          signal,
+        });
+        const text = await response.text();
+        let json: { data?: ShoplineTokenResponse; code?: number | string; i18nCode?: string; message?: string } = {};
+        try {
+          json = JSON.parse(text);
+        } catch {
+          /* non-JSON error body */
+        }
+        return { ok: response.ok && !!json.data?.accessToken, status: response.status, json, text };
       },
-      body: body === "" ? undefined : body,
-    });
-    const text = await response.text();
-    let json: { data?: ShoplineTokenResponse; code?: number | string; i18nCode?: string; message?: string } = {};
-    try {
-      json = JSON.parse(text);
-    } catch {
-      /* non-JSON error body */
-    }
-    return { ok: response.ok && !!json.data?.accessToken, status: response.status, json, text };
-  };
+    );
 
   const first = await attempt("");
   if (first.ok) return first.json.data as ShoplineTokenResponse;
