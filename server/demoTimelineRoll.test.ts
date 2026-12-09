@@ -122,6 +122,8 @@ function fakeDb(script: Script) {
   };
   const db = {
     select,
+    // The audit writer asks which engine it is on. MySQL locks gaps, so it takes the gate.
+    async execute() { log.push("probe engine"); return [[{ version: "8.0.46" }], []]; },
     update(t: Parameters<typeof getTableName>[0]) {
       const table = getTableName(t);
       return {
@@ -323,8 +325,9 @@ describe("when a roll rewrites a tenant's timestamps", () => {
     const audit = auditOf(inserts);
     expect(audit).toMatchObject({ organizationId: 1, userId: null, action: "demo_timeline_rolled", entityType: "organization", entityId: 1 });
     expect(audit?.details).toMatchObject({ seconds: 3600, direction: "forward", trigger: "operator_cli", clampedTo: "2026-09-21 12:00:00" });
-    // Exclusive no-op upserts take the GLOBAL audit gate before the tenant's
-    // chain key. Both precede the current, tenant-scoped head read and append.
+    // On MySQL, exclusive no-op upserts take the GLOBAL audit gate before the
+    // tenant's chain key, and a locking read of that key follows. All of them
+    // precede the current, tenant-scoped head read and append.
     expect(upserts).toEqual([
       { table: "audit_chain_locks", values: { chainKey: 0 }, set: { chainKey: 0 } },
       { table: "audit_chain_locks", values: { chainKey: 1 }, set: { chainKey: 1 } },
@@ -333,10 +336,15 @@ describe("when a roll rewrites a tenant's timestamps", () => {
       "begin",
       "upsert-lock audit_chain_locks 0",
       "upsert-lock audit_chain_locks 1",
+      "lock audit_chain_locks update",
+      "read audit_chain_locks",
       "lock audit_logs update",
       "read audit_logs",
       "insert audit_logs",
       "commit",
+    ]);
+    expect(wheres.filter((w) => w.table === "audit_chain_locks")).toEqual([
+      { table: "audit_chain_locks", fields: ["chainKey"], params: [1], locked: true },
     ]);
     expect(wheres.filter((w) => w.table === "audit_logs")).toEqual([
       { table: "audit_logs", fields: ["seq", "hash"], params: [1], locked: true },

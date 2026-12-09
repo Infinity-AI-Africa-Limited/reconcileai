@@ -311,11 +311,15 @@ describe("when Shopify Scope A evidence reaches its retention cutoff", () => {
     expect(receiptTx).toBeDefined();
     const inReceiptTx = fake.ops.filter(op => op.txId === receiptTx);
     const locks = inReceiptTx.filter(op => op.table === "audit_chain_locks");
-    expect(locks.map(op => ({ data: op.data, upsert: op.upsert }))).toEqual([
-      { data: { chainKey: 0 }, upsert: true },
-      { data: { chainKey: ORG_ID }, upsert: true },
+    // On MySQL: the cross-tenant gate, the tenant's key, then a locking read of
+    // that key, which is the lock TiDB is documented to take.
+    expect(locks.map(op => ({ kind: op.kind, data: op.data, upsert: op.upsert, locked: op.locked }))).toEqual([
+      { kind: "insert", data: { chainKey: 0 }, upsert: true, locked: false },
+      { kind: "insert", data: { chainKey: ORG_ID }, upsert: true, locked: false },
+      { kind: "select", data: null, upsert: false, locked: true },
     ]);
-    const chain = inReceiptTx.indexOf(locks[1]);
+    expect(locks[2].where?.params).toEqual([ORG_ID]);
+    const chain = inReceiptTx.indexOf(locks[2]);
     const firstAuditRow = inReceiptTx.findIndex(op => op.table === "audit_logs" && op.kind === "select" && op.locked);
     expect(firstAuditRow).toBeGreaterThan(chain);
   });

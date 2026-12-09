@@ -8,17 +8,24 @@
  * verification. The writer now takes a per-chain lock; the verifier accepts a
  * fork only where KNOWN_CONCURRENT_FORKS names it — chain, sequence and hash.
  */
-import { describe, it, expect } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { SQL, getTableName } from "drizzle-orm";
 import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { KNOWN_CONCURRENT_FORKS, auditTimestamp, computeRecordHash, verifyChain, type AuditChainFields, type AuditWriterVersion, type ChainRow, type KnownConcurrentFork } from "./auditChain";
-import { createAuditLog, type DbTransaction } from "./db";
+import { createAuditLog, resetAuditEngineProbeForTests, type DbTransaction } from "./db";
 
 // ─── The writer ─────────────────────────────────────────────────────────────
 
 const dialect = new MySqlDialect();
 
-function recordingExecutor(head: { seq: number; hash: string } | null) {
+const MYSQL = "8.0.46-0ubuntu0.24.04.5";
+const TIDB = "8.0.11-TiDB-v7.5.1-serverless";
+
+/**
+ * `engine` is what the database answers to SELECT VERSION(), or an Error when
+ * that question fails.
+ */
+function recordingExecutor(head: { seq: number; hash: string } | null, engine: string | Error = MYSQL) {
   const log: string[] = [];
   const inserted: Record<string, unknown>[] = [];
   /** The WHERE parameters of each read, by table — so a test can see WHICH row was locked. */
@@ -41,8 +48,14 @@ function recordingExecutor(head: { seq: number; hash: string } | null) {
     };
     return q;
   };
+  const execute = vi.fn(async () => {
+    log.push("probe engine");
+    if (engine instanceof Error) throw engine;
+    return [[{ version: engine }], []];
+  });
   const executor = {
     select,
+    execute,
     insert: (t: Parameters<typeof getTableName>[0]) => ({
       values: (v: Record<string, unknown>) => ({
         onDuplicateKeyUpdate: async () => { log.push(`upsert-lock ${getTableName(t)} ${JSON.stringify(v)}`); },
@@ -54,17 +67,24 @@ function recordingExecutor(head: { seq: number; hash: string } | null) {
       }),
     }),
   } as unknown as DbTransaction;
-  return { executor, log, inserted, whereParams };
+  return { executor, log, inserted, whereParams, execute };
 }
 
 describe("when an audit entry is appended", () => {
-  it("should take the chain's lock, then read the head with a LOCKING read, then append", async () => {
+  beforeEach(() => resetAuditEngineProbeForTests());
+
+  it("should take the gate, then the chain's lock, then read the head with a LOCKING read, then append", async () => {
     const { executor, log, inserted, whereParams } = recordingExecutor({ seq: 41, hash: "h41" });
     await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, executor);
+    // The lock read is THIS chain's row, not merely some row.
+    expect(whereParams.audit_chain_locks).toEqual([30001]);
     expect(whereParams.audit_logs).toEqual([30001]);
     expect(log).toEqual([
+      "probe engine",
       'upsert-lock audit_chain_locks {"chainKey":0}',
       'upsert-lock audit_chain_locks {"chainKey":30001}',
+      "lock-read audit_chain_locks update",
+      "read audit_chain_locks",
       "lock-read audit_logs update",
       "read audit_logs",
       "insert audit_logs",
@@ -73,9 +93,65 @@ describe("when an audit entry is appended", () => {
   });
 
   it("should lock the global chain under key 0, since it has no organisation row", async () => {
-    const { executor, log } = recordingExecutor(null);
+    const { executor, log, whereParams } = recordingExecutor(null);
     await createAuditLog({ userId: 7, organizationId: null, action: "a", entityType: "e" }, executor);
     expect(log.filter(line => line.startsWith("upsert-lock"))).toEqual(['upsert-lock audit_chain_locks {"chainKey":0}']);
+    expect(whereParams.audit_chain_locks).toEqual([0]);
+  });
+
+  it("should skip the cross-tenant gate on TiDB, which locks no gaps, and still lock the chain's row", async () => {
+    // Production runs TiDB. The gate there would make every tenant's audited
+    // transaction wait on every other's, preventing nothing.
+    const { executor, log, whereParams } = recordingExecutor({ seq: 41, hash: "h41" }, TIDB);
+    await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, executor);
+    expect(log).toEqual([
+      "probe engine",
+      'upsert-lock audit_chain_locks {"chainKey":30001}',
+      "lock-read audit_chain_locks update",
+      "read audit_chain_locks",
+      "lock-read audit_logs update",
+      "read audit_logs",
+      "insert audit_logs",
+    ]);
+    expect(whereParams.audit_chain_locks).toEqual([30001]);
+  });
+
+  it("should take the gate when the engine cannot be identified, and ask again next time", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const failing = recordingExecutor(null, new Error("connection reset"));
+      await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, failing.executor);
+      expect(failing.log.filter(line => line.startsWith("upsert-lock"))).toEqual([
+        'upsert-lock audit_chain_locks {"chainKey":0}',
+        'upsert-lock audit_chain_locks {"chainKey":30001}',
+      ]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      // A failed probe is not remembered: the next write asks, and can learn it is TiDB.
+      const tidb = recordingExecutor(null, TIDB);
+      await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, tidb.executor);
+      expect(tidb.execute).toHaveBeenCalledTimes(1);
+      expect(tidb.log.filter(line => line.startsWith("upsert-lock"))).toEqual(['upsert-lock audit_chain_locks {"chainKey":30001}']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("should take the gate when the server's version is empty or not text", async () => {
+    for (const answer of ["", null]) {
+      resetAuditEngineProbeForTests();
+      const { executor, log } = recordingExecutor(null, answer as unknown as string);
+      await createAuditLog({ userId: 7, organizationId: 30001, action: "a", entityType: "e" }, executor);
+      expect(log.filter(line => line.startsWith("upsert-lock"))[0], `version ${JSON.stringify(answer)}`).toBe('upsert-lock audit_chain_locks {"chainKey":0}');
+    }
+  });
+
+  it("should ask the engine once per process once it has answered", async () => {
+    const first = recordingExecutor(null, TIDB);
+    await createAuditLog({ userId: 7, organizationId: 5, action: "a", entityType: "e" }, first.executor);
+    const second = recordingExecutor(null, MYSQL);
+    await createAuditLog({ userId: 7, organizationId: 5, action: "a", entityType: "e" }, second.executor);
+    expect(first.execute).toHaveBeenCalledTimes(1);
+    expect(second.execute).not.toHaveBeenCalled();
   });
 
   it("should sign the entry as the serialised writer, so no old allowance can apply to it", async () => {

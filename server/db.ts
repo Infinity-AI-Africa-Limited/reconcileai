@@ -1488,28 +1488,88 @@ const auditRefusesPool: AuditAcceptsPool = false;
 void auditRefusesPool;
 
 /**
- * Take the audit index gate, then the organisation's chain lock, inside `db`.
+ * Whether the database takes gap locks, once a probe has said so. Undefined
+ * until then, and after a probe that failed, so the next audit write asks again.
+ */
+let auditEngineTakesGapLocks: boolean | undefined;
+
+/** Forget the probed engine, so a test can present another one. */
+export function resetAuditEngineProbeForTests(): void {
+  auditEngineTakesGapLocks = undefined;
+}
+
+/**
+ * Does this database lock the GAPS between index entries, as InnoDB does?
  *
- * InnoDB REPEATABLE READ locks gaps on the head query, including an empty
- * chain's range. Different tenants can lock the SAME gap and then deadlock
- * when both insert. Key 0 (also the global chain) serialises these reads and
- * appends across tenants. Keep the locking read: TiDB needs its current view.
- * This intentionally trades cross-tenant audit throughput for correctness.
+ * TiDB does not. Its documentation says so in those words ("TiDB does not
+ * currently support gap locking", pessimistic-transaction.md), and its
+ * VERSION() names it ("8.0.11-TiDB-v7.5.1"). MySQL does: CI, and every
+ * on-premise deployment. An engine we cannot identify is treated as gap-locking,
+ * since the gate below only costs throughput where it is not needed, while
+ * leaving it out where gaps are locked deadlocks audit writes.
  *
- * The no-op upsert takes an exclusive lock immediately. INSERT IGNORE on an
- * existing key takes a shared lock, letting waiters deadlock on upgrade.
- * Every audit write takes this first and then locks the chain's newest row. A
- * transaction that also reads the chain's rows under lock must take it BEFORE
- * those reads, or it can hold the newest row while a writer holding this lock
- * waits for it, and each waits on the other. Taking it again later in the same
- * transaction, as the audit write itself will, is free.
+ * Probed on the caller's own connection, not from the pool: a probe that waited
+ * for a free connection while every connection held a transaction waiting on
+ * it would stall them all.
+ */
+async function auditGapLocking(db: DbTransaction): Promise<boolean> {
+  if (auditEngineTakesGapLocks !== undefined) return auditEngineTakesGapLocks;
+  try {
+    const [rows] = (await db.execute(sql`SELECT VERSION() AS version`)) as unknown as [Array<{ version?: unknown }>];
+    const version = rows?.[0]?.version;
+    if (typeof version !== "string" || version === "") return true;
+    auditEngineTakesGapLocks = !/tidb/i.test(version);
+    return auditEngineTakesGapLocks;
+  } catch (error) {
+    console.warn("[Database] Could not identify the database engine; taking the audit gate:", loggableError(error));
+    return true;
+  }
+}
+
+/**
+ * Lock the organisation's audit chain inside `db`, until it commits.
+ *
+ * Every audit write takes this, and then reads the chain's newest entry with a
+ * locking read. A transaction that also reads the chain's rows under lock must
+ * take it BEFORE those reads, or it can hold the newest row while a writer
+ * holding this lock waits for it, and each waits on the other. Taking it again
+ * later in the same transaction, as the audit write itself will, is free.
+ *
+ * Three steps, each for a reason:
+ *
+ * 1. **The gate (key 0), on a gap-locking engine only.** InnoDB's locking read
+ *    of a chain's head also locks the GAP after it, and an empty chain's range
+ *    is a gap too. Gap locks do not block each other, but an insert waits on
+ *    any other transaction's lock on its gap. So two tenants whose entries fall
+ *    in one gap each lock it, each insert, and each waits on the other: error
+ *    1213. Key 0 serialises audit writes across tenants, so no two of them hold
+ *    gap locks on the chain index at once. Where gaps are not locked (TiDB), no
+ *    such cycle can form, and the gate would only make every tenant's audited
+ *    transaction wait on every other's, until each commits.
+ *
+ * 2. **An upsert on each key, not INSERT IGNORE.** On a key that already exists,
+ *    INSERT IGNORE takes a SHARED lock; two writers can then both hold it, and
+ *    deadlock when each asks to make it exclusive. The no-op upsert takes the
+ *    exclusive lock at once, so waiters queue.
+ *
+ * 3. **A locking read of the chain's own row. Do not remove it.** It is the lock
+ *    production's per-chain order rests on. The upsert locks the row on MySQL,
+ *    but TiDB documents a pessimistic lock "on the modified rows" for INSERT,
+ *    and a no-op upsert of an existing row modifies nothing. TiDB documents
+ *    that a point read FOR UPDATE locks its key, present or not, under
+ *    REPEATABLE READ (pessimistic-transaction.md). CI runs MySQL, so no test
+ *    here can show what TiDB does without this read. Where the upsert already
+ *    holds the lock, it costs nothing.
  */
 export async function lockAuditChain(db: DbTransaction, organizationId: number | null): Promise<void> {
   const chainKey = organizationId ?? 0;
-  for (const key of chainKey === 0 ? [0] : [0, chainKey]) {
+  const keys = chainKey !== 0 && (await auditGapLocking(db)) ? [0, chainKey] : [chainKey];
+  for (const key of keys) {
     await db.insert(auditChainLocks).values({ chainKey: key })
       .onDuplicateKeyUpdate({ set: { chainKey: key } });
   }
+  await db.select({ chainKey: auditChainLocks.chainKey }).from(auditChainLocks)
+    .where(eq(auditChainLocks.chainKey, chainKey)).for("update");
 }
 
 /**

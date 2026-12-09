@@ -53,6 +53,8 @@ describe("when createAuditLog writes an entry", () => {
     const q = { from: () => q, where: () => q, orderBy: () => q, limit: () => q, for: () => q, then: (r: (v: unknown[]) => unknown) => Promise.resolve([]).then(r) };
     const executor = {
       select: () => q,
+      // What MySQL answers to SELECT VERSION(): a gap-locking engine.
+      execute: async () => [[{ version: "8.0.46" }], []],
       insert: (t: Parameters<typeof getTableName>[0]) => ({
         values: (v: Record<string, unknown>) => ({
           onDuplicateKeyUpdate: async () => {},
