@@ -548,8 +548,33 @@ read_orders, read_payment, read_store_information, read_returns, read_gift_card
 > `reconcileai-dev`, and read the changelog for every endpoint in §2B.14 first.
 > Versions before `v20250301` were retired on 2026-09-30. See §2B.14.
 
-**Rate Limiting:** Leaky bucket — burst 40, drain 4 req/s per store. Implementation
-uses a conservative 3 req/s ceiling with exponential backoff on 429.
+**Rate Limiting:** Leaky bucket — burst 40, drain 4 req/s per store. The client
+sends one request per store every 250 ms (`rateLimiter.ts`, i.e. 4 req/s, not
+the 3 this line once said). A 429 is retried up to three times:
+- the wait is SHOPLINE's `Retry-After` when that is a whole number of seconds,
+  and 2 seconds otherwise (an HTTP-date included);
+- it doubles with each retry and is capped at 30 seconds
+  (`SHOPLINE_MAX_RETRY_WAIT_MS`).
+
+**Request deadline (since December 2026):** every attempt is abandoned after 30
+seconds, its body included (`requestDeadline.ts`). That covers API calls and the
+token create and refresh calls. So one call ends within about three and a half
+minutes however SHOPLINE answers. Before this, only webhook registration had a
+deadline. Every other request waited on Node's fetch defaults: 300 seconds for
+the headers, then 300 seconds between body chunks, with no limit overall.
+- **A timeout is never retried.** It is a `ShoplineRequestTimeoutError`, not a
+  `ShoplineApiError`, because SHOPLINE may still act on a request it did not
+  answer.
+- **It reaches `lastSyncError` naming the endpoint:**
+  `SHOPLINE API timeout on /orders.json: …`.
+- **Page sizes checked against synthetic data only (December 2026).** The
+  largest pages requested are 100 orders and 250 payment transactions.
+  - 100 orders of five line items is about 1 MB of JSON. It misses the deadline
+    only below about 35 KB/s.
+  - 100 orders of thirty line items is about 4.4 MB. Over a socket throttled to
+    256 KB/s it read in 17.5 seconds.
+  - SHOPLINE's own time to build a page was not measured: the development
+    stores are blank.
 
 **Webhook Delivery Contract:**
 - Must ack within **5 seconds** (queue-first design)
@@ -572,7 +597,8 @@ The SHOPLINE connector follows the same pattern as `server/connectors/woodcore/`
 | `signature.ts` | Three HMAC-SHA256 modes (GET sorted params, webhook body, POST body+timestamp); tolerant hex/base64; `timingSafeEqual` |
 | `auth.ts` | OAuth handlers: install-request verify → authorize redirect; callback verify → token create; proactive refresh at 9h |
 | `tokenStore.ts` | AES-256-GCM encrypted token persistence (`tk1:` envelope format); key derived from `JWT_SECRET`; auto-refresh on read |
-| `apiClient.ts` | Signed/Bearer REST client: version pinning, link-header pagination, 429 backoff (≤3 rps), `traceId` logging |
+| `apiClient.ts` | Signed/Bearer REST client: version pinning, link-header pagination, 4 req/s per store, capped 429 backoff, `traceId` logging |
+| `requestDeadline.ts` | The 30-second deadline on every attempt to reach SHOPLINE, body included, for the API client and token create/refresh (§2B.3) |
 | `ingest.ts` | Normalises SHOPLINE orders/payments/payouts → canonical `transactions` rows with `rawData` metadata contract |
 | `webhookHandler.ts` | Express receiver: raw-body HMAC verify → resolve store → dedupe on `X-Shopline-Webhook-Id` → persist → process inline → ack 200 |
 | `billingWebhook.ts` | Billing lifecycle: the 3 `appsubscription/*` topics → `sl_connector_subscriptions` state machine; `paid` applied once per charge via `sl_connector_billing_charges` (§2B.2) |
@@ -700,6 +726,10 @@ missed webhook could wait most of a day.
   - A poll that never finishes holds the chain until it does. It is not cut off:
     an abandoned poll keeps its database connections, and the polls after it
     would wait on the same locks and pile up.
+    - Since December 2026 no SHOPLINE request in it waits more than 30 seconds
+      for an answer, or 30 seconds between 429 retries (§2B.3).
+    - A poll over many stores and pages can still run long, and nothing bounds
+      a wait on the database.
 - **What is proven, and what is not:**
   - The chain is proven against a real Redis, with two instances on one queue
     (`server/shoplinePoll.redis.test.ts`), but only locally. CI has no Redis, so
@@ -753,9 +783,10 @@ against four, and skipped the daily batch on 2026-12-02.
       sees what the first check registered;
     - the lease is renewed right before each attempt to register, **retries
       included** (`ShoplineAttemptGuard`, `apiClient.ts`). After a 429 the
-      client waits as long as SHOPLINE's `Retry-After` says, so renewing only
-      before each topic let a retry outlive the lease (Greptile, #250). A check
-      that lost its lease stops, with the request unsent;
+      client waited as long as SHOPLINE's `Retry-After` said, so renewing only
+      before each topic let a retry outlive the lease (Greptile, #250). The
+      wait is now capped at 30 seconds (§2B.3). A check that lost its lease
+      stops, with the request unsent;
     - each attempt is abandoned after 30 seconds, so one sent just after a
       renewal ends long before the 15-minute lease could lapse;
     - a registration with no definite answer (a timeout, a broken connection, a

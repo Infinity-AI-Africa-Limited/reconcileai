@@ -20,10 +20,11 @@
  *   It lists only after the first released it, so it sees what the first
  *   registered.
  * - The lease is renewed right before each attempt to register, retries
- *   included. A retry can follow a 429 by as long as SHOPLINE's `Retry-After`
- *   says (Greptile, #250), so renewing only before each topic let a retry
- *   outlive the lease. A check that lost its lease to another check stops,
- *   unsent, rather than race the new holder.
+ *   included. A retry followed a 429 by as long as SHOPLINE's `Retry-After`
+ *   said (Greptile, #250), so renewing only before each topic let a retry
+ *   outlive the lease. The wait is now capped (SHOPLINE_MAX_RETRY_WAIT_MS,
+ *   apiClient.ts). A check that lost its lease to another check stops, unsent,
+ *   rather than race the new holder.
  * - Each attempt is abandoned after SHOPLINE_WEBHOOK_ATTEMPT_TIMEOUT_MS. Sent
  *   just after a renewal, it therefore ends long before the lease could lapse.
  * - A registration that ended without a definite answer (a timeout, a broken
