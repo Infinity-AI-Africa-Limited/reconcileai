@@ -79,6 +79,7 @@ const NAV_ICONS: Record<string, React.ElementType> = {
   "/daily-control": ClipboardCheck,
   "/super-agent": Sparkles,
   "/exception-intelligence": Network,
+  "/investigations": ClipboardList,
   "/demo-dashboard": LayoutGrid,
   "/distributors": Building2,
   "/corporate-pilot-controls": ClipboardCheck,

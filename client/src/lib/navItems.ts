@@ -127,6 +127,9 @@ export const NAV_ITEMS: NavEntry[] = [
   // AI boundary in Pilot Controls.
   { label: "Super Agent", path: "/super-agent", group: "main", segments: ["financial_services", "super_admin"] },
   { label: "Exception Intelligence", path: "/exception-intelligence", group: "main", segments: ["financial_services", "super_admin"] },
+  // Visibility is not operations authority: the page uses execution.access and
+  // the selected run's canOperate flag, never the viewer's role.
+  { label: "Investigations", path: "/investigations", group: "main", segments: ["financial_services", "super_admin"] },
   { label: "Demo Dashboard", path: "/demo-dashboard", group: "main", staffOnly: true },
   { label: "Distributor Registry", path: "/distributors", group: "main", segments: ["corporate_b2b"] },
   { label: "Pilot Controls", path: "/corporate-pilot-controls", group: "main", roles: ["admin", "cfo"], segments: ["corporate_b2b"], strictSegment: true },

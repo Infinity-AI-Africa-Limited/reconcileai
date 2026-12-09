@@ -26,6 +26,7 @@ import Integrations from "./pages/Integrations";
 import Schedules from "./pages/Schedules";
 import Monitor from "./pages/Monitor";
 import ExceptionIntelligence from "./pages/ExceptionIntelligence";
+import Investigations from "./pages/Investigations";
 import SaladAfricaPOC from "./pages/SaladAfricaPOC";
 import AgeTracker from "./pages/AgeTracker";
 import PocHub from "./pages/PocHub";
@@ -269,6 +270,8 @@ function Router() {
       <Route path="/modules">{() => <DashboardPage component={ModuleConfiguration} />}</Route>
       <Route path="/super-agent">{() => <DashboardPage component={SuperAgent} />}</Route>
       <Route path="/exception-intelligence">{() => <DashboardPage component={ExceptionIntelligence} />}</Route>
+      <Route path="/investigations">{() => <DashboardPage component={Investigations} />}</Route>
+      <Route path="/investigations/:runId">{() => <DashboardPage component={Investigations} />}</Route>
       <Route path="/age-tracker">{() => <DashboardPage component={AgeTracker} />}</Route>
       <Route path="/distributors">{() => <DashboardPage component={DistributorRegistry} />}</Route>
       <Route path="/corporate-pilot-controls">{() => <DashboardPage component={CorporateB2BPilotControls} />}</Route>

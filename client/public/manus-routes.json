@@ -1,0 +1,256 @@
+{
+  "routes": [
+    {
+      "path": "/"
+    },
+    {
+      "path": "/404"
+    },
+    {
+      "path": "/admin"
+    },
+    {
+      "path": "/admin/assessments"
+    },
+    {
+      "path": "/admin/poc"
+    },
+    {
+      "path": "/admin/roadmap-access"
+    },
+    {
+      "path": "/admin/super-admin"
+    },
+    {
+      "path": "/admin/super-admin/analytics"
+    },
+    {
+      "path": "/admin/super-admin/orgs"
+    },
+    {
+      "path": "/admin/super-admin/users"
+    },
+    {
+      "path": "/admin/users"
+    },
+    {
+      "path": "/age-tracker"
+    },
+    {
+      "path": "/anomalies"
+    },
+    {
+      "path": "/api-ingestion"
+    },
+    {
+      "path": "/audit"
+    },
+    {
+      "path": "/banks"
+    },
+    {
+      "path": "/bucket-config"
+    },
+    {
+      "path": "/cbn-compliance"
+    },
+    {
+      "path": "/channels"
+    },
+    {
+      "path": "/compliance"
+    },
+    {
+      "path": "/compliance-assessment"
+    },
+    {
+      "path": "/compliance-assessment/quiz"
+    },
+    {
+      "path": "/compliance-assessment/result/:token"
+    },
+    {
+      "path": "/compliance-assessment/unsubscribe/:token"
+    },
+    {
+      "path": "/control-fit"
+    },
+    {
+      "path": "/corporate-b2b"
+    },
+    {
+      "path": "/corporate-pilot-controls"
+    },
+    {
+      "path": "/daily-control"
+    },
+    {
+      "path": "/dashboard"
+    },
+    {
+      "path": "/dashboard/auditor"
+    },
+    {
+      "path": "/dashboard/cfo"
+    },
+    {
+      "path": "/dashboard/operations"
+    },
+    {
+      "path": "/demo-dashboard"
+    },
+    {
+      "path": "/deployment-runbook"
+    },
+    {
+      "path": "/distributors"
+    },
+    {
+      "path": "/docs/:docName"
+    },
+    {
+      "path": "/documentation"
+    },
+    {
+      "path": "/email-forwarding"
+    },
+    {
+      "path": "/email-settings"
+    },
+    {
+      "path": "/exception-intelligence"
+    },
+    {
+      "path": "/exceptions"
+    },
+    {
+      "path": "/fintechs"
+    },
+    {
+      "path": "/home"
+    },
+    {
+      "path": "/integrations"
+    },
+    {
+      "path": "/investigations"
+    },
+    {
+      "path": "/investigations/:runId"
+    },
+    {
+      "path": "/lapo-poc"
+    },
+    {
+      "path": "/login"
+    },
+    {
+      "path": "/magic-login"
+    },
+    {
+      "path": "/mobile-money-poc"
+    },
+    {
+      "path": "/modules"
+    },
+    {
+      "path": "/monitor"
+    },
+    {
+      "path": "/payment-processors"
+    },
+    {
+      "path": "/poc-report/:token"
+    },
+    {
+      "path": "/privacy"
+    },
+    {
+      "path": "/r/:token"
+    },
+    {
+      "path": "/reconciliation"
+    },
+    {
+      "path": "/reports"
+    },
+    {
+      "path": "/reports/:id"
+    },
+    {
+      "path": "/review"
+    },
+    {
+      "path": "/roadmap"
+    },
+    {
+      "path": "/roadmap-access"
+    },
+    {
+      "path": "/roi-calculator"
+    },
+    {
+      "path": "/salad-africa-poc"
+    },
+    {
+      "path": "/sample-data"
+    },
+    {
+      "path": "/schedules"
+    },
+    {
+      "path": "/settlement-monitor"
+    },
+    {
+      "path": "/sftp-config"
+    },
+    {
+      "path": "/shared-report/:token"
+    },
+    {
+      "path": "/shopify/app"
+    },
+    {
+      "path": "/shopify/error"
+    },
+    {
+      "path": "/shopline-review"
+    },
+    {
+      "path": "/shopline/connect"
+    },
+    {
+      "path": "/shopline/error"
+    },
+    {
+      "path": "/shopline/sync-status"
+    },
+    {
+      "path": "/shopline/welcome"
+    },
+    {
+      "path": "/super-agent"
+    },
+    {
+      "path": "/support"
+    },
+    {
+      "path": "/technical-handover"
+    },
+    {
+      "path": "/terms"
+    },
+    {
+      "path": "/transactions"
+    },
+    {
+      "path": "/upload"
+    },
+    {
+      "path": "/woodcore-connector"
+    },
+    {
+      "path": "/woodcore-poc"
+    }
+  ]
+}
