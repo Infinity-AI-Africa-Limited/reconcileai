@@ -28,8 +28,9 @@ type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(done => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 function verifySigned(rows: AuditLog[]) {
@@ -53,6 +54,10 @@ async function outcome(work: Promise<unknown>): Promise<string> {
 const base = 1_500_000_000 + Math.floor(Math.random() * 25_000_000) * 16;
 const id = (offset: number) => base + offset;
 const ALL_ORGS = Array.from({ length: 16 }, (_, n) => id(n));
+// Longer than untilWaiting's ten-second deadline. A wait that never comes then
+// fails inside its own test, after its finally has released every lock, instead
+// of being cut off by the default five-second timeout while it still holds them.
+const LOCK_TEST_TIMEOUT_MS = 30_000;
 
 describe.runIf(local)("when audit writers contend on real MySQL", () => {
   let db: Db;
@@ -83,23 +88,25 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
     return Number(rows[0].id);
   }
 
-  /** The table a connection's blocked lock request is on, or null while it waits on nothing. */
-  async function waitingOn(connection: number): Promise<string | null> {
+  interface LockWait { table: string; key: string | null }
+
+  /** What THIS connection's blocked lock request is on (table and key), or null while it waits on nothing. */
+  async function waitingOn(connection: number): Promise<LockWait | null> {
     const [rows] = (await db.execute(sql`
-      SELECT l.OBJECT_NAME AS objectName
+      SELECT l.OBJECT_NAME AS objectName, l.LOCK_DATA AS lockData
       FROM performance_schema.data_lock_waits w
       JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
       JOIN performance_schema.threads t ON t.THREAD_ID = w.REQUESTING_THREAD_ID
       WHERE t.PROCESSLIST_ID = ${connection}
-      LIMIT 1`)) as unknown as [Array<{ objectName: string }>];
-    return rows[0]?.objectName ?? null;
+      LIMIT 1`)) as unknown as [Array<{ objectName: string; lockData: string | null }>];
+    return rows[0] ? { table: rows[0].objectName, key: rows[0].lockData } : null;
   }
 
-  async function untilWaiting(connection: number, onTable?: string): Promise<string> {
+  async function untilWaiting(connection: number, onTable?: string): Promise<LockWait> {
     const deadline = Date.now() + 10_000;
     for (;;) {
       const on = await waitingOn(connection);
-      if (on && (!onTable || on === onTable)) return on;
+      if (on && (!onTable || on.table === onTable)) return on;
       if (Date.now() > deadline) throw new Error(`connection ${connection} never waited${onTable ? ` on ${onTable}` : ""}`);
       await new Promise(done => setTimeout(done, 10));
     }
@@ -112,8 +119,10 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
       connection.resolve(await connectionId(tx));
       await createAuditLog({ organizationId, action, entityType: "test" }, tx);
     });
-    // Settled by outcome() later; never left unhandled meanwhile.
-    done.catch(() => undefined);
+    // Settled by outcome() later; never left unhandled meanwhile. A transaction
+    // that fails before reporting its connection must not leave a test waiting.
+    done.catch(error => connection.reject(error));
+    connection.promise.catch(() => undefined);
     return { connection: connection.promise, done };
   }
 
@@ -130,6 +139,16 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
     return { release: () => { release.resolve(); return holding; } };
   }
 
+  /**
+   * Release the holder and settle every writer started, whatever happened. A
+   * check that fails midway must not leave locks or writers behind to block
+   * the next test or the cleanup.
+   */
+  async function releaseAndSettle(holder: { release: () => Promise<unknown> }, writers: Array<{ done: Promise<unknown> }>) {
+    const held = await outcome(holder.release());
+    return { held, writers: await Promise.all(writers.map(writer => outcome(writer.done))) };
+  }
+
   it("should keep two tenants' writers from deadlocking on one index gap", async () => {
     // Two tenants with an entry each bound a gap no other rows fall into. Three
     // tenants with no entries yet sit inside it.
@@ -142,22 +161,28 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
     const gap = await holdLocks(tx => tx.select({ seq: auditLogs.sequenceNumber }).from(auditLogs)
       .where(eq(auditLogs.organizationId, holder)).orderBy(desc(auditLogs.sequenceNumber)).limit(1).for("update"));
 
-    const a = appendInOwnTransaction(first, "synthetic_gap_append");
-    // A has read its own head, locking the gap too, and is inserting into it.
-    await untilWaiting(await a.connection, "audit_logs");
-    const b = appendInOwnTransaction(second, "synthetic_gap_append");
-    // The old writer let B read its head and lock the gap as well. It then
-    // waited to insert, as A was. Now B waits at the gate before any read.
-    await untilWaiting(await b.connection);
-    await gap.release();
+    const writers: Array<ReturnType<typeof appendInOwnTransaction>> = [];
+    let settled: Awaited<ReturnType<typeof releaseAndSettle>>;
+    try {
+      writers.push(appendInOwnTransaction(first, "synthetic_gap_append"));
+      // A has read its own head, locking the gap too, and is inserting into it.
+      await untilWaiting(await writers[0].connection, "audit_logs");
+      writers.push(appendInOwnTransaction(second, "synthetic_gap_append"));
+      // The old writer let B read its head and lock the gap as well. It then
+      // waited to insert, as A was. Now B waits at the gate (key 0, which A
+      // holds) before any read.
+      expect(await untilWaiting(await writers[1].connection)).toEqual({ table: "audit_chain_locks", key: "0" });
+    } finally {
+      settled = await releaseAndSettle(gap, writers);
+    }
 
-    expect(await Promise.all([outcome(a.done), outcome(b.done)])).toEqual(["committed", "committed"]);
+    expect(settled).toEqual({ held: "committed", writers: ["committed", "committed"] });
     for (const org of [first, second]) {
       const rows = await chainOf(org);
       expect(rows.map(row => row.sequenceNumber)).toEqual([1]);
       expect(verifySigned(rows).valid).toBe(true);
     }
-  });
+  }, LOCK_TEST_TIMEOUT_MS);
 
   it("should hand a held chain lock to queued writers one at a time, not deadlock them", async () => {
     const org = id(14);
@@ -168,19 +193,24 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
     const chain = await holdLocks(tx => tx.select({ chainKey: auditChainLocks.chainKey }).from(auditChainLocks)
       .where(inArray(auditChainLocks.chainKey, [0, org])).for("update"));
 
-    const a = appendInOwnTransaction(org, "synthetic_queued");
-    await untilWaiting(await a.connection, "audit_chain_locks");
-    const b = appendInOwnTransaction(org, "synthetic_queued");
-    await untilWaiting(await b.connection, "audit_chain_locks");
-    // INSERT IGNORE queued them for a SHARED lock, granted to both at once.
-    // Each then asked for it exclusively, waiting on the other.
-    await chain.release();
+    const writers: Array<ReturnType<typeof appendInOwnTransaction>> = [];
+    let settled: Awaited<ReturnType<typeof releaseAndSettle>>;
+    try {
+      writers.push(appendInOwnTransaction(org, "synthetic_queued"));
+      await untilWaiting(await writers[0].connection, "audit_chain_locks");
+      writers.push(appendInOwnTransaction(org, "synthetic_queued"));
+      await untilWaiting(await writers[1].connection, "audit_chain_locks");
+      // INSERT IGNORE queued them for a SHARED lock, granted to both at once.
+      // Each then asked for it exclusively, waiting on the other.
+    } finally {
+      settled = await releaseAndSettle(chain, writers);
+    }
 
-    expect(await Promise.all([outcome(a.done), outcome(b.done)])).toEqual(["committed", "committed"]);
+    expect(settled).toEqual({ held: "committed", writers: ["committed", "committed"] });
     const rows = await chainOf(org);
     expect(rows.map(row => row.sequenceNumber)).toEqual([1, 2, 3]);
     expect(verifySigned(rows).valid).toBe(true);
-  });
+  }, LOCK_TEST_TIMEOUT_MS);
 
   it("should block a different tenant at the index gate before either reads the head", async () => {
     const orgs = [id(0), id(1)];
@@ -194,35 +224,34 @@ describe.runIf(local)("when audit writers contend on real MySQL", () => {
     });
     await held.promise;
     let secondReachedHead = false;
+    const secondConnection = deferred<number>();
     const second = db.transaction(async tx => {
+      secondConnection.resolve(await connectionId(tx));
       await lockAuditChain(tx, orgs[1]);
       secondReachedHead = true;
       await createAuditLog({ organizationId: orgs[1], action: "synthetic_append", entityType: "test" }, tx);
     });
+    second.catch(error => secondConnection.reject(error));
+    secondConnection.promise.catch(() => undefined);
+    let settled: string[];
     try {
-      // Observe a real database lock wait, not a sleep-based assumption. On the
-      // old writer the second tenant passes its separate lock and fails this.
-      const deadline = Date.now() + 2_000;
-      let waiting = false;
-      while (!waiting && !secondReachedHead && Date.now() < deadline) {
-        const [rows] = await db.execute(sql`SELECT 1 FROM performance_schema.data_lock_waits w
-          JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
-          WHERE l.OBJECT_NAME = 'audit_chain_locks' AND l.LOCK_DATA = '0' LIMIT 1`);
-        waiting = Array.isArray(rows) && rows.length > 0;
-        if (!waiting) await new Promise(done => setTimeout(done, 10));
-      }
+      // Observe THIS writer's own lock wait, on the gate's row (key 0), not a
+      // sleep or any session's wait. On the old writer the second tenant
+      // passes its separate lock and never waits here.
+      const wait = await untilWaiting(await secondConnection.promise, "audit_chain_locks");
+      expect(wait).toEqual({ table: "audit_chain_locks", key: "0" });
       expect(secondReachedHead).toBe(false);
-      expect(waiting).toBe(true);
     } finally {
       release.resolve();
-      await Promise.all([first, second]);
+      settled = await Promise.all([outcome(first), outcome(second)]);
     }
+    expect(settled).toEqual(["committed", "committed"]);
     for (const org of orgs) {
       const rows = await chainOf(org);
       expect(rows.map(row => row.sequenceNumber)).toEqual([1]);
       expect(verifySigned(rows).valid).toBe(true);
     }
-  });
+  }, LOCK_TEST_TIMEOUT_MS);
 
   it("should serialize three writers on an existing chain without forks", async () => {
     const org = id(2);
