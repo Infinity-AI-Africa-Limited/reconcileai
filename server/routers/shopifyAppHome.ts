@@ -28,18 +28,27 @@ import { createShopifyCaseProcedures } from "./shopifyAppHomeCases";
  * authenticator also exchanges it for a current-user ONLINE token and checks
  * order access before any protected procedure. These procedures never read
  * `ctx.user`; tenant/store binding comes only from the verified Shopify shop.
+ *
+ * A query may rely on an allowed decision under a minute old; anything else
+ * checks Shopify live (`authorizeShopifyCurrentStaff`).
  */
-export const embeddedProcedure = publicProcedure.use(async ({ ctx, next }) => {
+export const embeddedProcedure = publicProcedure.use(async ({ ctx, type, next }) => {
   try {
-    const shopify = await authenticateShopifyEmbeddedRequest(ctx.req.headers?.authorization);
+    const shopify = await authenticateShopifyEmbeddedRequest(ctx.req.headers?.authorization, {}, {
+      freshness: type === "query" ? "recent" : "live",
+    });
     return next({ ctx: { ...ctx, shopify } });
   } catch (error) {
-    if (error instanceof ShopifyEmbeddedAuthError && shopifyEmbeddedAuthHttpStatus(error) === 401) {
-      throw appHomeError("UNAUTHORIZED", "authentication_required");
+    const status = error instanceof ShopifyEmbeddedAuthError ? shopifyEmbeddedAuthHttpStatus(error) : 503;
+    // Only the current-staff check sets a detail, and it runs only for a token
+    // that verified against an active store, so this cannot be flooded with
+    // junk tokens. Static fields only: a step, a provider HTTP status, a store id.
+    const detail = error instanceof ShopifyEmbeddedAuthError && error.detail ? { ...error.detail } : {};
+    if (status !== 503 && error instanceof ShopifyEmbeddedAuthError && error.detail) {
+      console.warn("[shopify-app-home] current staff refused", { status, ...detail });
     }
-    if (error instanceof ShopifyEmbeddedAuthError && shopifyEmbeddedAuthHttpStatus(error) === 403) {
-      throw appHomeError("FORBIDDEN", "required_permissions_not_granted");
-    }
+    if (status === 401) throw appHomeError("UNAUTHORIZED", "authentication_required");
+    if (status === 403) throw appHomeError("FORBIDDEN", "required_permissions_not_granted");
     // A refused token is an answer; an outage is a failure and is logged. The
     // auth error's own code is static (CONFIG_UNAVAILABLE says the deployment
     // is missing its Shopify credentials). Anything else is named by its type
@@ -49,7 +58,7 @@ export const embeddedProcedure = publicProcedure.use(async ({ ctx, next }) => {
       ? { error: error.name, errorCode: error.code }
       : loggableError(error);
     console.error("[shopify-app-home] authentication service failed", {
-      category: "unavailable", error: kind, ...(errorCode ? { errorCode } : {}),
+      category: "unavailable", error: kind, ...(errorCode ? { errorCode } : {}), ...detail,
     });
     throw appHomeError("SERVICE_UNAVAILABLE", "service_unavailable");
   }

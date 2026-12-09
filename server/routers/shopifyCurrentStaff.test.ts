@@ -11,6 +11,7 @@ vi.mock("../connectors/shopify/manualSync", async original => ({ ...(await origi
 vi.mock("../connectors/shopify/settlementEvidence", async original => ({ ...(await original<typeof import("../connectors/shopify/settlementEvidence")>()), importShopifySettlementEvidence: state.evidence }));
 
 import { shopifyAppHomeRouter } from "./shopifyAppHome";
+import { resetShopifyCurrentStaffDecisionsForTests } from "../connectors/shopify/currentStaffAuthorization";
 import { casesDb } from "../connectors/shopify/casesDb.testkit";
 import { scriptedDb } from "../connectors/shopify/scriptedDb.testkit";
 
@@ -53,6 +54,7 @@ function invoke(app: ReturnType<typeof caller>, operation: Operation) {
 }
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(NOW);
+  resetShopifyCurrentStaffDecisionsForTests();
   state.sync.mockReset().mockResolvedValue({ requestId: 777, requestNumber: 1, requestedAt: NOW });
   state.evidence.mockReset().mockResolvedValue({ committed: false, headers: [], mapping: {}, missingRequired: [], totalRows: 0,
     parseErrors: [], unalignedRows: 0, access_token: "synthetic-online-token", associated_user: { email: "private@example.invalid" } });
@@ -85,17 +87,75 @@ describe("embedded current-staff entitlement boundary", () => {
     if (operation === "preview" || operation === "commit") expect(state.evidence).toHaveBeenCalledWith({ ...store, shopifyUserId: "123" },
       { ...input, dryRun: operation === "preview" }, state.db);
   });
-  it("does not let one user's prior access authorize another user or survive revocation", async () => {
+  it("does not let one user's prior access authorize another user", async () => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
-      .mockResolvedValueOnce(Response.json(online("", 456)))
-      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }));
+      .mockResolvedValueOnce(Response.json(online("", 456)));
     vi.stubGlobal("fetch", send);
     expect((await caller(await token()).exceptionList()).total).toBe(3);
     const previousQueries = cases.queries.length;
     await expect(caller(await token("456")).exceptionList()).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(caller(await token()).exceptionList()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     expect(cases.queries).toHaveLength(previousQueries);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+  it("lets polled reads rely on an allowed decision for under a minute, then catches revocation", async () => {
+    const { cases } = database();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }));
+    vi.stubGlobal("fetch", send);
+    expect((await caller(await token()).exceptionList()).total).toBe(3);
+    // A page polling every five seconds for most of a minute makes no further provider call.
+    for (let poll = 1; poll <= 11; poll += 1) {
+      vi.setSystemTime(NOW.getTime() + poll * 5_000);
+      expect((await caller(await token()).exceptionList()).total).toBe(3);
+    }
+    expect(send).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(NOW.getTime() + 60_000);
+    const previousQueries = cases.queries.length;
+    await expect(caller(await token()).exceptionList()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(cases.queries).toHaveLength(previousQueries);
+  });
+  it("checks every write live, and a refused write ends the read decision at once", async () => {
+    const { cases } = database();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json(online("")));
+    vi.stubGlobal("fetch", send);
+    expect((await caller(await token()).exceptionList()).total).toBe(3);
+    await caller(await token()).syncNow();
+    expect(send).toHaveBeenCalledTimes(4);
+    await expect(caller(await token()).importSettlementEvidence(input)).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    expect(state.evidence).not.toHaveBeenCalled();
+    const previousQueries = cases.queries.length;
+    await expect(caller(await token()).exceptionList()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(send).toHaveBeenCalledTimes(7);
+    expect(cases.queries).toHaveLength(previousQueries);
+  });
+  it("makes one provider check for reads that arrive together", async () => {
+    database();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe());
+    vi.stubGlobal("fetch", send);
+    const bearer = await token();
+    await Promise.all([caller(bearer).exceptionList(), caller(bearer).exceptionDetail({ caseId: 1 }), caller(bearer).exceptionList({ status: "all" })]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("logs which step refused, and nothing from the provider", async () => {
+    database();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(online("")))
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(Response.json({ errors: [{ message: "secret-provider-text", extensions: { code: "INTERNAL_SERVER_ERROR" } }] }));
+    vi.stubGlobal("fetch", send);
+    await expect(caller(await token()).exceptionList()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(warn).toHaveBeenCalledWith("[shopify-app-home] current staff refused", { status: 403, reason: "scope_missing", storeId: 7 });
+    await expect(caller(await token()).syncNow()).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(error).toHaveBeenCalledWith("[shopify-app-home] authentication service failed", {
+      category: "unavailable", error: "ShopifyEmbeddedAuthError", errorCode: "SERVICE_UNAVAILABLE", reason: "probe_errors", storeId: 7,
+    });
+    expect(JSON.stringify([warn.mock.calls, error.mock.calls])).not.toMatch(/secret-provider-text|synthetic-online-token|private@/);
   });
   it("refuses exchange user mismatch and signed shop/store mismatch before local evidence reads", async () => {
     const { cases } = database();

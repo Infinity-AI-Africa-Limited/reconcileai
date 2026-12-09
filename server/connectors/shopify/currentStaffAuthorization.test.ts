@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV } from "../../_core/env";
-import { authorizeShopifyCurrentStaffOrders, SHOPIFY_CURRENT_STAFF_ORDER_PROBE, ShopifyCurrentStaffError } from "./currentStaffAuthorization";
+import {
+  authorizeShopifyCurrentStaff,
+  authorizeShopifyCurrentStaffOrders,
+  SHOPIFY_CURRENT_STAFF_CALL_TIMEOUT_MS,
+  SHOPIFY_CURRENT_STAFF_DECISION_TTL_MS,
+  SHOPIFY_CURRENT_STAFF_ORDER_PROBE,
+  ShopifyCurrentStaffDecisions,
+  ShopifyCurrentStaffError,
+} from "./currentStaffAuthorization";
 
 const SHOP = "synthetic.myshopify.com";
 const NOW = Date.parse("2026-12-08T00:00:00Z");
@@ -139,5 +147,250 @@ describe("current Shopify staff order authorization", () => {
       await expect(run(send)).rejects.toMatchObject(denied("SERVICE_UNAVAILABLE"));
       expect(send).not.toHaveBeenCalled();
     } finally { ENV.deploymentMode = mode; ENV.egressAllowlist = allowlist; }
+  });
+});
+
+/** A cost-throttled probe, as Shopify sends it: HTTP 200, code THROTTLED, and the bucket's state. */
+const throttled = (currentlyAvailable: number, restoreRate = 100, requestedQueryCost = 3) => Response.json({
+  errors: [{ message: "Throttled", extensions: { code: "THROTTLED" } }],
+  extensions: { cost: { requestedQueryCost, actualQueryCost: null, throttleStatus: { maximumAvailable: 2000, currentlyAvailable, restoreRate } } },
+});
+
+describe("when Shopify throttles the current-staff probe", () => {
+  it("should wait for the bucket and ask once more when the wait is short", async () => {
+    const sleep = vi.fn(async () => {});
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online()))
+      .mockResolvedValueOnce(throttled(0)).mockResolvedValueOnce(allowed());
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: send, now: () => NOW, sleep })).resolves.toBeUndefined();
+    // 3 points needed, 0 available, 100 restored a second: 30ms.
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(30);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][1]).toMatchObject({ headers: { "X-Shopify-Access-Token": "synthetic-online-token" } });
+  });
+  it("should fail without waiting when the bucket needs longer than two seconds", async () => {
+    const sleep = vi.fn(async () => {});
+    const send = transport(online(), throttled(0, 1));
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: send, now: () => NOW, sleep }))
+      .rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", reason: "probe_throttled" });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+  it("should retry only once, however short the second wait", async () => {
+    const sleep = vi.fn(async () => {});
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online()))
+      .mockResolvedValueOnce(throttled(0)).mockResolvedValueOnce(throttled(0));
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: send, now: () => NOW, sleep }))
+      .rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", reason: "probe_throttled" });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    { errors: [{ extensions: { code: "THROTTLED" } }] },
+    { errors: [{ extensions: { code: "THROTTLED" } }], extensions: { cost: { requestedQueryCost: 3, throttleStatus: { currentlyAvailable: 0, restoreRate: 0 } } } },
+    { errors: [{ extensions: { code: "THROTTLED" } }, { extensions: { code: "INTERNAL_SERVER_ERROR" } }], extensions: { cost: { requestedQueryCost: 3, throttleStatus: { currentlyAvailable: 0, restoreRate: 100 } } } },
+  ])("should not retry a throttle it cannot measure, or one mixed with another error: %j", async body => {
+    const sleep = vi.fn(async () => {});
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: transport(online(), Response.json(body)), now: () => NOW, sleep }))
+      .rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+  it("should still refuse ACCESS_DENIED rather than retry it as a throttle", async () => {
+    const sleep = vi.fn(async () => {});
+    const body = Response.json({ errors: [{ extensions: { code: "THROTTLED" } }, { extensions: { code: "ACCESS_DENIED" } }],
+      extensions: { cost: { requestedQueryCost: 3, throttleStatus: { currentlyAvailable: 0, restoreRate: 100 } } } });
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: transport(online(), body), now: () => NOW, sleep }))
+      .rejects.toMatchObject({ code: "PERMISSION_DENIED", reason: "probe_access_denied" });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+  it("should refuse when the online token expires during the pause", async () => {
+    let time = NOW;
+    const sleep = vi.fn(async (ms: number) => { time += ms + 1_000; });
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online({ expires_in: 1 }))).mockResolvedValueOnce(throttled(0));
+    await expect(authorizeShopifyCurrentStaffOrders(params, { fetch: send, now: () => time, sleep }))
+      .rejects.toMatchObject({ code: "AUTHENTICATION_REQUIRED", reason: "token_expired" });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("when the current-staff check refuses", () => {
+  it.each([
+    ["exchange HTTP 500", () => vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("x", { status: 500 })), { code: "SERVICE_UNAVAILABLE", reason: "exchange_status", providerStatus: 500 }],
+    ["exchange HTTP 403", () => vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("x", { status: 403 })), { code: "PERMISSION_DENIED", reason: "exchange_status", providerStatus: 403 }],
+    ["transport failure on exchange", () => vi.fn<typeof fetch>().mockRejectedValue(new Error("synthetic-secret")), { code: "SERVICE_UNAVAILABLE", reason: "exchange_unreachable" }],
+    ["unreadable exchange JSON", () => vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("{")), { code: "SERVICE_UNAVAILABLE", reason: "exchange_malformed" }],
+    ["another user's token", () => transport(online({ associated_user: { id: 124 } })), { code: "AUTHENTICATION_REQUIRED", reason: "user_mismatch" }],
+    ["no order permission", () => transport(online({ associated_user_scope: "" })), { code: "PERMISSION_DENIED", reason: "scope_missing" }],
+    ["probe HTTP 401", () => transport(online(), new Response(null, { status: 401 })), { code: "AUTHENTICATION_REQUIRED", reason: "probe_status", providerStatus: 401 }],
+    ["probe ACCESS_DENIED", () => transport(online(), Response.json({ errors: [{ extensions: { code: "ACCESS_DENIED" } }] })), { code: "PERMISSION_DENIED", reason: "probe_access_denied" }],
+    ["another probe error", () => transport(online(), Response.json({ errors: [{ message: "synthetic-secret" }] })), { code: "SERVICE_UNAVAILABLE", reason: "probe_errors" }],
+    ["a malformed probe", () => transport(online(), Response.json({ data: {} })), { code: "SERVICE_UNAVAILABLE", reason: "probe_malformed" }],
+  ] as const)("should name the step for %s, and nothing from the provider", async (_name, make, expected) => {
+    const error = await run(make()).then(() => null, (caught: unknown) => caught);
+    expect(error).toMatchObject(expected);
+    expect(JSON.stringify(error)).not.toMatch(/synthetic-secret|synthetic-online-token|private@/);
+  });
+  it("should give each provider call its own ten-second deadline", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    await run(transport());
+    expect(SHOPIFY_CURRENT_STAFF_CALL_TIMEOUT_MS).toBe(10_000);
+    expect(timeout.mock.calls).toEqual([[10_000], [10_000]]);
+  });
+});
+
+describe("when a request may rely on a recent permission decision", () => {
+  const SESSION = "synthetic-session";
+  const identity = { ...params.identity, sessionId: SESSION };
+  const check = (decisions: ShopifyCurrentStaffDecisions, send: typeof fetch, now: () => number,
+    freshness: "live" | "recent" = "recent", who: Partial<typeof identity> = {}) =>
+    authorizeShopifyCurrentStaff({ ...params, identity: { ...identity, ...who }, freshness }, { fetch: send, now, decisions });
+  const allowedTwice = () => vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed())
+    .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed());
+
+  it("should let reads reuse an allowed decision for under a minute, then check Shopify again", async () => {
+    let time = NOW;
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = allowedTwice();
+    await check(decisions, send, () => time);
+    expect(send).toHaveBeenCalledTimes(2);
+    time = NOW + SHOPIFY_CURRENT_STAFF_DECISION_TTL_MS - 1;
+    await check(decisions, send, () => time);
+    expect(send).toHaveBeenCalledTimes(2);
+    time = NOW + SHOPIFY_CURRENT_STAFF_DECISION_TTL_MS;
+    await check(decisions, send, () => time);
+    expect(send).toHaveBeenCalledTimes(4);
+    expect(SHOPIFY_CURRENT_STAFF_DECISION_TTL_MS).toBe(60_000);
+  });
+  it("should check live for every write, even straight after an allowed read", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = allowedTwice();
+    await check(decisions, send, () => NOW);
+    await check(decisions, send, () => NOW, "live");
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+  it("should end reliance at once when a write is refused", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed())
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json(online({ associated_user_scope: "" })));
+    await check(decisions, send, () => NOW);
+    await expect(check(decisions, send, () => NOW, "live")).rejects.toMatchObject({ code: "AUTHENTICATION_REQUIRED" });
+    await expect(check(decisions, send, () => NOW)).rejects.toMatchObject({ code: "PERMISSION_DENIED" });
+    expect(send).toHaveBeenCalledTimes(5);
+  });
+  it("should keep relying on an allowed decision through a provider outage, which says nothing about revocation", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed())
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await check(decisions, send, () => NOW);
+    await expect(check(decisions, send, () => NOW + 1, "live")).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+    await expect(check(decisions, send, () => NOW + 2)).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+  it.each([
+    ["a refusal", () => Response.json(online({ associated_user_scope: "" })), "PERMISSION_DENIED"],
+    ["an outage", () => new Response(null, { status: 503 }), "SERVICE_UNAVAILABLE"],
+  ] as const)("should never reuse %s: the next read checks Shopify again", async (_name, answer, code) => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(answer())
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed());
+    await expect(check(decisions, send, () => NOW)).rejects.toMatchObject({ code });
+    await expect(check(decisions, send, () => NOW)).resolves.toBeUndefined();
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+  it("should give each shop, staff member and App Bridge session its own decision", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = vi.fn<typeof fetch>().mockImplementation(async (url, init) =>
+      String(url).endsWith("/access_token")
+        ? Response.json(online({ associated_user: { id: Number(new URLSearchParams(init?.body as URLSearchParams).get("subject_token")) } }))
+        : allowed());
+    const as = (shopifyUserId: string, sessionId = SESSION, shopDomain = SHOP) =>
+      authorizeShopifyCurrentStaff({ ...params, idToken: shopifyUserId, identity: { shopDomain, shopifyUserId, sessionId }, freshness: "recent" },
+        { fetch: send, now: () => NOW, decisions });
+    await as("123");
+    await as("123");
+    expect(send).toHaveBeenCalledTimes(2);
+    await as("456");
+    expect(send).toHaveBeenCalledTimes(4);
+    await as("123", "another-session");
+    expect(send).toHaveBeenCalledTimes(6);
+    await as("123", SESSION, "other.myshopify.com");
+    expect(send).toHaveBeenCalledTimes(8);
+  });
+  it("should treat equivalent user id spellings as one staff member", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = allowedTwice();
+    await check(decisions, send, () => NOW, "recent", { shopifyUserId: "gid://shopify/User/123" });
+    await check(decisions, send, () => NOW, "recent", { shopifyUserId: "123" });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("should never reuse a decision for an identity with no App Bridge session", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = allowedTwice();
+    const noSession = { shopDomain: SHOP, shopifyUserId: "123" };
+    await authorizeShopifyCurrentStaff({ ...params, identity: noSession, freshness: "recent" }, { fetch: send, now: () => NOW, decisions });
+    await authorizeShopifyCurrentStaff({ ...params, identity: noSession, freshness: "recent" }, { fetch: send, now: () => NOW, decisions });
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+  it("should let parallel reads share one live check", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => { await gate; return Response.json(online()); })
+      .mockResolvedValueOnce(allowed());
+    const reads = [check(decisions, send, () => NOW), check(decisions, send, () => NOW), check(decisions, send, () => NOW)];
+    release();
+    await expect(Promise.all(reads)).resolves.toEqual([undefined, undefined, undefined]);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+  it("should share a refusal with every read waiting on the same check", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online({ associated_user_scope: "" })));
+    const reads = [check(decisions, send, () => NOW), check(decisions, send, () => NOW)];
+    await expect(Promise.allSettled(reads)).resolves.toMatchObject([
+      { status: "rejected", reason: { code: "PERMISSION_DENIED" } }, { status: "rejected", reason: { code: "PERMISSION_DENIED" } },
+    ]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it("should not let a write join a read's check that began before it", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // Replies go out in call order: the read's exchange (held), the write's
+    // exchange and probe, then the read's probe once released.
+    const send = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => { await gate; return Response.json(online()); })
+      .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(allowed());
+    const read = check(decisions, send, () => NOW);
+    const write = check(decisions, send, () => NOW, "live");
+    await expect(write).rejects.toMatchObject({ code: "AUTHENTICATION_REQUIRED" });
+    release();
+    await expect(read).resolves.toBeUndefined();
+    // The read's allowed result began before the write's refusal, so it cannot re-admit reads.
+    const after = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(check(decisions, after, () => NOW + 1)).rejects.toMatchObject({ code: "AUTHENTICATION_REQUIRED" });
+    expect(after).toHaveBeenCalledTimes(2);
+  });
+  it("should check live after the clock goes backwards", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions();
+    const send = allowedTwice();
+    await check(decisions, send, () => NOW);
+    await check(decisions, send, () => NOW - 1);
+    expect(send).toHaveBeenCalledTimes(4);
+  });
+  it("should forget the oldest decision beyond its size limit", async () => {
+    const decisions = new ShopifyCurrentStaffDecisions(SHOPIFY_CURRENT_STAFF_DECISION_TTL_MS, 1);
+    const send = vi.fn<typeof fetch>().mockImplementation(async url =>
+      String(url).endsWith("/access_token") ? Response.json(online()) : allowed());
+    await check(decisions, send, () => NOW, "recent", { sessionId: "first" });
+    await check(decisions, send, () => NOW, "recent", { sessionId: "second" });
+    expect(send).toHaveBeenCalledTimes(4);
+    await check(decisions, send, () => NOW, "recent", { sessionId: "second" });
+    expect(send).toHaveBeenCalledTimes(4);
+    await check(decisions, send, () => NOW, "recent", { sessionId: "first" });
+    expect(send).toHaveBeenCalledTimes(6);
   });
 });

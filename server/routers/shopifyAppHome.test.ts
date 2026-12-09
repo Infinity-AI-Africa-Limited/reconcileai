@@ -204,7 +204,7 @@ describe("when the workspace loads its context", () => {
 
     const view = await caller().context();
 
-    expect(state.authenticate).toHaveBeenCalledWith(TOKEN);
+    expect(state.authenticate).toHaveBeenCalledWith(TOKEN, {}, { freshness: "recent" });
     expect(view).toEqual({
       store: { shopDomain: context.shopDomain, displayName: context.displayName, currency: context.currency },
       sync: {
@@ -237,6 +237,8 @@ describe("when the merchant starts a sync", () => {
     const result = await caller(TOKEN, { id: 1, role: "super_admin", organizationId: 999, isReadOnly: false }).syncNow();
 
     expect(state.requestSync).toHaveBeenCalledWith({ storeId: 7, organizationId: 42 });
+    // A write never relies on an earlier permission decision.
+    expect(state.authenticate).toHaveBeenCalledWith(TOKEN, {}, { freshness: "live" });
     expect(result).toEqual({ status: "queued", requestNumber: 5, requestedAt: "2026-09-25T08:00:00.000Z" });
     expect(JSON.stringify(result)).not.toMatch(/storeId|organizationId|88/);
   });
@@ -342,7 +344,7 @@ describe("when embedded callers inspect cases", () => {
     expect((await app.exceptionList()).total).toBe(3);
     expect((await app.exceptionDetail({ caseId: 2 })).sourceKind).toBe("shopify_refund");
     expect(await refusal(() => app.exceptionDetail({ caseId: 5 }))).toEqual({ code: "NOT_FOUND", message: "not_found" });
-    expect(state.authenticate).toHaveBeenCalledWith(TOKEN);
+    expect(state.authenticate).toHaveBeenCalledWith(TOKEN, {}, { freshness: "recent" });
   });
   it("should reject browser identity overrides rather than strip or forward them", async () => {
     const fake = casesDb(); state.db = fake.db;
