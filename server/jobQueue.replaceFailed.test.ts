@@ -1,9 +1,10 @@
 /**
  * `replaceFailedOnEnqueue` against a scripted BullMQ.
  *
- * The real-Redis suite (jobQueue.durability.test.ts) is skipped wherever
- * REDIS_URL is unset — CI included — so the concurrency rules of re-arming a
- * failed unique entry are pinned here, where a test can decide who wins a race.
+ * The real-Redis suite (jobQueue.durability.redis.test.ts) re-arms a failed
+ * unique entry once, with nothing racing it. On a real Redis, who wins a race
+ * is up to timing, so the concurrency rules of re-arming are pinned here, where
+ * a test can decide the winner.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

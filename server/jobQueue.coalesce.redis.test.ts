@@ -1,15 +1,21 @@
 /**
  * `coalesceKey`: the same rule on both backends.
  *
- * The in-process cases always run. The BullMQ cases run wherever REDIS_URL is
- * set (skipped in CI, like jobQueue.durability.test.ts), because the point is
- * to show BullMQ's `deduplication` behaves the way the in-process mirror
- * assumes — not to test a fake of it. Locally:
+ * The in-process cases always run, with REDIS_URL stubbed empty. The BullMQ
+ * cases run wherever REDIS_URL is set, which in CI is the Redis step (like
+ * jobQueue.durability.redis.test.ts), because the point is to show BullMQ's
+ * `deduplication` behaves the way the in-process mirror assumes — not to test
+ * a fake of it. Locally:
  *
- *   REDIS_URL=redis://127.0.0.1:6379 npx vitest run server/jobQueue.coalesce.test.ts
+ *   REDIS_URL=redis://127.0.0.1:6379 npx vitest run server/jobQueue.coalesce.redis.test.ts
  */
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { createQueue, type JobQueue } from "./jobQueue";
+
+// Longer than every wait below, for shoplinePoll.redis.test.ts's reason: on a
+// slow machine the test should pass slowly, and a stall should fail naming
+// what it waited for, not with vitest's bare 5-second timeout.
+vi.setConfig({ testTimeout: 60_000 });
 
 const REDIS_URL = process.env.REDIS_URL?.trim();
 const RUN = `coalesce-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

@@ -7,6 +7,9 @@
  * never answered and a recovery sweep that awaited one stopped for the length
  * of the outage. The fake below holds chosen operations the same way; the
  * queue must refuse them on time, and stay correct when one lands late.
+ *
+ * jobQueue.redisNeverAnswers.test.ts and
+ * jobQueue.redisStopsAnswering.redis.test.ts run the real library instead.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
