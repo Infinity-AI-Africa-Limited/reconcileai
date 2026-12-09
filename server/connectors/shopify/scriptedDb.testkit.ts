@@ -77,6 +77,8 @@ export interface Script {
   insert?: Record<string, Answer[]>;
   update?: Record<string, Answer[]>;
   delete?: Record<string, Answer[]>;
+  /** What SELECT VERSION() answers. MySQL's form when omitted. */
+  serverVersion?: string;
 }
 
 export interface ScriptedDb {
@@ -226,6 +228,19 @@ export function scriptedDb(script: Script = {}): ScriptedDb {
             });
           },
         };
+      },
+
+      /**
+       * Raw SQL. Only the audit writer's engine question is answered, as MySQL
+       * answers it (a gap-locking engine), or as `script.serverVersion` says.
+       * Anything else is refused, so no raw statement passes unscripted.
+       */
+      async execute(query: unknown) {
+        const rendered = render(query);
+        if (rendered && /^select version\(\) as version$/i.test(rendered.sql.trim())) {
+          return [[{ version: script.serverVersion ?? "8.0.46" }], []];
+        }
+        throw new Error(`scriptedDb: raw SQL is not scripted: ${rendered?.sql ?? String(query)}`);
       },
 
       async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
