@@ -7,6 +7,7 @@ import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
 import { cbnComplianceRouter } from "./routers/cbnCompliance";
 import { pocRouter } from "./routers/poc";
 import { pocKpiRouter } from "./routers/pocKpi";
+import { executionRouter } from "./routers/execution";
 import { mobileMoneyRouter } from "./routers/mobileMoney";
 import { erpExportRouter } from "./routers/erpExport";
 import { registerReconciliationRunner } from "./reconciliationQueue";
@@ -4179,6 +4180,7 @@ export const appRouter = router({
   controlEvidence: controlEvidenceRouter,
   controlPolicies: controlPoliciesRouter,
   exceptionWorkflow: exceptionWorkflowRouter,
+  execution: executionRouter,
   superAgent: router({
     query: protectedProcedure
       .input(z.object({
