@@ -5,6 +5,7 @@ import { protectedProcedure, router } from "../_core/trpc";
 import type { TrpcContext } from "../_core/context";
 import { ExecutionService, ExecutionServiceError } from "../execution/service";
 import { getExecutionService } from "../execution/runtime";
+import { getClientInfo, logAudit } from "./shared";
 
 const runId = z.string().regex(/^[A-Za-z0-9._-]{1,160}$/);
 const requestKey = z.string().regex(/^[A-Za-z0-9._-]{1,100}$/);
@@ -25,7 +26,16 @@ async function safe<T>(fn: () => Promise<T>): Promise<T> {
     throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Durable investigations are unavailable. No success has been confirmed." });
   }
 }
-export function createExecutionRouter(resolveService: () => ExecutionService | null = getExecutionService) {
+/** One action per change a person makes. The run's tenant and job are named, so it lands in that tenant's Audit Trail. */
+const AUDIT_ACTIONS = {
+  create: "start_job_review",
+  pause: "pause_job_review",
+  resume: "resume_job_review",
+  cancel: "cancel_job_review",
+  acknowledge: "acknowledge_job_review",
+} as const;
+export type ExecutionAuditWriter = typeof logAudit;
+export function createExecutionRouter(resolveService: () => ExecutionService | null = getExecutionService, audit: ExecutionAuditWriter = logAudit) {
   const service = () => {
     const value = resolveService();
     if (!value) throw new ExecutionServiceError("DISABLED");
@@ -45,10 +55,16 @@ export function createExecutionRouter(resolveService: () => ExecutionService | n
       const own = scope(ctx); return service().get(own.actorId, own.organizationId, input.runId);
     })),
     create: protectedProcedure.input(z.object({ jobId: z.number().int().positive(), requestKey }).strict()).mutation(({ ctx, input }) => safe(async () => {
-      const own = scope(ctx); return service().create(own.actorId, own.organizationId, input.jobId, input.requestKey);
+      const own = scope(ctx);
+      const { ip, ua } = getClientInfo(ctx);
+      return service().create(own.actorId, own.organizationId, input.jobId, input.requestKey, run =>
+        audit(own.actorId, AUDIT_ACTIONS.create, "reconciliation_job", run.snapshot.jobId, { runId: run.id, revision: run.revision }, ip, ua, run.organizationId));
     })),
     command: protectedProcedure.input(z.object({ runId, command: z.enum(["pause", "resume", "cancel", "acknowledge"]), requestKey, expectedRevision: z.number().int().positive(), expectedSnapshotDigest: z.string().regex(/^[a-f0-9]{64}$/), reason: z.string().max(240).regex(/^[^\u0000-\u001f]*$/).optional() }).strict()).mutation(({ ctx, input }) => safe(async () => {
-      const own = scope(ctx); return service().command(own.actorId, own.organizationId, input);
+      const own = scope(ctx);
+      const { ip, ua } = getClientInfo(ctx);
+      return service().command(own.actorId, own.organizationId, input, run =>
+        audit(own.actorId, AUDIT_ACTIONS[input.command], "reconciliation_job", run.snapshot.jobId, { runId: run.id, revision: run.revision, ...(input.reason ? { reason: input.reason } : {}) }, ip, ua, run.organizationId));
     })),
   });
 }

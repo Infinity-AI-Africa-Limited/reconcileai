@@ -2,7 +2,8 @@ import { defineConfig } from "vitest/config";
 import base from "./vitest.config";
 
 // Use a fresh process with env -i as documented. This config additionally refuses
-// automatic .env loading; SQL tests require their exact private socket opt-in.
+// automatic .env loading. SQL tests run only on the private socket or a DATABASE_URL
+// that names a loopback host (docs/execution/REVIEW_AND_ACTIVATION.md).
 export default defineConfig({
   ...base,
   envDir: false,
