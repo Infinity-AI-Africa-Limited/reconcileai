@@ -13,10 +13,11 @@
  * other request content — as a structured log line on every check, and to the
  * owner by email at most once a day.
  */
-import { and, count, inArray, lt, min, or, sql } from "drizzle-orm";
+import { and, count, eq, inArray, lt, min, or, sql } from "drizzle-orm";
 import { shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
 import { notifyOwner } from "../../_core/notification";
 import { getDb } from "../../db";
+export { assessShopifyPrivacyDeadline } from "./privacyDeadlineContract";
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
@@ -57,6 +58,9 @@ export interface ShopifyPrivacyAttentionGroup {
   oldestReceivedAt: Date;
   /** Requests in this group already past Shopify's deadline. */
   overdue: number;
+  /** Current schema has no verified ORIGINAL uninstall timestamp. Receipt and
+   * legacy store.uninstalledAt (written on delivery) cannot establish timeliness. */
+  unknownUninstall?: number;
 }
 
 export async function findShopifyPrivacyRequestsNeedingAttention(
@@ -77,12 +81,16 @@ export async function findShopifyPrivacyRequestsNeedingAttention(
       overdue: sql<number>`SUM(CASE WHEN ${receivedAt} < ${sql.param(dueBefore, receivedAt)} THEN 1 ELSE 0 END)`.mapWith(
         Number,
       ),
+      unknownUninstall: sql<number>`SUM(CASE WHEN ${shopifyPrivacyRequests.topic} = 'shop/redact' THEN 1 ELSE 0 END)`.mapWith(Number),
     })
     .from(shopifyPrivacyRequests)
     .where(
       or(
         inArray(shopifyPrivacyRequests.status, [...NEEDS_A_PERSON]),
         and(inArray(shopifyPrivacyRequests.status, [...EXPECTED_TO_MOVE]), lt(receivedAt, stuckBefore)),
+        // Unknown original uninstall can be overdue TODAY, even when receipt is
+        // new. Report immediately, never wait for receipt + 30 days to call PASS.
+        and(inArray(shopifyPrivacyRequests.status, [...EXPECTED_TO_MOVE]), eq(shopifyPrivacyRequests.topic, "shop/redact")),
       ),
     )
     .groupBy(shopifyPrivacyRequests.topic, shopifyPrivacyRequests.status);
@@ -110,6 +118,9 @@ export function describeShopifyPrivacyAttention(
       const due = new Date(group.oldestReceivedAt.getTime() + SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY_MS);
       const daysLeft = Math.floor((due.getTime() - now.getTime()) / DAY_MS);
       const deadline = daysLeft < 0 ? `OVERDUE since ${day(due)}` : `due by ${day(due)} (${daysLeft} days left)`;
+      if (group.topic === "shop/redact") {
+        return `- ${group.topic} · ${group.status}: ${group.requests} request(s); oldest received ${day(group.oldestReceivedAt)}; original uninstall deadline UNKNOWN — verify immediately, no timeliness PASS (${group.overdue} definitely overdue even by receipt)`;
+      }
       return `- ${group.topic} · ${group.status}: ${group.requests} request(s); oldest received ${day(group.oldestReceivedAt)}, ${deadline}`;
     });
   return {
@@ -118,7 +129,8 @@ export function describeShopifyPrivacyAttention(
       : `Shopify privacy requests need action: ${requests}`,
     content: [
       `${requests} Shopify privacy request(s) need a person or have stopped moving.`,
-      `Shopify requires each to be completed within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of receipt.`,
+      `Shop data must be erased within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of uninstall; other requests within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of receipt.`,
+      "A 48-hour webhook delay or retry does not extend either deadline. Lawful retention needs an approved accountable owner, restrictions and a finite end date; it is not fulfilled erasure.",
       "",
       ...lines,
       "",

@@ -355,6 +355,23 @@ describe("Shopify data-request execution", () => {
     );
   });
 
+  it("should park customer-only selectors rather than claim empty exact-order coverage", async () => {
+    const fake = baseWorkerScript({ select: { [SELECTORS]: [[SELECTOR_ROWS[0]]] } });
+    const putObject = vi.fn();
+    await handleShopifyPrivacyJob(
+      { kind: "customer_request", jobId: 901 },
+      { db: fake.db as never, now: () => NOW, uuid: uuidSequence(), decrypt: vi.fn(async () => "41"), putObject },
+    );
+    expect(fake.writes("update", JOBS).at(-1)?.data).toMatchObject({
+      status: "manual_review", failureCode: "selector_coverage_manual_review",
+    });
+    expect(fake.writes("update", REQUESTS).at(-1)?.data).toMatchObject({ status: "manual_review" });
+    expect(putObject).not.toHaveBeenCalled();
+    expect(fake.writes("insert", ARTIFACTS)).toEqual([]);
+    expect(fake.ops.some(op => op.table === TXNS)).toBe(false);
+    expect(fake.writes("delete", SELECTORS)).toEqual([]);
+  });
+
   it("should produce an explicit zero-record attestation rather than a silent completion", async () => {
     const fake = baseWorkerScript({
       select: {

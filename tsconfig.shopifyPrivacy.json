@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": true, "incremental": false },
+  "include": [],
+  "exclude": [],
+  "files": [
+    "server/connectors/shopify/privacyFulfillment.ts",
+    "server/connectors/shopify/privacyFulfillmentJournal.ts",
+    "server/connectors/shopify/privacyFulfillment.test.ts",
+    "server/connectors/shopify/privacyDeadlineContract.ts",
+    "server/connectors/shopify/privacyDeadlineContract.test.ts",
+    "server/connectors/shopify/privacyCompletion.test.ts",
+    "server/connectors/shopify/privacyDeadlines.test.ts",
+    "tools/vitest.shopifyPrivacy.config.ts"
+  ]
+}
