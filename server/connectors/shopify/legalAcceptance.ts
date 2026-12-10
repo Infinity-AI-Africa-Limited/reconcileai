@@ -77,6 +77,7 @@ export function createShopifyLegalAcceptance(
     const actor = merchantAuthoritySchema.safeParse(await tx.actorAuthority());
     if (!binding.success || !actor.success)
       throw new ShopifyLegalGateError("authority_required");
+    time = at(); // authority reads may cross an expiry boundary
     const b = binding.data,
       a = actor.data;
     if (
@@ -186,8 +187,7 @@ export function createShopifyLegalAcceptance(
           at(),
           deps
         );
-        const time = at(); // server time AFTER bounded approval/artifact checks
-        const current = await authority(tx, identity, time);
+        const current = await authority(tx, identity, at());
         const { challengeId, releaseDigest, releaseVersion } = parsed.data;
         const stored = legalChallengeSchema.safeParse(
           await tx.challenge(challengeId)
@@ -195,6 +195,13 @@ export function createShopifyLegalAcceptance(
         if (!stored.success)
           throw new ShopifyLegalGateError("challenge_invalid");
         const challenge = stored.data;
+        const assertIntervals = (time: string) => {
+          if (!activeInterval(challenge.issuedAt, challenge.expiresAt, time) ||
+              !activeInterval(current.actor.authorizedAt, current.actor.expiresAt, time) ||
+              !activeInterval(approved.record.release.effectiveAt, approved.record.release.expiresAt, time) ||
+              approved.record.approvals.some(a => !activeInterval(a.approvedAt, a.expiresAt, time)))
+            throw new ShopifyLegalGateError("challenge_invalid");
+        };
         if (
           challenge.id !== challengeId ||
           challenge.consumedAt !== null ||
@@ -206,21 +213,16 @@ export function createShopifyLegalAcceptance(
           challenge.shopifyUserId !== identity.shopifyUserId ||
           challenge.authorityRevision !== current.actor.authorityRevision ||
           JSON.stringify(challenge.binding) !==
-            JSON.stringify(current.binding) ||
-          !activeInterval(challenge.issuedAt, challenge.expiresAt, time) ||
-          !activeInterval(
-            approved.record.release.effectiveAt,
-            approved.record.release.expiresAt,
-            time
-          ) ||
-          approved.record.approvals.some(
-            a => !activeInterval(a.approvedAt, a.expiresAt, time)
-          )
+            JSON.stringify(current.binding)
         ) {
           throw new ShopifyLegalGateError("challenge_invalid");
         }
+        const time = at(); // freshness after ALL awaited authority/challenge reads
+        assertIntervals(time);
         if (!(await tx.consumeChallenge(challengeId, time)))
           throw new ShopifyLegalGateError("challenge_invalid");
+        const acceptedAt = at();
+        assertIntervals(acceptedAt); // rollback even if consume crossed the boundary
         const receipt: MerchantLegalReceipt = {
           schemaVersion: 1,
           id: randomUUID(),
@@ -230,10 +232,11 @@ export function createShopifyLegalAcceptance(
           actorReference: current.actor.actorReference,
           shopifyUserId: identity.shopifyUserId,
           authorityRevision: current.actor.authorityRevision,
-          acceptedAt: time,
+          acceptedAt,
           method: "explicit-challenge",
         };
         await tx.insertReceipt(receipt); // same transaction as consume; a failed insert rolls both back
+        assertIntervals(at()); // receipt persistence must not outlive approval/challenge authority
         return receipt;
       });
     },

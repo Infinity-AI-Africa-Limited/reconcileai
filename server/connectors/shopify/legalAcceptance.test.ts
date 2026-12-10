@@ -130,6 +130,36 @@ describe("when a merchant explicitly accepts the exact legal release", () => {
       api.accept("synthetic-test-header", pending)
     ).rejects.toMatchObject({ code: "challenge_invalid" });
   });
+  it.each(["challenge", "authority", "release", "approval"])("should refuse %s expiry crossed during an awaited challenge read", async boundary => {
+    const { api, input, f, repository, setClock } = setup();
+    const expiry = boundary === "challenge" ? "2026-12-10T12:05:00.000Z" : "2026-12-10T12:00:01.000Z";
+    if (boundary === "authority") f.actor.expiresAt = expiry;
+    if (boundary === "release") { f.record.release.expiresAt = expiry; f.approve(); }
+    if (boundary === "approval") for (const approval of f.record.approvals) approval.expiresAt = expiry;
+    const pending = await input();
+    const transaction = repository.withLockedStore.bind(repository);
+    vi.spyOn(repository, "withLockedStore").mockImplementation((identity, work) => transaction(identity, tx => work({
+      ...tx, challenge: async id => { const value = await tx.challenge(id); setClock(expiry); return value; },
+    })));
+    await expect(api.accept("synthetic-test-header", pending)).rejects.toBeDefined();
+    expect(repository.receipts.size).toBe(0);
+    expect(repository.challenges.get(pending.challengeId)?.consumedAt).toBeNull();
+  });
+  it.each(["actor_read", "consume", "receipt_insert"])("should rollback when authority expires during %s", async stage => {
+    const controlled = setup();
+    controlled.f.actor.expiresAt = "2026-12-10T12:00:01.000Z";
+    const request = await controlled.input();
+    const transaction = controlled.repository.withLockedStore.bind(controlled.repository);
+    vi.spyOn(controlled.repository, "withLockedStore").mockImplementation((identity, work) => transaction(identity, tx => work({
+      ...tx,
+      actorAuthority: async () => { const value = await tx.actorAuthority(); if (stage === "actor_read") controlled.setClock("2026-12-10T12:00:01.000Z"); return value; },
+      consumeChallenge: async (id, time) => { const value = await tx.consumeChallenge(id, time); if (stage === "consume") controlled.setClock("2026-12-10T12:00:01.000Z"); return value; },
+      insertReceipt: async receipt => { await tx.insertReceipt(receipt); if (stage === "receipt_insert") controlled.setClock("2026-12-10T12:00:01.000Z"); },
+    })));
+    await expect(controlled.api.accept("synthetic-test-header", request)).rejects.toBeDefined();
+    expect(controlled.repository.receipts.size).toBe(0);
+    expect(controlled.repository.challenges.get(request.challengeId)?.consumedAt).toBeNull();
+  });
   it("should roll back nonce consumption when receipt persistence fails", async () => {
     const { api, input, repository } = setup();
     const pending = await input();
