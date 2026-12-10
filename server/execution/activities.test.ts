@@ -76,8 +76,8 @@ describe("executeActivity", () => {
   });
   it("when counts are semantically unusual should only report them rather than invent matching conclusions", () => {
     const input = { ...snapshot(), matchedCount: 200, sourceCount: 0 };
-    const result = executeActivity(input, "validate_results");
-    expect(result.stepKey === "validate_results" && result.reportedCounts.matched).toBe(200);
+    const result = executeActivity(input, "record_results");
+    expect(result.stepKey === "record_results" && result.reportedCounts.matched).toBe(200);
   });
   it.each([
     { sourceCount: -1 }, { targetCount: 1.5 }, { matchedCount: Number.MAX_SAFE_INTEGER + 1 },

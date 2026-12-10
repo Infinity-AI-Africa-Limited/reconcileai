@@ -60,7 +60,7 @@ Execution events record minimized metadata and safe summaries. They do not repla
 
 ## Schema and migration boundary
 
-`drizzle/execution_schema.ts` declares additive tables. `docs/execution/SCHEMA_REVIEW.sql` is a reviewed candidate, intentionally absent from the deployment migration journal. Nothing creates these tables on import or startup. A disabled feature flag does not make a registered migration harmless; production migration approval remains a separate action.
+`docs/execution/SCHEMA_REVIEW.sql` is the one schema candidate: additive tables, intentionally absent from the deployment migration journal and from `drizzle.config.ts`. A parallel Drizzle declaration was removed: no code read it, and two hand-kept copies of one schema drift apart. Nothing creates these tables on import or startup. A disabled feature flag does not make a registered migration harmless; production migration approval remains a separate action.
 
 The isolated test database applies only this new schema. A production migration must first be reconciled with then-current authoritative migrations, backed up, restored in isolation and reviewed by Claude. No automatic destructive down migration is supplied.
 
@@ -119,7 +119,7 @@ The dispatcher coalesces concurrent ticks within one controller. It tracks each 
 
 ## Version-one limits and failure behavior
 
-A snapshot contains at most 500 exception identifiers. The source adapter reads a 501st-row sentinel and rejects oversized jobs instead of returning a partial pack. The workflow has three fixed steps. Each step permits at most three activity attempts, with nine attempts across the run. A lease lasts at most 30 seconds. Each run retains at most 128 events, 64 command receipts and four evidence records. Admission sets an operation deadline seven days ahead.
+A snapshot contains at most 500 exception identifiers. The source adapter reads a 501st-row sentinel and rejects oversized jobs instead of returning a partial pack. The workflow has three fixed steps. Each step permits at most three activity attempts, with nine attempts across the run. A lease lasts at most 30 seconds. Each run retains at most 128 events, 64 command receipts and four evidence records. The last four event slots and the last two receipt slots are kept for the transitions that end a run (cancel, acknowledge, block, fail), so a run can always be closed however much history it holds. Progress, pause and resume stop short of them and are refused with `CAPACITY_EXCEEDED`. Admission sets an operation deadline seven days ahead.
 
 Paused and human-review states do not automatically expire through the recovery scan. After the deadline, resume and acknowledgment are refused; cancellation remains a human control. This deadline is not a retention policy. No historical record cleanup is implemented by this slice.
 
