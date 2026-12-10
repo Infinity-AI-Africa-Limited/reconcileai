@@ -7,7 +7,7 @@ import {
   type ExecutionRun,
 } from "../../shared/durableExecution";
 import type { ExecutionActor, ExecutionEnrollment } from "./access";
-import { canonicalDigest } from "./core";
+import { canonicalDigest, claimRun, EXECUTION_LIMITS, recoverExpiredRun } from "./core";
 import { ExecutionService, type ExecutionCommandRequest } from "./service";
 import { ExecutionSourceError, type ExecutionSource } from "./source";
 import { MemoryExecutionStore } from "./store";
@@ -104,6 +104,8 @@ function gate() {
   return { promise, release };
 }
 function failSnapshotReadAt(f: ReturnType<typeof fixture>, boundary: number) {
+  // An unreadable source is logged as it is retried; these tests assert on state.
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
   const reached = gate();
   const failRead = gate();
   let reads = 0;
@@ -116,6 +118,16 @@ function failSnapshotReadAt(f: ReturnType<typeof fixture>, boundary: number) {
     return snapshot();
   });
   return { reached: reached.promise, release: failRead.release };
+}
+/** A dropped connection as drizzle reports it: its text holds the SQL, its cause names the code. */
+function connectionReset() {
+  return Object.assign(new Error("Failed query: synthetic upstream SQL details must not be retained"), {
+    name: "DrizzleQueryError",
+    cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", errno: -104 }),
+  });
+}
+function quietWarnings() {
+  return vi.spyOn(console, "warn").mockImplementation(() => undefined);
 }
 afterEach(() => vi.restoreAllMocks());
 
@@ -443,47 +455,105 @@ describe("ExecutionService worker prerequisites and observational GET", () => {
   );
 
   it.each([1, 2, 3])(
-    "when source lookup is unavailable at prerequisite %s should block safely, never substitute source data",
+    "when one source read fails at prerequisite %s should retry instead of blocking, and finish once the source answers",
     async boundary => {
       const f = fixture();
       const run = await f.create();
       f.source.snapshot.mockReset();
       let reads = 0;
       f.source.snapshot.mockImplementation(async () => {
-        if (++reads === boundary)
-          throw new Error(
-            "synthetic upstream SQL details must not be retained"
-          );
+        if (++reads === boundary) throw connectionReset();
         return snapshot();
       });
-      const blocked = await f.service.processOne(ORG, run.id, "worker");
-      expect(blocked).toMatchObject({
-        state: "blocked",
-        blockedReason: "SOURCE_UNAVAILABLE",
+      const warn = quietWarnings();
+      const first = f.service.processOne(ORG, run.id, "worker");
+      if (boundary === 1) {
+        // Nothing is held before the claim: the delivery fails so the queue tries again.
+        await expect(first).rejects.toMatchObject({ code: "UNAVAILABLE", message: "UNAVAILABLE" });
+        expect(await f.store.get(ORG, run.id)).toEqual(run);
+      } else {
+        const retried = await first;
+        expect(retried).toMatchObject({ state: "queued", blockedReason: null, leaseOwner: null });
+        expect(retried.attempts).toEqual([expect.objectContaining({ outcome: "failed", errorCode: "TRANSIENT_FAILURE" })]);
+        expect(retried.steps[0].status).toBe("pending");
+        expect(retried.events.at(-1)?.type).toBe("attempt_retry_queued");
+        expect(retried.evidence).toEqual(run.evidence);
+      }
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][1]).toEqual({
+        organizationId: ORG, runId: run.id, revision: expect.any(Number),
+        checkpoint: ["before_claim", "before_dispatch", "before_commit"][boundary - 1],
+        error: "database", errorCode: "ECONNRESET",
       });
-      expect(blocked.evidence).toEqual(run.evidence);
-      expect(blocked.snapshot).toEqual(run.snapshot);
-      expect(
-        blocked.events.some(event => event.type === "checkpoint_committed")
-      ).toBe(false);
-      expect(JSON.stringify(blocked)).not.toContain("upstream SQL");
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("upstream SQL");
+
+      let latest = (await f.store.get(ORG, run.id))!;
+      for (let pass = 0; pass < 3; pass++) latest = await f.service.processOne(ORG, run.id, "worker");
+      expect(latest.state).toBe("needs_review");
+      expect(latest.reviewPack).not.toBeNull();
+      expect(latest.events.some(event => event.type === "run_blocked")).toBe(false);
+      expect(JSON.stringify(latest)).not.toContain("upstream SQL");
     }
   );
 
-  it("when owner lookup becomes unavailable should block before claim without exposing the source error", async () => {
+  it("when the source stays unreachable should fail every delivery without touching the run, and block only at its deadline", async () => {
     const f = fixture();
     const run = await f.create();
-    f.source.actor.mockRejectedValue(
-      new Error("synthetic private source failure")
-    );
-    const blocked = await f.service.processOne(ORG, run.id, "worker");
-    expect(blocked).toMatchObject({
+    f.source.snapshot.mockRejectedValue(connectionReset());
+    quietWarnings();
+    for (let delivery = 0; delivery < 5; delivery++) {
+      await expect(f.service.processOne(ORG, run.id, "worker")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    }
+    expect(await f.store.get(ORG, run.id)).toEqual(run);
+    f.state.now = run.deadlineAt;
+    await expect(f.service.processOne(ORG, run.id, "worker")).resolves.toMatchObject({
       state: "blocked",
-      blockedReason: "SOURCE_UNAVAILABLE",
+      blockedReason: "DEADLINE_EXCEEDED",
+    });
+  });
+
+  it.each([
+    { boundary: 1, code: "SOURCE_INELIGIBLE" },
+    { boundary: 2, code: "SOURCE_TOO_LARGE" },
+    { boundary: 3, code: "SOURCE_INELIGIBLE" },
+  ] as const)(
+    "when the job stops being an eligible source at prerequisite $boundary ($code) should block as source drift",
+    async ({ boundary, code }) => {
+      const f = fixture();
+      const run = await f.create();
+      let reads = 0;
+      f.source.snapshot.mockImplementation(async () => {
+        if (++reads === boundary) throw new ExecutionSourceError(code);
+        return snapshot();
+      });
+      const blocked = await f.service.processOne(ORG, run.id, "worker");
+      expect(blocked).toMatchObject({ state: "blocked", blockedReason: "SOURCE_DRIFT", leaseOwner: null, reviewPack: null });
+      expect(blocked.evidence).toEqual(run.evidence);
+    }
+  );
+
+  it("when the source returns a snapshot that cannot be digested should block it as invalid", async () => {
+    const f = fixture();
+    const run = await f.create();
+    f.source.snapshot.mockResolvedValue({ ...snapshot(), sourceCount: Number.NaN });
+    await expect(f.service.processOne(ORG, run.id, "worker")).resolves.toMatchObject({
+      state: "blocked",
+      blockedReason: "INVALID_SNAPSHOT",
       attempts: [],
     });
-    expect(blocked.evidence).toEqual(run.evidence);
-    expect(JSON.stringify(blocked)).not.toContain("private source failure");
+  });
+
+  it("when the owner cannot be looked up should retry without claiming, then carry on once the lookup answers", async () => {
+    const f = fixture();
+    const run = await f.create();
+    f.source.actor.mockRejectedValueOnce(connectionReset());
+    const warn = quietWarnings();
+    await expect(f.service.processOne(ORG, run.id, "worker")).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    expect(await f.store.get(ORG, run.id)).toEqual(run);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("upstream SQL");
+    const next = await f.service.processOne(ORG, run.id, "worker");
+    expect(next).toMatchObject({ state: "queued", blockedReason: null });
+    expect(next.attempts).toEqual([expect.objectContaining({ outcome: "succeeded" })]);
   });
 
   it("when owner enrollment is revoked should block rather than implicitly elevate the worker", async () => {
@@ -917,7 +987,7 @@ describe("ExecutionService obsolete prerequisite failures", () => {
     { boundary: 2, unavailable: true },
     { boundary: 3, unavailable: true },
   ])(
-    "when prerequisite $boundary fails after lease expiry without takeover should defer accounting to recovery (source unavailable: $unavailable)",
+    "when prerequisite $boundary fails after lease expiry without takeover should defer accounting to recovery, then retry an unreadable source (source unavailable: $unavailable)",
     async ({ boundary, unavailable }) => {
       const f = fixture();
       const initial = await f.create();
@@ -940,16 +1010,22 @@ describe("ExecutionService obsolete prerequisite failures", () => {
         expect(await f.store.get(ORG, initial.id)).toEqual(expired);
         expect(await f.store.pendingOutbox()).toEqual(outbox);
 
-        if (unavailable)
-          f.source.snapshot.mockRejectedValueOnce(
-            new Error("synthetic current source failure")
-          );
-        const recovered = await f.service.processOne(
+        if (unavailable) {
+          quietWarnings();
+          f.source.snapshot.mockRejectedValueOnce(connectionReset());
+        }
+        const recovering = f.service.processOne(
           ORG,
           initial.id,
           "recovery-worker"
         );
-        expect(recovered.state).toBe(unavailable ? "blocked" : "queued");
+        // Recovery commits first; an unreadable source then fails the delivery, not the run.
+        if (unavailable)
+          await expect(recovering).rejects.toMatchObject({ code: "UNAVAILABLE" });
+        const recovered = unavailable
+          ? (await f.store.get(ORG, initial.id))!
+          : await recovering;
+        expect(recovered.state).toBe("queued");
         expect(recovered.leaseOwner).toBeNull();
         expect(recovered.attempts[0]).toMatchObject({
           outcome: boundary === 2 ? "failed" : "unknown",
@@ -965,12 +1041,17 @@ describe("ExecutionService obsolete prerequisite failures", () => {
         ).toHaveLength(1);
         expect(
           recovered.events.filter(event => event.type === "run_blocked")
-        ).toHaveLength(unavailable ? 1 : 0);
+        ).toHaveLength(0);
         expect(recovered.attempts).toHaveLength(unavailable ? 1 : 2);
         expect(recovered.evidence).toHaveLength(unavailable ? 1 : 2);
         if (unavailable) {
-          expect(recovered.blockedReason).toBe("SOURCE_UNAVAILABLE");
-          expect(recovered.events.at(-1)?.type).toBe("run_blocked");
+          const resumed = await f.service.processOne(
+            ORG,
+            initial.id,
+            "recovery-worker"
+          );
+          expect(resumed.attempts).toHaveLength(2);
+          expect(resumed.attempts[1].outcome).toBe("succeeded");
         } else expect(recovered.attempts[1].outcome).toBe("succeeded");
       } finally {
         failedRead.release();
@@ -978,4 +1059,31 @@ describe("ExecutionService obsolete prerequisite failures", () => {
       }
     }
   );
+});
+
+describe("ExecutionService when a run's history is full", () => {
+  it("should block the run as over capacity instead of failing every delivery until its deadline", async () => {
+    const f = fixture();
+    let run = await f.create();
+    // Claim and lose the lease, again and again: two events a round, and no attempt used.
+    for (;;) {
+      try {
+        run = await f.store.transact(ORG, run.id, current =>
+          claimRun(current, { workerId: "lost-worker", now: f.state.now, leaseMs: 30_000, expectedVersion: current.revision }));
+        f.state.now += 30_000;
+        run = await f.store.transact(ORG, run.id, current => recoverExpiredRun(current, { now: f.state.now }));
+      } catch (error) {
+        expect(error).toMatchObject({ code: "CAPACITY_EXCEEDED" });
+        break;
+      }
+    }
+    const full = (await f.store.get(ORG, run.id))!;
+    expect(full.events).toHaveLength(EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve);
+    expect(full.state).toBe("running");
+
+    const ended = await f.service.processOne(ORG, run.id, "worker");
+    expect(ended).toMatchObject({ state: "blocked", blockedReason: "CAPACITY_EXCEEDED", leaseOwner: null });
+    expect(ended.events.at(-1)?.type).toBe("run_blocked");
+    expect(await f.service.processOne(ORG, run.id, "worker")).toEqual(ended);
+  });
 });

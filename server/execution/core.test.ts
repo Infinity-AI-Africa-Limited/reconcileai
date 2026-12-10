@@ -48,7 +48,7 @@ describe("admitRun", () => {
     const input = admission(); const run = admitRun(input);
     expect(run.state).toBe("queued"); expect(run.revision).toBe(1);
     expect(run.workflowVersion).toBe(EXECUTION_VERSION);
-    expect(run.steps.map(s => s.key)).toEqual(["verify_snapshot", "validate_results", "prepare_review_pack"]);
+    expect(run.steps.map(s => s.key)).toEqual(["verify_snapshot", "record_results", "prepare_review_pack"]);
     expect(run.events[0].sequence).toBe(1);
     expect(run.evidence[0].digest).toBe(canonicalDigest(input.snapshot));
     input.snapshot.exceptionIds.push(100);
@@ -130,7 +130,7 @@ describe("checkpoint commits", () => {
   it("when output is forged or carries extra payload should reject even if typed as valid", () => {
     const run = dispatched(); const output = executeActivity(run.snapshot, "verify_snapshot");
     shouldFail(() => completeAttempt(run, { ...worker(run), output: { ...output, approved: true } as never }), "INVALID_OUTPUT");
-    shouldFail(() => completeAttempt(run, { ...worker(run), output: executeActivity(run.snapshot, "validate_results") }), "INVALID_OUTPUT");
+    shouldFail(() => completeAttempt(run, { ...worker(run), output: executeActivity(run.snapshot, "record_results") }), "INVALID_OUTPUT");
     shouldFail(() => completeAttempt(run, { ...worker(run), output: { ...output, financialAuthority: "approve" } as never }), "INVALID_OUTPUT");
     expect(run.attempts[0].outcome).toBe("dispatched");
   });
@@ -281,11 +281,120 @@ describe("commands and review acknowledgment", () => {
   it("when review does not exist should never acknowledge queued work", () => {
     const run = fresh(); shouldFail(() => applyCommand(run, command(run, "acknowledge")), "INVALID_STATE");
   });
-  it("when commands fill the finite receipt budget should reject additional changes", () => {
+  it("when pause and resume fill the ordinary receipt budget should refuse more but still accept cancel", () => {
+    const ordinary = EXECUTION_LIMITS.commands - EXECUTION_LIMITS.terminalCommandReserve;
     let run = fresh();
-    for (let i = 0; i < EXECUTION_LIMITS.commands; i++) run = applyCommand(run, command(run, i % 2 ? "resume" : "pause", `command-${i}`));
-    expect(run.commandReceipts).toHaveLength(EXECUTION_LIMITS.commands);
+    for (let i = 0; i < ordinary; i++) run = applyCommand(run, command(run, i % 2 ? "resume" : "pause", `command-${i}`));
+    expect(run.commandReceipts).toHaveLength(ordinary);
     shouldFail(() => applyCommand(run, command(run, "pause", "overflow")), "CAPACITY_EXCEEDED");
+    const cancelled = applyCommand(run, command(run, "cancel", "final"));
+    expect(cancelled.state).toBe("cancelled");
+    expect(cancelled.commandReceipts).toHaveLength(ordinary + 1);
+  });
+  it("when the ordinary receipt budget is spent before review should still accept acknowledge", () => {
+    const ordinary = EXECUTION_LIMITS.commands - EXECUTION_LIMITS.terminalCommandReserve;
+    let run = fresh();
+    for (let i = 0; i < ordinary; i++) run = applyCommand(run, command(run, i % 2 ? "resume" : "pause", `command-${i}`));
+    for (let i = 0; i < 3; i++) run = finish(dispatched(run, `attempt-${i}`));
+    expect(run.state).toBe("needs_review");
+    const acknowledged = applyCommand(run, command(run, "acknowledge", "final"));
+    expect(acknowledged.state).toBe("completed");
+    expect(acknowledged.acknowledgedBy).toBe(3);
+  });
+  it("when worker progress fills the ordinary event budget should refuse more progress but still block and cancel", () => {
+    // A worker that keeps dying between claiming and preparing spends two events a round and no attempt.
+    let run = fresh();
+    let refused: unknown;
+    while (refused === undefined) {
+      try {
+        run = lease(run);
+        run = recoverExpiredRun(run, { now: run.leaseUntil! });
+      } catch (error) { refused = error; }
+    }
+    expect(refused).toBeInstanceOf(ExecutionError);
+    expect((refused as ExecutionError).code).toBe("CAPACITY_EXCEEDED");
+    expect(run.events.length).toBe(EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve);
+    const blocked = blockRun(run, { now: run.leaseUntil ?? run.updatedAt + 1, reasonCode: "CAPACITY_EXCEEDED" });
+    expect(blocked.state).toBe("blocked");
+    expect(blocked.blockedReason).toBe("CAPACITY_EXCEEDED");
+    const cancelled = applyCommand(blocked, command(blocked, "cancel", "final"));
+    expect(cancelled.state).toBe("cancelled");
+    expect(cancelled.events.length).toBeLessThanOrEqual(EXECUTION_LIMITS.events);
+  });
+});
+
+describe("when a run's history fills up", () => {
+  // Seeded, so a failure names a walk that replays exactly.
+  function random(seed: number) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const settled = (run: ExecutionRun) => ["completed", "cancelled", "blocked", "failed"].includes(run.state);
+  const active = (run: ExecutionRun) => run.attempts.find(a => a.finishedAt === null && (a.outcome === "prepared" || a.outcome === "dispatched"));
+  const byPerson = (run: ExecutionRun, name: ExecutionCommand, requestKey: string, now: number) =>
+    applyCommand(run, { command: name, requestKey, actorId: 3, expectedRevision: run.revision, expectedSnapshotDigest: run.snapshotDigest, now });
+
+  function expectClosable(run: ExecutionRun, where: string) {
+    if (run.state === "completed" || run.state === "cancelled") return;
+    const now = Math.max(run.updatedAt + 1, run.leaseUntil ?? 0);
+    expect(byPerson(run, "cancel", "close", now).state, where).toBe("cancelled");
+    if (run.state === "needs_review") expect(byPerson(run, "acknowledge", "close", now).state, where).toBe("completed");
+  }
+
+  /**
+   * One move a person or a worker could make now. `crashiness` is how often this
+   * walk's worker dies holding its lease: a crashy worker fills a run's history
+   * with claims and recoveries, which is the limit this suite exists to reach.
+   */
+  function move(run: ExecutionRun, roll: () => number, crashiness: number, key: string): { by: "person" | "worker"; make: () => ExecutionRun } {
+    const now = run.updatedAt + 1;
+    if (roll() < 0.002) return { by: "worker", make: () => blockRun(run, { now, reasonCode: "SOURCE_DRIFT" }) };
+    if (run.state === "paused") return { by: "person", make: () => byPerson(run, "resume", key, now) };
+    if (roll() < 0.35) return { by: "person", make: () => byPerson(run, "pause", key, now) };
+    if (run.leaseOwner === null) return { by: "worker", make: () => claimRun(run, { workerId: "worker-1", now, leaseMs: 1000, expectedVersion: run.revision }) };
+    if (roll() < crashiness) return { by: "worker", make: () => recoverExpiredRun(run, { now: run.leaseUntil! }) };
+    const worker = { workerId: run.leaseOwner, fence: run.fence, now };
+    const attempt = active(run);
+    if (!attempt) return { by: "worker", make: () => prepareAttempt(run, { ...worker, attemptId: key }) };
+    if (roll() < 0.1) return { by: "worker", make: () => failAttempt(run, { ...worker, attemptId: attempt.id, errorCode: "TRANSIENT_FAILURE" }) };
+    if (attempt.outcome === "prepared") return { by: "worker", make: () => dispatchAttempt(run, { ...worker, attemptId: attempt.id }) };
+    return { by: "worker", make: () => completeAttempt(run, { ...worker, attemptId: attempt.id, output: executeActivity(run.snapshot, attempt.stepKey) }) };
+  }
+
+  it("should accept cancel, and acknowledge once a pack is ready, from every state a random walk reaches", () => {
+    let checked = 0, receiptsFull = 0, eventsFull = 0;
+    for (let walk = 1; walk <= 120; walk++) {
+      const roll = random(walk);
+      const crashiness = walk % 2 ? 0.97 : roll() * 0.5;
+      let run = admitRun({ ...admission(), deadlineAt: 1_000_000_000 });
+      for (let i = 0; i < 400 && !settled(run); i++) {
+        const next = move(run, roll, crashiness, `move-${i}`);
+        try {
+          run = next.make();
+        } catch (error) {
+          if (!(error instanceof ExecutionError)) throw error;
+          // A person's refused pause or resume changes nothing. The service ends a run
+          // whose WORKER is refused for lack of room, and ending must always land.
+          if (error.code === "CAPACITY_EXCEEDED" && next.by === "worker") {
+            run = blockRun(run, { now: Math.max(run.updatedAt + 1, run.leaseUntil ?? 0), reasonCode: "CAPACITY_EXCEEDED" });
+          }
+        }
+        expect(run.events.length).toBeLessThanOrEqual(EXECUTION_LIMITS.events);
+        expectClosable(run, `walk ${walk}, move ${i}`);
+        checked++;
+      }
+      if (run.commandReceipts.length >= EXECUTION_LIMITS.commands - EXECUTION_LIMITS.terminalCommandReserve) receiptsFull++;
+      if (run.events.length >= EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve) eventsFull++;
+    }
+    // The property is only interesting at the limits: make sure walks reached both.
+    // The walks are seeded, so these counts are fixed: today 18,796 states, 50 and 45 walks.
+    expect(checked).toBeGreaterThan(15_000);
+    expect(receiptsFull).toBeGreaterThan(25);
+    expect(eventsFull).toBeGreaterThan(25);
   });
 });
 

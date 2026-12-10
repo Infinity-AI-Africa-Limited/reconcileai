@@ -35,6 +35,86 @@ export const INVESTIGATION_BOUNDARY_COPY =
 export const REVIEW_PACK_BOUNDARY_COPY =
   "Acknowledgement records receipt of this review pack, not financial approval. Exception resolution stays in the existing exception workflow.";
 
+/**
+ * Why the server stopped a run, in words an operations user can act on.
+ *
+ * The run records a code (`blockedReason`): why it was blocked, or why its last
+ * step failed. Every code the server can record has words here, and
+ * executionPresentation.test.ts fails to compile when the server gains one
+ * without them.
+ */
+export const EXECUTION_STOP_REASONS = {
+  SOURCE_DRIFT:
+    "The job no longer qualifies for review: it is not complete, its exception count disagrees with its records, or it has more exceptions than one review can hold.",
+  SNAPSHOT_CHANGED:
+    "The job's results changed after this review started, so the review no longer describes them.",
+  ACCESS_REVOKED:
+    "The person who started this review no longer has operations access.",
+  DEADLINE_EXCEEDED: "The review did not finish within its time limit.",
+  SOURCE_UNAVAILABLE: "The job's stored results could not be read.",
+  VERSION_MISMATCH:
+    "This review was started under a different workflow version and cannot continue under this one.",
+  INVALID_SNAPSHOT: "The job's stored figures did not pass validation.",
+  CAPACITY_EXCEEDED:
+    "The review's history reached its size limit, so the server closed it to keep the record complete.",
+  RETRY_EXHAUSTED:
+    "A review step was interrupted on each of its allowed attempts.",
+  TRANSIENT_FAILURE:
+    "A review step met a temporary error on each of its allowed attempts.",
+  ACTIVITY_FAILED: "A review step failed.",
+  ACTIVITY_TIMEOUT: "A review step took too long to finish.",
+  INVALID_INPUT: "A review step could not process the job's stored figures.",
+  INVALID_OUTPUT: "A review step produced a result that failed its checks.",
+  INTEGRITY_ERROR: "The review's stored record failed an integrity check.",
+} as const;
+
+export function executionStopReasonCopy(reason: string): string {
+  return Object.prototype.hasOwnProperty.call(EXECUTION_STOP_REASONS, reason)
+    ? EXECUTION_STOP_REASONS[reason as keyof typeof EXECUTION_STOP_REASONS]
+    : `The server recorded reason ${reason}.`;
+}
+
+/**
+ * The notice for a run the server stopped, worded for the state it is in now.
+ *
+ * Cancelling keeps the recorded reason, so "blocked" would be wrong under a
+ * Cancelled badge.
+ */
+export function executionStopNotice(
+  state: ExecutionState,
+  reason: string
+): string {
+  const why = executionStopReasonCopy(reason);
+  if (state === "blocked") return `Investigation blocked. ${why}`;
+  if (state === "failed") return `Investigation failed. ${why}`;
+  return `Earlier stop reason: ${why}`;
+}
+
+/**
+ * Whether to ask the server if Investigations is on for this session.
+ *
+ * Investigations serve the signed-in account's own tenant, and the server
+ * refuses inside another tenant's portal and for an account with no
+ * organisation. In those cases the answer is already no, and asking would only
+ * log a refusal on every page.
+ */
+export function shouldAskInvestigationAccess(
+  organizationId: number | null | undefined,
+  inPortal: boolean
+): boolean {
+  return (
+    typeof organizationId === "number" && organizationId > 0 && !inPortal
+  );
+}
+
+/** Link Investigations only on the server's confirmed "on"; loading or refused is off. */
+export function investigationsLinked(
+  access: ExecutionAccess | undefined,
+  failed: boolean
+): boolean {
+  return !failed && access?.enabled === true;
+}
+
 export function executionStateLabel(state: ExecutionState): string {
   return EXECUTION_STATE_LABELS[state];
 }

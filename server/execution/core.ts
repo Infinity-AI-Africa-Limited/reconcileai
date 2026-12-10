@@ -10,7 +10,7 @@ export type { ExecutionErrorCode } from "./activities";
 interface OutputBase { schemaVersion: 1; snapshotDigest: string; financialAuthority: "none" }
 export type ActivityOutput =
   | (OutputBase & { stepKey: "verify_snapshot"; jobId: number; sourceRevision: string; engineVersion: string })
-  | (OutputBase & { stepKey: "validate_results"; currency: string; reportedCounts: { source: number; target: number; matched: number; exceptions: number } })
+  | (OutputBase & { stepKey: "record_results"; currency: string; reportedCounts: { source: number; target: number; matched: number; exceptions: number } })
   | (OutputBase & { stepKey: "prepare_review_pack"; reviewPack: ExecutionReviewPack });
 export interface AdmitRunInput {
   id: string; organizationId: number; requestKey: string; snapshot: CompletedJobSnapshot;
@@ -22,13 +22,24 @@ export interface AttemptInput extends WorkerInput { attemptId: string }
 export interface CompleteAttemptInput extends AttemptInput { output: ActivityOutput }
 export type ActivityFailureCode = "ACTIVITY_FAILED" | "ACTIVITY_TIMEOUT" | "TRANSIENT_FAILURE" | "INVALID_INPUT" | "INVALID_SNAPSHOT" | "INVALID_OUTPUT" | "INTEGRITY_ERROR";
 export interface FailAttemptInput extends AttemptInput { errorCode: ActivityFailureCode; retryable?: boolean }
-export type BlockReasonCode = "SOURCE_DRIFT" | "SNAPSHOT_CHANGED" | "ACCESS_REVOKED" | "DEADLINE_EXCEEDED" | "SOURCE_UNAVAILABLE" | "VERSION_MISMATCH" | "INVALID_SNAPSHOT";
+export type BlockReasonCode = "SOURCE_DRIFT" | "SNAPSHOT_CHANGED" | "ACCESS_REVOKED" | "DEADLINE_EXCEEDED" | "SOURCE_UNAVAILABLE" | "VERSION_MISMATCH" | "INVALID_SNAPSHOT" | "CAPACITY_EXCEEDED";
 export interface BlockRunInput { now: number; reasonCode: BlockReasonCode }
 export interface CommandInput {
   command: ExecutionCommand; requestKey: string; actorId: number; expectedRevision: number;
   expectedSnapshotDigest: string; now: number; reason?: string;
 }
-export const EXECUTION_LIMITS = Object.freeze({ events: 128, commands: 64, attempts: 9, attemptsPerStep: 3, evidence: 4, leaseMs: 30000 });
+/**
+ * `events` and `commands` are hard caps on a run's history. The last few slots
+ * of each are kept for the transitions that END a run (cancel, acknowledge,
+ * block, fail), so a run can always be closed however much history it has.
+ * Without the reserve, a run that used its 64 receipts on pause and resume could
+ * never be cancelled or acknowledged again, and stayed open for good.
+ */
+export const EXECUTION_LIMITS = Object.freeze({
+  events: 128, commands: 64, attempts: 9, attemptsPerStep: 3, evidence: 4, leaseMs: 30000,
+  terminalEventReserve: 4, terminalCommandReserve: 2,
+});
+const endedStates: ReadonlySet<ExecutionRun["state"]> = new Set(["completed", "cancelled", "blocked", "failed"]);
 const validId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9._:@/\-]{1,160}$/.test(value);
 const validTime = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const positive = (value: unknown): value is number => validTime(value) && value > 0;
@@ -57,7 +68,9 @@ function assertDeadline(run: ExecutionRun, now: number): void {
 function copy(run: ExecutionRun): ExecutionRun { return structuredClone(run); }
 function release(run: ExecutionRun): void { run.leaseOwner = null; run.leaseUntil = null; }
 function event(run: ExecutionRun, type: string, now: number, actorId: number | null, summary: string): ExecutionRun {
-  if (run.events.length >= EXECUTION_LIMITS.events || run.revision >= Number.MAX_SAFE_INTEGER) fail("CAPACITY_EXCEEDED");
+  // Callers set the new state first, so this knows whether the transition ends the run.
+  const limit = endedStates.has(run.state) ? EXECUTION_LIMITS.events : EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve;
+  if (run.events.length >= limit || run.revision >= Number.MAX_SAFE_INTEGER) fail("CAPACITY_EXCEEDED");
   run.revision++;
   run.updatedAt = now;
   const sequence = run.events.length + 1;
@@ -216,8 +229,8 @@ export function recoverExpiredRun(run: ExecutionRun, input: { now: number }): Ex
 export function blockRun(run: ExecutionRun, input: BlockRunInput): ExecutionRun {
   assertRun(run);
   assertNow(run, input.now);
-  if (!["SOURCE_DRIFT", "SNAPSHOT_CHANGED", "ACCESS_REVOKED", "DEADLINE_EXCEEDED", "SOURCE_UNAVAILABLE", "VERSION_MISMATCH", "INVALID_SNAPSHOT"].includes(input.reasonCode)) fail("INVALID_INPUT");
-  if (["completed", "cancelled", "blocked", "failed"].includes(run.state)) return copy(run);
+  if (!["SOURCE_DRIFT", "SNAPSHOT_CHANGED", "ACCESS_REVOKED", "DEADLINE_EXCEEDED", "SOURCE_UNAVAILABLE", "VERSION_MISMATCH", "INVALID_SNAPSHOT", "CAPACITY_EXCEEDED"].includes(input.reasonCode)) fail("INVALID_INPUT");
+  if (endedStates.has(run.state)) return copy(run);
   if (run.fence >= Number.MAX_SAFE_INTEGER) fail("CAPACITY_EXCEEDED");
   const next = copy(run);
   const active = activeAttempt(next);
@@ -249,7 +262,9 @@ export function applyCommand(run: ExecutionRun, input: CommandInput): ExecutionR
   assertNow(run, input.now);
   if (input.expectedRevision !== run.revision) fail("REVISION_CONFLICT");
   if (input.expectedSnapshotDigest !== run.snapshotDigest) fail("SNAPSHOT_CHANGED");
-  if (run.commandReceipts.length >= EXECUTION_LIMITS.commands) fail("CAPACITY_EXCEEDED");
+  // Pause and resume stop short of the cap; cancel and acknowledge may use the reserve.
+  const ends = input.command === "cancel" || input.command === "acknowledge";
+  if (run.commandReceipts.length >= EXECUTION_LIMITS.commands - (ends ? 0 : EXECUTION_LIMITS.terminalCommandReserve)) fail("CAPACITY_EXCEEDED");
   if (run.state === "completed" || run.state === "cancelled") fail("INVALID_STATE");
   const next = copy(run);
   switch (input.command) {

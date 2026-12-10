@@ -9,7 +9,7 @@ type JobRow = Pick<typeof reconciliationJobs.$inferSelect,
   "status" | "completedAt" | "abandonedAt" | "engineConfig" | "currency" |
   "totalSourceTxns" | "totalTargetTxns" | "matchedCount" | "exceptionCount">;
 type ExceptionRow = Pick<typeof exceptions.$inferSelect,
-  "id" | "category" | "severity" | "currency" | "status" | "resolvedAt">;
+  "id" | "category" | "severity" | "currency">;
 type ActorRow = Pick<typeof users.$inferSelect,
   "id" | "organizationId" | "role" | "isActive" | "isGuest" | "isReadOnly"> & {
     orgActive: typeof organizations.$inferSelect.isActive;
@@ -127,8 +127,6 @@ const exceptionFields = {
   category: exceptions.category,
   severity: exceptions.severity,
   currency: exceptions.currency,
-  status: exceptions.status,
-  resolvedAt: exceptions.resolvedAt,
 };
 const actorFields = {
   id: users.id,
@@ -150,7 +148,7 @@ function job(change: Partial<JobRow> = {}): JobRow {
   };
 }
 function exception(id: number, change: Partial<ExceptionRow> = {}): ExceptionRow {
-  return { id, category: "amount_mismatch", severity: "high", currency: "NGN", status: "open", resolvedAt: null, ...change };
+  return { id, category: "amount_mismatch", severity: "high", currency: "NGN", ...change };
 }
 function actor(change: Partial<ActorRow> = {}): ActorRow {
   return { id: USER, organizationId: TENANT, role: "operations", isActive: true, isGuest: false, isReadOnly: false, orgActive: true, orgDeletionState: "active", ...change };
@@ -330,12 +328,13 @@ describe("when the exception population reaches the snapshot bound", () => {
   });
 });
 
+// What the job found. Work on an exception (its status, owner, resolution) is
+// not read at all; the field list above pins that, and source.db.test.ts proves
+// it end to end through the platform's own update and close paths.
 const exceptionChanges: Array<{ reason: string; change: Partial<ExceptionRow> }> = [
-  { reason: "status becomes in_review", change: { status: "in_review" } },
-  { reason: "status becomes resolved", change: { status: "resolved" } },
-  { reason: "status becomes dismissed", change: { status: "dismissed" } },
-  { reason: "status becomes escalated", change: { status: "escalated" } },
-  { reason: "resolution timestamp is recorded independently of status", change: { resolvedAt: new Date("2026-11-02T08:00:00.000Z") } },
+  { reason: "category is reclassified", change: { category: "duplicate_transaction" } },
+  { reason: "severity is reclassified", change: { severity: "critical" } },
+  { reason: "currency changes", change: { currency: "USD" } },
 ];
 describe("when source revisions are derived from current metadata", () => {
   it("should produce identical revisions for equivalent fresh rows, dates and engine key orders", async () => {
@@ -368,15 +367,25 @@ describe("when source revisions are derived from current metadata", () => {
     expect(db.steps).toEqual([]);
   });
 
-  it("should distinguish changed and cleared resolution timestamps even when status stays resolved", async () => {
-    for (const resolvedAt of [new Date("2026-11-02T08:00:00.000Z"), new Date("2026-11-02T08:00:00.001Z"), null]) {
-      queueSnapshot(db, job(), [exception(101, { status: "resolved", resolvedAt }), exception(108)]);
-    }
+  it("should change the source revision when a different exception takes a row's place", async () => {
+    queueSnapshot(db);
+    queueSnapshot(db, job(), [exception(101), exception(109)]);
     const source = createApplicationExecutionSource();
-    const revisions: string[] = [];
-    for (let index = 0; index < 3; index++) revisions.push((await source.snapshot(TENANT, JOB)).sourceRevision);
-    expect(new Set(revisions).size).toBe(3);
-    expect(db.steps).toEqual([]);
+    const before = await source.snapshot(TENANT, JOB);
+    const after = await source.snapshot(TENANT, JOB);
+    expect(after.sourceRevision).not.toBe(before.sourceRevision);
+    expect(after.exceptionIds).toEqual([101, 109]);
+  });
+
+  it("should ignore any column the driver returns beyond the four it was asked for", async () => {
+    queueSnapshot(db);
+    // A row as a wider select would return it. Only the named fields count.
+    const worked = { ...exception(101), status: "resolved", resolvedAt: new Date("2026-11-02T08:00:00.000Z"), assignedTo: USER } as ExceptionRow;
+    queueSnapshot(db, job(), [worked, exception(108)]);
+    const source = createApplicationExecutionSource();
+    const before = await source.snapshot(TENANT, JOB);
+    const after = await source.snapshot(TENANT, JOB);
+    expect(after).toEqual(before);
   });
 
   it.each([

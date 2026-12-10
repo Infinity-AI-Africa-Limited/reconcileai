@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { EXECUTION_VERSION, type ExecutionAccess, type ExecutionCommand, type ExecutionDetail, type ExecutionListItem, type ExecutionRun } from "../../shared/durableExecution";
+import { loggableError } from "../dbErrors";
 import { executionAccess, type ExecutionEnrollment } from "./access";
-import type { ExecutionSource } from "./source";
+import { ExecutionSourceError, type ExecutionSource } from "./source";
 import type { ExecutionStore } from "./store";
-import { admitRun, applyCommand, blockRun, canonicalDigest, claimRun, completeAttempt, dispatchAttempt, ExecutionError, failAttempt, prepareAttempt, recoverExpiredRun, type BlockReasonCode } from "./core";
+import { admitRun, applyCommand, blockRun, canonicalDigest, claimRun, completeAttempt, dispatchAttempt, EXECUTION_LIMITS, ExecutionError, failAttempt, prepareAttempt, recoverExpiredRun, type BlockReasonCode } from "./core";
 import { executeActivity } from "./activities";
 
 export class ExecutionServiceError extends Error {
@@ -16,10 +17,32 @@ export interface ExecutionServiceDependencies {
   now?: () => number;
   id?: () => string;
 }
+/**
+ * Records a person's change once it has committed, for the tenant's Audit Trail.
+ * Called only when THIS call changed the run: never for a replayed request key,
+ * so a retried click is not filed twice.
+ */
+export type ExecutionChangeRecorder = (run: ExecutionRun) => Promise<void>;
 export interface ExecutionCommandRequest {
   runId: string; command: ExecutionCommand; requestKey: string; expectedRevision: number; expectedSnapshotDigest: string; reason?: string;
 }
 const staleWorkerCodes = new Set(["LEASE_CONFLICT", "REVISION_CONFLICT", "INVALID_STATE", "FENCE_MISMATCH", "LEASE_EXPIRED", "ATTEMPT_CONFLICT"]);
+/** The source could not be read, which says nothing about whether it changed. */
+class SourceUnreachable {
+  constructor(readonly error: unknown) {}
+}
+/**
+ * Only positive evidence ends a run. A job that stopped being an eligible
+ * completed source, or a snapshot that no longer validates, is final. Anything
+ * else (a dropped connection, a lock timeout, a changed credential) is a failure
+ * to READ, so the run waits and tries again; its deadline still bounds the wait.
+ * Blocking on one passing database error ended a review for good (#261).
+ */
+function finalSourceReason(error: unknown): BlockReasonCode | null {
+  if (error instanceof ExecutionSourceError) return error.code === "SOURCE_UNAVAILABLE" ? null : "SOURCE_DRIFT";
+  if (error instanceof ExecutionError) return "INVALID_SNAPSHOT";
+  return null;
+}
 export class ExecutionService {
   private readonly now: () => number;
   private readonly id: () => string;
@@ -59,15 +82,19 @@ export class ExecutionService {
     try { evidenceCurrent = await this.isCurrent(run); } catch { /* Queries never repair or write. */ }
     return { run, highWaterMark: run.events.at(-1)?.sequence ?? 0, canOperate: access.canOperate, evidenceCurrent };
   }
-  async create(actorId: number, organizationId: number, jobId: number, requestKey: string): Promise<ExecutionRun> {
+  async create(actorId: number, organizationId: number, jobId: number, requestKey: string, recordAdmission?: ExecutionChangeRecorder): Promise<ExecutionRun> {
     await this.authorize(actorId, organizationId, true);
     const snapshot = await this.deps.source.snapshot(organizationId, jobId);
     const now = this.now();
-    const run = admitRun({ id: this.id(), organizationId, requestKey, snapshot, actorId, now, deadlineAt: now + 7 * 24 * 60 * 60 * 1000 });
+    const id = this.id();
+    const run = admitRun({ id, organizationId, requestKey, snapshot, actorId, now, deadlineAt: now + 7 * 24 * 60 * 60 * 1000 });
     await this.authorize(actorId, organizationId, true);
-    return this.deps.store.create(run);
+    const stored = await this.deps.store.create(run);
+    // A replayed key returns the run admitted earlier, under its own id.
+    if (stored.id === id) await recordAdmission?.(stored);
+    return stored;
   }
-  async command(actorId: number, organizationId: number, input: ExecutionCommandRequest): Promise<ExecutionRun> {
+  async command(actorId: number, organizationId: number, input: ExecutionCommandRequest, recordChange?: ExecutionChangeRecorder): Promise<ExecutionRun> {
     await this.authorize(actorId, organizationId, true);
     const run = await this.load(organizationId, input.runId);
     // Exact receipt replay still requires current authorization, but does not re-execute or re-approve evidence.
@@ -76,26 +103,63 @@ export class ExecutionService {
       if (!(await this.isCurrent(run))) throw new ExecutionServiceError("SOURCE_CHANGED");
     }
     await this.authorize(actorId, organizationId, true);
-    return this.deps.store.transact(organizationId, input.runId, current => applyCommand(current, { ...input, actorId, now: this.now() }));
+    // Decided inside the locked transaction: two identical requests racing both
+    // pass the receipt check above, and only the one that lands changes the run.
+    let applied = false;
+    const result = await this.deps.store.transact(organizationId, input.runId, current => {
+      const next = applyCommand(current, { ...input, actorId, now: this.now() });
+      applied = next.revision !== current.revision;
+      return next;
+    });
+    if (applied) await recordChange?.(result);
+    return result;
   }
-  private async block(observed: ExecutionRun, reasonCode: BlockReasonCode) {
+  /** A failed asynchronous read is authority only for the frontier that requested it. */
+  private async settle(observed: ExecutionRun, change: (current: ExecutionRun, now: number) => ExecutionRun) {
     return this.deps.store.transact(observed.organizationId, observed.id, current => {
       const now = this.now();
-      // A failed asynchronous read is authority only for the frontier that requested it.
       if (current.revision !== observed.revision || current.fence !== observed.fence
         || current.leaseOwner !== observed.leaseOwner || current.leaseUntil !== observed.leaseUntil) return current;
       if (observed.leaseOwner !== null && (current.leaseUntil === null || now >= current.leaseUntil)) return current;
-      return blockRun(current, { now, reasonCode });
+      return change(current, now);
     });
   }
-  private async prerequisite(run: ExecutionRun): Promise<BlockReasonCode | null> {
+  private async block(observed: ExecutionRun, reasonCode: BlockReasonCode) {
+    return this.settle(observed, (current, now) => blockRun(current, { now, reasonCode }));
+  }
+  /**
+   * After the claim, a source that could not be read closes this attempt as a
+   * retryable failure. The run goes back to the queue at once, and a step gets
+   * the same bounded attempts as any other failure.
+   */
+  private async retryAttempt(observed: ExecutionRun, workerId: string, attemptId: string) {
+    return this.settle(observed, (current, now) => failAttempt(current, { workerId, fence: observed.fence, now, attemptId, errorCode: "TRANSIENT_FAILURE", retryable: true }));
+  }
+  /**
+   * No worker step fits in the run's history any more, so nothing can move it on.
+   * Ending it says why at once, instead of failing every delivery until the
+   * deadline. Blocking uses the slots kept for ending a run.
+   */
+  private async closeFullRun(organizationId: number, id: string) {
+    return this.deps.store.transact(organizationId, id, current =>
+      current.events.length < EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve
+        ? current
+        : blockRun(current, { now: this.now(), reasonCode: "CAPACITY_EXCEEDED" }));
+  }
+  private unreachable(run: ExecutionRun, checkpoint: "before_claim" | "before_dispatch" | "before_commit", error: unknown) {
+    // Identifiers and the driver's code only: never the error's text (dbErrors.ts).
+    console.warn("[execution] source unreachable; the run will retry", { organizationId: run.organizationId, runId: run.id, revision: run.revision, checkpoint, ...loggableError(error) });
+  }
+  private async prerequisite(run: ExecutionRun): Promise<BlockReasonCode | SourceUnreachable | null> {
     if (run.workflowVersion !== EXECUTION_VERSION) return "VERSION_MISMATCH";
     if (this.now() >= run.deadlineAt) return "DEADLINE_EXCEEDED";
     try {
       if (!(await this.access(run.ownerUserId, run.organizationId)).canOperate) return "ACCESS_REVOKED";
       if (!(await this.isCurrent(run))) return "SNAPSHOT_CHANGED";
       return null;
-    } catch { return "SOURCE_UNAVAILABLE"; }
+    } catch (error) {
+      return finalSourceReason(error) ?? new SourceUnreachable(error);
+    }
   }
   /** One bounded pure activity. Queue delivery is not the execution authority. */
   async processOne(organizationId: number, id: string, workerId: string): Promise<ExecutionRun> {
@@ -108,6 +172,16 @@ export class ExecutionService {
         if (run.state !== "queued") return run;
       }
       const reason = await this.prerequisite(run);
+      if (reason instanceof SourceUnreachable) {
+        this.unreachable(run, "before_claim", reason.error);
+        // Nothing is held yet. If the run moved on meanwhile, that newer frontier
+        // stands. Otherwise fail this delivery: a queued run's recovery job keeps
+        // one name per revision, so a delivery that returned normally would leave
+        // nothing to try again. A failed one is re-armed on the next tick.
+        const latest = await this.load(organizationId, id);
+        if (latest.revision !== run.revision) return latest;
+        throw new ExecutionServiceError("UNAVAILABLE");
+      }
       if (reason) return this.block(run, reason);
       const expectedRevision = run.revision;
       run = await this.deps.store.transact(organizationId, id, current => claimRun(current, { workerId, now: this.now(), leaseMs: 30_000, expectedVersion: expectedRevision }));
@@ -115,6 +189,10 @@ export class ExecutionService {
       const attemptId = this.id();
       run = await this.deps.store.transact(organizationId, id, current => prepareAttempt(current, { workerId, fence, now: this.now(), attemptId }));
       const beforeDispatch = await this.prerequisite(run);
+      if (beforeDispatch instanceof SourceUnreachable) {
+        this.unreachable(run, "before_dispatch", beforeDispatch.error);
+        return await this.retryAttempt(run, workerId, attemptId);
+      }
       if (beforeDispatch) return this.block(run, beforeDispatch);
       run = await this.deps.store.transact(organizationId, id, current => dispatchAttempt(current, { workerId, fence, now: this.now(), attemptId }));
       const attempt = run.attempts.find(item => item.id === attemptId)!;
@@ -124,10 +202,15 @@ export class ExecutionService {
         return await this.deps.store.transact(organizationId, id, current => failAttempt(current, { workerId, fence, now: this.now(), attemptId, errorCode: "INVALID_INPUT", retryable: false }));
       }
       const beforeCommit = await this.prerequisite(run);
+      if (beforeCommit instanceof SourceUnreachable) {
+        this.unreachable(run, "before_commit", beforeCommit.error);
+        return await this.retryAttempt(run, workerId, attemptId);
+      }
       if (beforeCommit) return this.block(run, beforeCommit);
       return await this.deps.store.transact(organizationId, id, current => completeAttempt(current, { workerId, fence, now: this.now(), attemptId, output }));
     } catch (error) {
       if (error instanceof ExecutionError && staleWorkerCodes.has(error.code)) return this.load(organizationId, id);
+      if (error instanceof ExecutionError && error.code === "CAPACITY_EXCEEDED") return this.closeFullRun(organizationId, id);
       throw error;
     }
   }

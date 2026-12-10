@@ -1,12 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useLocation, useRoute } from "wouter";
+import type { ReactNode } from "react";
+import { Link, useRoute } from "wouter";
 import { ClipboardList, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import type {
   ExecutionCommand,
   ExecutionDetail,
   ExecutionState,
 } from "@shared/durableExecution";
-import { trpc } from "@/lib/trpc";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -28,32 +27,20 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { useInvestigations } from "@/hooks/useInvestigations";
 import {
-  completedJobId,
   EXECUTION_COMMAND_LABELS,
-  EXECUTION_REFRESH_MS,
   EXECUTION_STATE_LABELS,
-  executionErrorCode,
   executionErrorCopy,
   executionEventCoverage,
-  executionPageIsStale,
   executionStateLabel,
   executionStateTone,
+  executionStopNotice,
   executionTimestamp,
-  filterExecutionInbox,
   INVESTIGATION_BOUNDARY_COPY,
   orderedExecutionEvents,
-  permittedExecutionActions,
   REVIEW_PACK_BOUNDARY_COPY,
 } from "@/lib/executionPresentation";
-
-type CommandAttempt = {
-  runId: string;
-  command: ExecutionCommand;
-  requestKey: string;
-  expectedRevision: number;
-  expectedSnapshotDigest: string;
-};
 
 function Notice({
   children,
@@ -145,48 +132,50 @@ export function InvestigationDetail({
           <Fact label="Updated">{executionTimestamp(run.updatedAt)}</Fact>
           <Fact label="Event high-water mark">{detail.highWaterMark}</Fact>
         </dl>
-        {run.blockedReason && (
-          <Notice error>Investigation blocked: {run.blockedReason}</Notice>
-        )}
-        {!detail.canOperate && (
+        {run.blockedReason ? (
+          <Notice error>
+            {executionStopNotice(run.state, run.blockedReason)}
+          </Notice>
+        ) : null}
+        {detail.canOperate ? null : (
           <Notice>
             Run access: read-only. The server has not granted operations
             permission for this investigation.
           </Notice>
         )}
-        {!detail.evidenceCurrent && (
+        {detail.evidenceCurrent ? null : (
           <Notice error>
             Source evidence is no longer current. Acknowledge review pack is
             disabled. Refresh and review the source evidence.
           </Notice>
         )}
-        {coverage.hasGap && (
+        {coverage.hasGap ? (
           <Notice error>
             Timeline incomplete: latest displayed event{" "}
             {coverage.latestSequence}, server high-water mark{" "}
             {detail.highWaterMark}. Commands are disabled until a complete
             timeline is loaded.
           </Notice>
-        )}
-        {run.state === "pausing" && (
+        ) : null}
+        {run.state === "pausing" ? (
           <Notice>
             Pause request recorded by the server. Waiting for the worker
             checkpoint; the investigation is not yet paused.
           </Notice>
-        )}
-        {run.state === "cancelling" && (
+        ) : null}
+        {run.state === "cancelling" ? (
           <Notice>
             Cancellation request recorded by the server. Waiting for worker
             confirmation; the investigation is not yet cancelled.
           </Notice>
-        )}
-        {run.state === "completed" && (
+        ) : null}
+        {run.state === "completed" ? (
           <Notice>
             Investigation complete. Exceptions remain in their existing
             workflow; no exception resolution or financial approval was
             performed.
           </Notice>
-        )}
+        ) : null}
         <div
           className="flex flex-wrap gap-2"
           aria-label="Investigation commands"
@@ -260,12 +249,12 @@ export function InvestigationDetail({
                   No review pack has been prepared.
                 </p>
               )}
-              {run.acknowledgedAt !== null && (
+              {run.acknowledgedAt !== null ? (
                 <p className="text-sm">
                   Review pack acknowledged by user #{run.acknowledgedBy} at{" "}
                   {executionTimestamp(run.acknowledgedAt)}.
                 </p>
-              )}
+              ) : null}
             </section>
           </TabsContent>
           <TabsContent value="evidence" className="space-y-5">
@@ -299,11 +288,11 @@ export function InvestigationDetail({
             </section>
             <section className="space-y-3">
               <h3 className="font-semibold">Evidence records</h3>
-              {!run.evidence.length && (
+              {run.evidence.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   No evidence records yet.
                 </p>
-              )}
+              ) : null}
               {run.evidence.map(evidence => (
                 <div
                   key={evidence.id}
@@ -331,11 +320,11 @@ export function InvestigationDetail({
               {coverage.latestSequence}. Server high-water mark:{" "}
               {detail.highWaterMark}.
             </p>
-            {!run.events.length && (
+            {run.events.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 No events recorded.
               </p>
-            )}
+            ) : null}
             <ol className="space-y-3">
               {orderedExecutionEvents(run.events).map(event => (
                 <li key={event.id} className="rounded-lg border p-3 text-sm">
@@ -365,200 +354,32 @@ export function InvestigationDetail({
 
 export default function Investigations() {
   const [, params] = useRoute<{ runId: string }>("/investigations/:runId");
-  const [, navigate] = useLocation();
   const runId = params?.runId;
-  const utils = trpc.useUtils();
-  const [filter, setFilter] = useState<ExecutionState | "all">("all");
-  const [jobInput, setJobInput] = useState("");
-  const [now, setNow] = useState(Date.now);
-  const [syncing, setSyncing] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [confirmation, setConfirmation] = useState<CommandAttempt | null>(null);
-  const createAttempt = useRef<{ jobId: number; requestKey: string } | null>(
-    null
-  );
-  const commandAttempt = useRef<CommandAttempt | null>(null);
-  const inFlight = useRef(false);
-  const access = trpc.execution.access.useQuery(undefined, {
-    retry: false,
-    refetchInterval: EXECUTION_REFRESH_MS,
-  });
-  const enabled = access.data?.enabled === true && !access.error;
-  const inbox = trpc.execution.list.useQuery(
-    { limit: 50 },
-    {
-      enabled,
-      retry: false,
-      refetchInterval: enabled ? EXECUTION_REFRESH_MS : false,
-    }
-  );
-  const detail = trpc.execution.get.useQuery(
-    { runId: runId ?? "" },
-    {
-      enabled: enabled && !!runId,
-      retry: false,
-      refetchInterval: enabled && runId ? EXECUTION_REFRESH_MS : false,
-    }
-  );
-  const create = trpc.execution.create.useMutation({ retry: false });
-  const command = trpc.execution.command.useMutation({ retry: false });
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 5_000);
-    return () => clearInterval(timer);
-  }, []);
-  useEffect(() => {
-    setConfirmation(null);
-    setMessage(null);
-    setFailure(null);
-  }, [runId]);
-
-  const fetching =
-    syncing ||
-    access.isFetching ||
-    (enabled && (inbox.isFetching || (!!runId && detail.isFetching)));
-  const pending = submitting || create.isPending || command.isPending;
-  const stale =
-    executionPageIsStale(access.dataUpdatedAt, now, !!access.error) ||
-    (enabled &&
-      executionPageIsStale(inbox.dataUpdatedAt, now, !!inbox.error)) ||
-    (enabled &&
-      !!runId &&
-      executionPageIsStale(detail.dataUpdatedAt, now, !!detail.error));
-  const actions = permittedExecutionActions(access.data, detail.data, {
-    syncing: fetching || pending,
+  const {
+    access,
+    inbox,
+    detail,
+    filter,
+    setFilter,
+    visibleItems,
+    jobInput,
+    setJobInput,
+    jobId,
+    canCreate,
+    creating,
+    fetching,
+    pending,
     stale,
-  });
-  const jobId = completedJobId(jobInput);
-  const canCreate =
-    enabled &&
-    access.data?.canOperate === true &&
-    !fetching &&
-    !pending &&
-    !stale &&
-    jobId !== null;
-  const visibleItems = filterExecutionInbox(inbox.data ?? [], filter);
-
-  async function refresh() {
-    setSyncing(true);
-    try {
-      // Invalidation only re-reads state. No query starts or advances a run.
-      await Promise.all([
-        utils.execution.access.invalidate(),
-        utils.execution.list.invalidate(),
-        utils.execution.get.invalidate(),
-      ]);
-    } finally {
-      setSyncing(false);
-    }
-  }
-
-  async function createInvestigation() {
-    if (!canCreate || jobId === null || inFlight.current) return;
-    inFlight.current = true;
-    setSubmitting(true);
-    setMessage(null);
-    setFailure(null);
-    try {
-      // Reuse the same key after an unconfirmed response for this exact job.
-      if (createAttempt.current?.jobId !== jobId)
-        createAttempt.current = { jobId, requestKey: crypto.randomUUID() };
-      const result = await create.mutateAsync(createAttempt.current);
-      createAttempt.current = null;
-      setJobInput("");
-      await refresh();
-      navigate(`/investigations/${encodeURIComponent(result.id)}`);
-      setMessage(
-        `Server confirmed investigation ${result.id}: ${executionStateLabel(result.state)}.`
-      );
-    } catch (error) {
-      if (
-        ["CONFLICT", "PRECONDITION_FAILED"].includes(
-          executionErrorCode(error) ?? ""
-        )
-      )
-        createAttempt.current = null;
-      setFailure(executionErrorCopy(error, "mutation"));
-      await refresh();
-    } finally {
-      inFlight.current = false;
-      setSubmitting(false);
-    }
-  }
-
-  function askCommand(next: ExecutionCommand) {
-    if (!detail.data || !actions.includes(next) || inFlight.current) return;
-    const run = detail.data.run;
-    const previous = commandAttempt.current;
-    const attempt =
-      previous &&
-      previous.runId === run.id &&
-      previous.command === next &&
-      previous.expectedRevision === run.revision &&
-      previous.expectedSnapshotDigest === run.snapshotDigest
-        ? previous
-        : {
-            runId: run.id,
-            command: next,
-            requestKey: crypto.randomUUID(),
-            expectedRevision: run.revision,
-            expectedSnapshotDigest: run.snapshotDigest,
-          };
-    commandAttempt.current = attempt;
-    setConfirmation(attempt);
-  }
-
-  async function confirmCommand() {
-    const attempt = confirmation;
-    if (
-      !attempt ||
-      inFlight.current ||
-      !detail.data ||
-      !actions.includes(attempt.command)
-    )
-      return;
-    const current = detail.data.run;
-    if (
-      current.id !== attempt.runId ||
-      current.revision !== attempt.expectedRevision ||
-      current.snapshotDigest !== attempt.expectedSnapshotDigest
-    ) {
-      setConfirmation(null);
-      commandAttempt.current = null;
-      setFailure(
-        "The investigation changed while confirmation was open. Review the refreshed revision and try again."
-      );
-      await refresh();
-      return;
-    }
-    inFlight.current = true;
-    setSubmitting(true);
-    setMessage(null);
-    setFailure(null);
-    try {
-      const result = await command.mutateAsync(attempt);
-      commandAttempt.current = null;
-      setMessage(
-        `Server confirmed: ${executionStateLabel(result.state)}. Revision ${result.revision}.`
-      );
-      await refresh();
-    } catch (error) {
-      if (
-        ["CONFLICT", "PRECONDITION_FAILED"].includes(
-          executionErrorCode(error) ?? ""
-        )
-      )
-        commandAttempt.current = null;
-      setFailure(executionErrorCopy(error, "mutation"));
-      await refresh();
-    } finally {
-      setConfirmation(null);
-      inFlight.current = false;
-      setSubmitting(false);
-    }
-  }
+    actions,
+    message,
+    failure,
+    confirmation,
+    refresh,
+    createInvestigation,
+    askCommand,
+    confirmCommand,
+    dismissConfirmation,
+  } = useInvestigations(runId);
 
   return (
     <div className="mx-auto max-w-7xl space-y-6">
@@ -611,9 +432,9 @@ export default function Investigations() {
           </strong>{" "}
           The server feature is off. No investigation can be created or
           processed from this page.
-          {access.data.reason && (
+          {access.data.reason ? (
             <span className="mt-1 block">{access.data.reason}</span>
-          )}
+          ) : null}
         </Notice>
       ) : (
         <>
@@ -628,27 +449,27 @@ export default function Investigations() {
               {access.data.workflowVersion}
             </span>
           </div>
-          {access.data.reason && <Notice>{access.data.reason}</Notice>}
-          {!access.data.canOperate && (
+          {access.data.reason ? <Notice>{access.data.reason}</Notice> : null}
+          {access.data.canOperate ? null : (
             <Notice>
               You can inspect investigations. The server has not granted
               permission to create investigations or send commands.
             </Notice>
           )}
-          {fetching && (
+          {fetching ? (
             <Notice>
               Syncing server state… Mutations are disabled until refresh
               finishes.
             </Notice>
-          )}
-          {stale && (
+          ) : null}
+          {stale ? (
             <Notice error>
               Stale page: current server state has not been confirmed. Refresh
               before sending a command or creating an investigation.
             </Notice>
-          )}
-          {message && <Notice>{message}</Notice>}
-          {failure && <Notice error>{failure}</Notice>}
+          ) : null}
+          {message ? <Notice>{message}</Notice> : null}
+          {failure ? <Notice error>{failure}</Notice> : null}
           <Card>
             <CardHeader>
               <CardTitle className="text-base">
@@ -685,15 +506,13 @@ export default function Investigations() {
                   />
                 </div>
                 <Button type="submit" disabled={!canCreate}>
-                  {create.isPending
-                    ? "Waiting for server…"
-                    : "Create investigation"}
+                  {creating ? "Waiting for server…" : "Create investigation"}
                 </Button>
-                {jobInput && jobId === null && (
+                {jobInput !== "" && jobId === null ? (
                   <p className="text-sm text-destructive">
                     Enter a positive whole-number job ID.
                   </p>
-                )}
+                ) : null}
               </form>
             </CardContent>
           </Card>
@@ -803,7 +622,7 @@ export default function Investigations() {
       <AlertDialog
         open={confirmation !== null}
         onOpenChange={open => {
-          if (!open && !pending) setConfirmation(null);
+          if (!open) dismissConfirmation();
         }}
       >
         <AlertDialogContent>
@@ -819,14 +638,14 @@ export default function Investigations() {
                 : "This sends a supervision command to the server. Pause and cancellation can remain pending until the worker reaches a checkpoint. Financial records and exception statuses are unchanged."}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {confirmation && (
+          {confirmation ? (
             <p className="break-all text-xs text-muted-foreground">
               Run {confirmation.runId} · Expected revision{" "}
               {confirmation.expectedRevision}
               <br />
               Snapshot {confirmation.expectedSnapshotDigest}
             </p>
-          )}
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending}>Back</AlertDialogCancel>
             <Button

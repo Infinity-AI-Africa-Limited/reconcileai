@@ -1,6 +1,6 @@
 // Deterministic investigation state; never a financial decision or source ledger.
 export const EXECUTION_VERSION = "completed-job-review/v1" as const;
-export const EXECUTION_STEP_KEYS = ["verify_snapshot", "validate_results", "prepare_review_pack"] as const;
+export const EXECUTION_STEP_KEYS = ["verify_snapshot", "record_results", "prepare_review_pack"] as const;
 export type ExecutionStepKey = typeof EXECUTION_STEP_KEYS[number];
 export type ExecutionState = "queued" | "running" | "pausing" | "paused" | "needs_review" | "completed" | "blocked" | "failed" | "cancelling" | "cancelled";
 export type ExecutionCommand = "pause" | "resume" | "cancel" | "acknowledge";

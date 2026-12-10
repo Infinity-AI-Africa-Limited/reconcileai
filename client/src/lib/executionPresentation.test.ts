@@ -2,26 +2,36 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  EXECUTION_STEP_KEYS,
   EXECUTION_VERSION,
   type ExecutionAccess,
   type ExecutionDetail,
   type ExecutionListItem,
   type ExecutionState,
 } from "@shared/durableExecution";
+import type {
+  ActivityFailureCode,
+  BlockReasonCode,
+} from "../../../server/execution/core";
 import {
   completedJobId,
   EXECUTION_COMMAND_LABELS,
   EXECUTION_STALE_MS,
   EXECUTION_STATE_LABELS,
+  EXECUTION_STOP_REASONS,
   executionErrorCopy,
   executionEventCoverage,
   executionPageIsStale,
   executionStateLabel,
+  executionStopNotice,
+  executionStopReasonCopy,
   filterExecutionInbox,
   INVESTIGATION_BOUNDARY_COPY,
+  investigationsLinked,
   orderedExecutionEvents,
   permittedExecutionActions,
   REVIEW_PACK_BOUNDARY_COPY,
+  shouldAskInvestigationAccess,
 } from "./executionPresentation";
 
 // Synthetic, minimized fixtures only. No API, database, credentials or customer records.
@@ -69,12 +79,9 @@ function detailFixture(
         exceptionCount: 1,
         exceptionIds: [404],
       },
-      steps: ["verify_snapshot", "validate_results", "prepare_review_pack"].map(
+      steps: EXECUTION_STEP_KEYS.map(
         key => ({
-          key: key as
-            | "verify_snapshot"
-            | "validate_results"
-            | "prepare_review_pack",
+          key,
           status: "completed",
           inputDigest: "b".repeat(64),
           outputDigest: "c".repeat(64),
@@ -213,15 +220,15 @@ function detailHtml(detail: ExecutionDetail): string {
   );
 }
 
-describe("execution state and financial authority wording", () => {
-  it("labels all contract states, including server-pending transitions", () => {
+describe("when labelling states and commands", () => {
+  it("should label every state, including the server-pending transitions", () => {
     expect(Object.keys(EXECUTION_STATE_LABELS)).toHaveLength(10);
     expect(executionStateLabel("pausing")).toBe("Pause requested");
     expect(executionStateLabel("cancelling")).toBe("Cancellation requested");
     expect(executionStateLabel("needs_review")).toBe("Review pack ready");
     expect(executionStateLabel("completed")).toBe("Investigation complete");
   });
-  it("uses receipt acknowledgement, never a financial approval action", () => {
+  it("should call acknowledgement a receipt, never a financial approval", () => {
     expect(EXECUTION_COMMAND_LABELS.acknowledge).toBe(
       "Acknowledge review pack"
     );
@@ -236,7 +243,7 @@ describe("execution state and financial authority wording", () => {
       /approve|resolve|bulk/i
     );
   });
-  it("keeps snapshot facts separate from review-pack observations and links exceptions only to the fixed route", () => {
+  it("should keep snapshot facts apart from review-pack observations and link exceptions only to the fixed route", () => {
     const html = detailHtml(detailFixture());
     expect(html).toContain("Stored snapshot facts");
     expect(html).toContain("Review pack observations");
@@ -247,7 +254,7 @@ describe("execution state and financial authority wording", () => {
     expect(html).toContain("Session tenant ID");
     expect(html).toContain("Event high-water mark");
   });
-  it("does not present completion as exception resolution", () => {
+  it("should not present completion as exception resolution", () => {
     expect(detailHtml(detailFixture("completed"))).toContain(
       "no exception resolution or financial approval was performed"
     );
@@ -258,7 +265,7 @@ describe("execution state and financial authority wording", () => {
   });
 });
 
-describe("server-granted permitted actions", () => {
+describe("when offering the commands the server permits", () => {
   it.each([
     ["queued", ["pause", "cancel"]],
     ["running", ["pause", "cancel"]],
@@ -270,12 +277,12 @@ describe("server-granted permitted actions", () => {
     ["cancelling", ["cancel"]],
     ["completed", []],
     ["cancelled", []],
-  ] as const)("offers only supervision commands for %s", (state, commands) => {
+  ] as const)("should offer only supervision commands for %s", (state, commands) => {
     expect(
       permittedExecutionActions(ACCESS, detailFixture(state), fresh)
     ).toEqual(commands);
   });
-  it("requires both access and selected-run operation flags, without roles", () => {
+  it("should require both the access and the run's operation flags, never a role", () => {
     const detail = detailFixture();
     expect(
       permittedExecutionActions({ ...ACCESS, canOperate: false }, detail, fresh)
@@ -289,7 +296,7 @@ describe("server-granted permitted actions", () => {
     expect(permittedExecutionActions(undefined, detail, fresh)).toEqual([]);
     expect(permittedExecutionActions(ACCESS, undefined, fresh)).toEqual([]);
   });
-  it("blocks all mutations while refetching or stale", () => {
+  it("should offer nothing while refetching or stale", () => {
     expect(
       permittedExecutionActions(ACCESS, detailFixture(), {
         syncing: true,
@@ -303,7 +310,7 @@ describe("server-granted permitted actions", () => {
       })
     ).toEqual([]);
   });
-  it("blocks acknowledgement for stale evidence, absent review pack, or unfinished checkpoints", () => {
+  it("should withhold acknowledgement for stale evidence, a missing review pack or unfinished checkpoints", () => {
     const staleEvidence = detailFixture();
     staleEvidence.evidenceCurrent = false;
     const noPack = detailFixture();
@@ -320,8 +327,8 @@ describe("server-granted permitted actions", () => {
   });
 });
 
-describe("event high-water and stale page handling", () => {
-  it("accepts a complete out-of-order timeline and sorts a copy", () => {
+describe("when checking the timeline and the page's freshness", () => {
+  it("should accept a complete out-of-order timeline and sort a copy", () => {
     const events = [...detailFixture().run.events].reverse();
     expect(executionEventCoverage(events, 2)).toEqual({
       latestSequence: 2,
@@ -343,7 +350,7 @@ describe("event high-water and stale page handling", () => {
     [[1], -1],
     [[1], 1.5],
   ])(
-    "flags incomplete or invalid coverage %j against %s",
+    "should flag incomplete or invalid coverage %j against %s",
     (sequences, highWaterMark) => {
       expect(
         executionEventCoverage(
@@ -353,13 +360,13 @@ describe("event high-water and stale page handling", () => {
       ).toBe(true);
     }
   );
-  it("does not allow commands with a timeline gap", () => {
+  it("should allow no commands with a timeline gap", () => {
     const detail = detailFixture();
     detail.highWaterMark = 3;
     expect(permittedExecutionActions(ACCESS, detail, fresh)).toEqual([]);
     expect(detailHtml(detail)).toContain("Timeline incomplete");
   });
-  it("marks failed, never-loaded or aged queries stale", () => {
+  it("should mark failed, never-loaded or aged queries stale", () => {
     expect(executionPageIsStale(NOW, NOW + EXECUTION_STALE_MS - 1)).toBe(false);
     expect(executionPageIsStale(NOW, NOW + EXECUTION_STALE_MS)).toBe(true);
     expect(executionPageIsStale(0, NOW)).toBe(true);
@@ -367,8 +374,8 @@ describe("event high-water and stale page handling", () => {
   });
 });
 
-describe("inbox filters and job ID input", () => {
-  it("filters the loaded window without changing source rows", () => {
+describe("when filtering the inbox and reading a job ID", () => {
+  it("should filter the loaded window without changing its rows", () => {
     const items = [
       listFixture("queued"),
       listFixture("needs_review"),
@@ -387,17 +394,17 @@ describe("inbox filters and job ID input", () => {
     "1e3",
     "customer@example.test",
     "9007199254740992",
-  ])("rejects non-job IDs %j", input => {
+  ])("should reject %j as a job ID", input => {
     expect(completedJobId(input)).toBeNull();
   });
-  it("accepts only safe positive whole-number IDs", () => {
+  it("should accept safe positive whole-number IDs", () => {
     expect(completedJobId("303")).toBe(303);
     expect(completedJobId(" 303 ")).toBe(303);
   });
 });
 
-describe("page states without a browser or backend", () => {
-  it("shows feature disabled distinctly and disables dependent queries", () => {
+describe("when rendering the page without a browser or backend", () => {
+  it("should show a disabled feature distinctly and switch off dependent queries", () => {
     hooks.access.data = {
       ...ACCESS,
       enabled: false,
@@ -416,7 +423,7 @@ describe("page states without a browser or backend", () => {
     expect(hooks.create).not.toHaveBeenCalled();
     expect(hooks.command).not.toHaveBeenCalled();
   });
-  it("keeps loading, denied, error and empty distinct", () => {
+  it("should keep loading, denied, error and empty distinct", () => {
     hooks.access = { isLoading: true };
     expect(page()).toContain("Checking investigation access");
     hooks.access = { isLoading: false, error: { data: { code: "FORBIDDEN" } } };
@@ -436,7 +443,7 @@ describe("page states without a browser or backend", () => {
     expect(page()).toContain("Access denied");
     expect(page()).not.toContain("No investigations yet");
   });
-  it("uses only the server's canOperate flag for read-only access", () => {
+  it("should take read-only access from the server's canOperate flag alone", () => {
     hooks.access.data = { ...ACCESS, canOperate: false };
     const html = page();
     expect(html).toContain("Read-only access");
@@ -444,7 +451,7 @@ describe("page states without a browser or backend", () => {
       /<button[^>]*disabled=""[^>]*>Create investigation<\/button>/
     );
   });
-  it("shows stale/refetch indicators and removes mutation controls while syncing", () => {
+  it("should show stale and syncing states and remove command buttons meanwhile", () => {
     hooks.runId = "synthetic-investigation";
     hooks.detail.data = detailFixture();
     hooks.inbox.isFetching = true;
@@ -457,7 +464,7 @@ describe("page states without a browser or backend", () => {
     expect(html).toContain("Stale page");
     expect(html).not.toContain("Acknowledge review pack</button>");
   });
-  it("selects a run using only runId and has no mutation side effects in render", () => {
+  it("should select a run by runId alone, with no mutation during render", () => {
     hooks.runId = "synthetic-investigation";
     hooks.detail.data = detailFixture();
     expect(page()).toContain("Investigation detail");
@@ -468,18 +475,80 @@ describe("page states without a browser or backend", () => {
     expect(hooks.create).not.toHaveBeenCalled();
     expect(hooks.command).not.toHaveBeenCalled();
   });
-  it("does not display denied detail as a missing selection or an empty inbox", () => {
+  it("should not show a refused detail as no selection or an empty inbox", () => {
     hooks.runId = "synthetic-investigation";
     hooks.detail.error = { data: { code: "FORBIDDEN" } };
     expect(page()).toContain("Access denied");
     expect(page()).not.toContain("Select an investigation");
   });
-  it("does not expose backend error payloads in generic failure copy", () => {
+  it("should not repeat a backend error's text in failure copy", () => {
     expect(
       executionErrorCopy({ message: "synthetic raw payload" }, "mutation")
     ).not.toContain("synthetic raw payload");
     expect(
       executionErrorCopy({ data: { code: "CONFLICT" } }, "mutation")
     ).toContain("review the current revision");
+  });
+});
+
+describe("when the server records why it stopped a run", () => {
+  it("should have words for every code the server can record", () => {
+    // Does not compile when the server gains a stop code with no words here.
+    // RETRY_EXHAUSTED is recorded by recoverExpiredRun in server/execution/core.ts.
+    const everyCode: Record<
+      BlockReasonCode | ActivityFailureCode | "RETRY_EXHAUSTED",
+      string
+    > = EXECUTION_STOP_REASONS;
+    for (const [code, copy] of Object.entries(everyCode)) {
+      expect(copy, code).toMatch(/^[A-Z][^_]*\.$/);
+      expect(executionStopReasonCopy(code)).toBe(copy);
+    }
+  });
+  it("should name a code it has no words for, and never read an inherited property", () => {
+    expect(executionStopReasonCopy("SOMETHING_NEW")).toBe(
+      "The server recorded reason SOMETHING_NEW."
+    );
+    expect(executionStopReasonCopy("toString")).toBe(
+      "The server recorded reason toString."
+    );
+  });
+  it("should word the notice for the state the run is in now", () => {
+    expect(executionStopNotice("blocked", "CAPACITY_EXCEEDED")).toBe(
+      `Investigation blocked. ${EXECUTION_STOP_REASONS.CAPACITY_EXCEEDED}`
+    );
+    expect(executionStopNotice("failed", "TRANSIENT_FAILURE")).toBe(
+      `Investigation failed. ${EXECUTION_STOP_REASONS.TRANSIENT_FAILURE}`
+    );
+    // Cancelling keeps the recorded reason; the run is no longer blocked.
+    expect(executionStopNotice("cancelled", "SOURCE_DRIFT")).toBe(
+      `Earlier stop reason: ${EXECUTION_STOP_REASONS.SOURCE_DRIFT}`
+    );
+  });
+  it("should show the words on the run's detail, not the code", () => {
+    const blocked = detailFixture("blocked");
+    blocked.run.blockedReason = "CAPACITY_EXCEEDED";
+    const html = detailHtml(blocked);
+    expect(html).toContain("Investigation blocked.");
+    expect(html).toContain("reached its size limit");
+    expect(html).not.toContain("CAPACITY_EXCEEDED");
+  });
+});
+
+describe("when deciding whether the sidebar links Investigations", () => {
+  it("should ask the server only for an account with its own organisation, outside any portal", () => {
+    expect(shouldAskInvestigationAccess(101, false)).toBe(true);
+    expect(shouldAskInvestigationAccess(101, true)).toBe(false);
+    expect(shouldAskInvestigationAccess(null, false)).toBe(false);
+    expect(shouldAskInvestigationAccess(undefined, false)).toBe(false);
+    expect(shouldAskInvestigationAccess(0, false)).toBe(false);
+  });
+  it("should link it only on the server's confirmed on", () => {
+    expect(investigationsLinked(ACCESS, false)).toBe(true);
+    expect(investigationsLinked({ ...ACCESS, enabled: false }, false)).toBe(
+      false
+    );
+    expect(investigationsLinked(undefined, false)).toBe(false);
+    // A failed refetch keeps the last answer in the cache; it no longer counts.
+    expect(investigationsLinked(ACCESS, true)).toBe(false);
   });
 });
