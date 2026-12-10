@@ -4,8 +4,9 @@
  * only, gated like the other *.db.test.ts files because the local .env names
  * production and this test writes rows.
  *
- * A retry can come long after the first attempt. After a 429 the client waits
- * as long as SHOPLINE's `Retry-After` says, doubled each time. Until #250's
+ * A retry can come well after the first attempt. After a 429 the client waits
+ * as long as SHOPLINE's `Retry-After` says, doubled each time, up to
+ * SHOPLINE_MAX_RETRY_WAIT_MS (before that cap, with no limit). Until #250's
  * review the lease was renewed only before each topic, so a retry could outlive
  * it: another check could take the store over and register the topic, and the
  * retry would then register it a second time (Greptile, #250). SHOPLINE would

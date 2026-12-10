@@ -25,7 +25,7 @@
 | 14 | `webhookHandler.ts` | Synchronous processing inside the webhook handler — spec requires ack within 5 seconds | MEDIUM | Already returns 200 quickly, but processing should be deferred |
 | 15 | `webhookHandler.ts` | Missing GDPR handlers (`customers/redact`, `merchants/redact`) — mandatory for App Store review | HIGH | Add GDPR topic handling |
 | 16 | Missing | `types.ts` — build spec calls for canonical SHOPLINE record types | LOW | Add types file |
-| 17 | Missing | No `subscriptions.ts` — build spec calls for desired-state webhook subscriber | LOW | Deferred (registerWebhooks in router covers basic case) |
+| 17 | Missing | No `subscriptions.ts` — build spec calls for desired-state webhook subscriber | LOW | Resolved: `ensureShoplineWebhooks` (`webhookSubscriptions.ts`) registers each missing required topic under the store's lease, at install and every 6 hours from the webhook reconciler. The router's `registerWebhooks`, once cited here, registered at a path nothing served (`/api/shopline/webhook`) and was removed in December 2026 |
 | 18 | Missing | No `gdpr.ts` — build spec calls for GDPR endpoint handlers | MEDIUM | Fold into webhookHandler |
 | 19 | Missing | No `onboarding.ts` — build spec calls for self-serve tenant provisioning | LOW | Phase 1 scope is backend connector; UI onboarding is Phase 2 |
 

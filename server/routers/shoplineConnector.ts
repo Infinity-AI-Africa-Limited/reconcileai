@@ -10,7 +10,6 @@
  *     shoplineConnector.listStores      — List all SHOPLINE stores for the org
  *     shoplineConnector.getStore        — Get a single store with sync status
  *     shoplineConnector.syncNow         — Trigger manual settlement sync
- *     shoplineConnector.registerWebhooks — Register all required webhook topics
  *     shoplineConnector.uninstall       — Remove a store connection
  *
  *   Admin only:
@@ -18,6 +17,14 @@
  *     shoplineConnector.listAllStores   — Super admin: list all stores across all orgs
  *
  * Access model mirrors woodcoreConnector: reads for any org member, writes for admin+.
+ *
+ * Webhook subscriptions are registered by no procedure here. Only
+ * `ensureShoplineWebhooks` registers them (connectors/shopline/webhookSubscriptions.ts),
+ * under the store's lease and at APP_URL's receiver: at install, and by the
+ * webhook reconciler every 6 hours. A `registerWebhooks` procedure here took
+ * its address from the caller and registered at a path nothing served
+ * (/api/shopline/webhook); it was removed in December 2026, and
+ * webhookRegistrationGate.test.ts keeps any other caller out.
  */
 
 import { TRPCError } from "@trpc/server";
@@ -36,15 +43,14 @@ import {
   exchangeCodeForToken,
   verifyCallbackSignature,
 } from "../connectors/shopline/auth";
-import { getValidToken, saveToken, deleteToken } from "../connectors/shopline/tokenStore";
+import { saveToken, deleteToken } from "../connectors/shopline/tokenStore";
 import { ingestWebhook } from "../connectors/shopline/webhookHandler";
 import { shoplineSettlementImportProcedures } from "./shoplineSettlementImport";
 import { runSettlementSync } from "../connectors/shopline/settlementSync";
-import { registerWebhook, listWebhooks, fetchStoreMetadata } from "../connectors/shopline/apiClient";
+import { fetchStoreMetadata } from "../connectors/shopline/apiClient";
 import { ENV } from "../_core/env";
 import { resolveOrgScope } from "../_core/tenancy";
 import {
-  SHOPLINE_WEBHOOK_TOPICS,
   SHOPLINE_REQUIRED_SCOPES,
   getShoplineBand,
   getShoplinePlanLimits,
@@ -409,65 +415,6 @@ export const shoplineConnectorRouter = router({
       }
 
       return result;
-    }),
-
-  /**
-   * Register all required webhook topics for a store.
-   * Idempotent — skips topics that are already registered.
-   */
-  registerWebhooks: connectorAdminProcedure
-    .input(
-      z.object({
-        storeId: z.number(),
-        organizationId: z.number().optional(),
-        callbackBaseUrl: z.string().url(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      const orgId = resolveOrgId(ctx.user, input.organizationId);
-
-      const db = await getDb();
-      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database unavailable" });
-
-      const stores = await db
-        .select()
-        .from(slConnectorStores)
-        .where(
-          and(
-            eq(slConnectorStores.id, input.storeId),
-            eq(slConnectorStores.organizationId, orgId),
-          ),
-        )
-        .limit(1);
-
-      if (stores.length === 0) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Store not found" });
-      }
-
-      const store = stores[0];
-      const accessToken = await getValidToken(db, input.storeId, orgId, store.storeHandle);
-      if (!accessToken) {
-        throw new TRPCError({ code: "PRECONDITION_FAILED", message: "No valid access token — re-install required" });
-      }
-
-      const opts = { storeHandle: store.storeHandle, accessToken };
-      const existingWebhooks = await listWebhooks(opts);
-      const existingTopics = new Set(existingWebhooks.map((w) => w.topic));
-
-      const registered: string[] = [];
-      const skipped: string[] = [];
-
-      for (const topic of SHOPLINE_WEBHOOK_TOPICS) {
-        if (existingTopics.has(topic)) {
-          skipped.push(topic);
-          continue;
-        }
-        const callbackUrl = `${input.callbackBaseUrl}/api/shopline/webhook`;
-        await registerWebhook(opts, topic, callbackUrl);
-        registered.push(topic);
-      }
-
-      return { registered, skipped };
     }),
 
   /**
