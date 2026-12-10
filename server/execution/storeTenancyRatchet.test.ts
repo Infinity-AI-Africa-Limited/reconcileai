@@ -146,6 +146,16 @@ const statementsIn = (source: string): string[] => scan(source).statements;
 
 /** Why a statement is not confined to one tenant, or null when it is. */
 function tenantProblem(statement: string): string | null {
+  // This is an allowlisted grammar, not a general SQL parser. Unsupported query
+  // blocks, comments and negation cannot pass by merely naming the tenant.
+  const outer = statement.includes("${")
+    ? nodesIn(`const query = \`${statement}\`;`).nodes.find(ts.isTemplateExpression)
+    : undefined;
+  const shape = outer ? outer.head.text
+    + outer.templateSpans.map(span => "${dynamic}" + span.literal.text).join("") : statement;
+  if (/;|--|\/\*|\b(?:UNION|NOT|JOIN|EXISTS|HAVING)\b/i.test(shape)
+    || (shape.match(/\bSELECT\b/gi)?.length ?? 0) > 1)
+    return "uses unsupported compound or negated SQL";
   if (statement.startsWith("INSERT")) {
     const columns = /^INSERT INTO \w+ \(([^)]*)\)/.exec(statement)?.[1];
     if (columns === undefined) return "is an INSERT without a column list";
@@ -166,13 +176,21 @@ function tenantProblem(statement: string): string | null {
   if (where.includes("${")) return "has an unresolved template in its WHERE";
   if (/\bOR\b/i.test(where))
     return "uses OR in its WHERE, so the tenant predicate may not bind";
+  if (!where.trim().split(/\s+AND\s+/i).every(predicate =>
+    /^[a-z_]+(?:=|<=|>=|<|>)\?$/.test(predicate.trim())))
+    return "uses an unsupported WHERE predicate";
   return /(^|\s|\()organization_id=\?/.test(where)
     ? null
     : "has no organization_id=? in its WHERE";
 }
 
 const listedAs = (statement: string) =>
-  Object.keys(CROSS_TENANT).find(prefix => statement.startsWith(prefix));
+  Object.keys(CROSS_TENANT).find(prefix => {
+    if (!statement.startsWith(prefix)) return false;
+    const tail = statement.slice(prefix.length);
+    return tail === "" || (prefix.startsWith("SELECT")
+      && /^ ORDER BY [a-z_,]+ LIMIT \$\{boundedLimit\(limit\)\}$/.test(tail));
+  });
 
 for (const [name, source] of SOURCES) {
   describe(`when the ${name} talks to the database`, () => {
@@ -204,6 +222,13 @@ describe("when the tenancy check reads its cross-tenant exceptions", () => {
       prefix => !statements.some(statement => statement.startsWith(prefix))
     );
     expect(stale).toEqual([]);
+  });
+
+  it("should refuse to broaden an exception with another predicate or query block", () => {
+    for (const prefix of Object.keys(CROSS_TENANT)) {
+      expect(listedAs(`${prefix} OR 1=1`)).toBeUndefined();
+      expect(listedAs(`${prefix} UNION ALL SELECT * FROM execution_runs`)).toBeUndefined();
+    }
   });
 
   it("should give the budget store no cross-tenant exceptions", () => {
@@ -242,6 +267,12 @@ describe("when the check reads a statement", () => {
       "SELECT * FROM model_budget_runs WHERE organization_id=? ${condition}",
       "has an unresolved template in its WHERE",
     ],
+    ["UPDATE execution_steps SET status=? WHERE NOT (organization_id=?) AND run_id=?", "uses unsupported compound or negated SQL"],
+    ["SELECT * FROM execution_runs WHERE organization_id=? UNION ALL SELECT * FROM execution_runs", "uses unsupported compound or negated SQL"],
+    ["SELECT * FROM execution_runs WHERE organization_id=?; DELETE FROM execution_runs", "uses unsupported compound or negated SQL"],
+    ["SELECT * FROM execution_runs WHERE organization_id=? /* OR 1=1 */", "uses unsupported compound or negated SQL"],
+    ["SELECT * FROM execution_runs WHERE organization_id=? AND EXISTS (SELECT * FROM execution_runs)", "uses unsupported compound or negated SQL"],
+    ["SELECT * FROM execution_runs WHERE (organization_id=?) = FALSE", "uses an unsupported WHERE predicate"],
   ])("should refuse %s", (statement, problem) => {
     expect(tenantProblem(statement)).toBe(problem);
   });
