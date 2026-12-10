@@ -37,4 +37,13 @@ describe("when a private operator invokes the screened evidence CLI", () => {
     const { file } = fixture(" ".repeat(128_001)); const r = invoke(file);
     expect(r.status).toBe(2); expect(r.stdout).toContain("INVALID_SCREENED_INPUT");
   });
+  it("should promptly reject an unwritten FIFO without leaking its path", () => {
+    const { dir } = fixture("{}"); const fifo = path.join(dir, "synthetic-input.fifo");
+    const created = spawnSync("/usr/bin/mkfifo", [fifo], { timeout: 2_000 });
+    expect(created.status).toBe(0);
+    const r = invoke(fifo);
+    expect(r.error).toBeUndefined(); expect(r.signal).toBeNull(); expect(r.status).toBe(2);
+    expect(r.stdout).toContain("INVALID_SCREENED_INPUT");
+    expect(r.stdout + r.stderr).not.toContain(fifo);
+  });
 });
