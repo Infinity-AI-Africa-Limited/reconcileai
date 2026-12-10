@@ -1,7 +1,8 @@
 import { SignJWT } from "jose";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { authenticateShopifyEmbeddedRequest, ShopifyEmbeddedAuthError, verifyShopifyIdToken } from "./embeddedAuth";
 import { scriptedDb } from "./scriptedDb.testkit";
+import { ShopifyCurrentStaffError } from "./currentStaffAuthorization";
 
 const CLIENT_ID = "shopify-client-id";
 const CLIENT_SECRET = "shopify-client-secret";
@@ -41,12 +42,13 @@ async function idToken(overrides: {
     .sign(new TextEncoder().encode(CLIENT_SECRET));
 }
 
-function auth(token: string, db = scriptedDb({ select: { [STORES]: [[activeStore]] } })) {
+function auth(token: string, db = scriptedDb({ select: { [STORES]: [[activeStore]] } }), authorizeCurrentStaff = vi.fn(async () => {})) {
   return {
     result: authenticateShopifyEmbeddedRequest(`Bearer ${token}`, {
       clientId: CLIENT_ID,
       clientSecret: CLIENT_SECRET,
       getDatabase: async () => db.db as never,
+      authorizeCurrentStaff,
       currentDate: NOW,
     }),
     db,
@@ -65,7 +67,7 @@ describe("Shopify embedded App Home authentication", () => {
         clientSecret: CLIENT_SECRET,
         currentDate: NOW,
       }),
-    ).resolves.toEqual({ shopDomain: SHOP, shopifyUserId: "gid://shopify/User/123" });
+    ).resolves.toEqual({ shopDomain: SHOP, shopifyUserId: "gid://shopify/User/123", sessionId: "session-id" });
   });
 
   it("accepts a valid HS256 ID token and returns only the active store's minimal context", async () => {
@@ -153,5 +155,57 @@ describe("Shopify embedded App Home authentication", () => {
       }),
       "CONFIG_UNAVAILABLE",
     );
+  });
+
+  it("uses the verified store/user and original request token for current-staff authorization", async () => {
+    const token = await idToken();
+    const authorize = vi.fn(async () => {});
+    await auth(token, undefined, authorize).result;
+    expect(authorize).toHaveBeenCalledWith({ identity: { shopDomain: SHOP, shopifyUserId: "gid://shopify/User/123", sessionId: "session-id" },
+      idToken: token, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, freshness: "live" });
+  });
+
+  it("checks live unless the caller says it only reads", async () => {
+    const token = await idToken();
+    const authorize = vi.fn(async () => {});
+    await authenticateShopifyEmbeddedRequest(`Bearer ${token}`, {
+      clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, currentDate: NOW, authorizeCurrentStaff: authorize,
+      getDatabase: async () => scriptedDb({ select: { [STORES]: [[activeStore]] } }).db as never,
+    }, { freshness: "recent" });
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ freshness: "recent" }));
+  });
+
+  it.each([["", undefined], ["x".repeat(513), undefined], [42, undefined], ["x".repeat(512), "x".repeat(512)]] as const)(
+    "keys a reusable decision only on a usable session id (%j)", async (sid, expected) => {
+      const token = await new SignJWT({ dest: `https://${SHOP}`, sid })
+        .setProtectedHeader({ alg: "HS256", typ: "JWT" }).setIssuer(`https://${SHOP}/admin`).setAudience(CLIENT_ID)
+        .setSubject("123").setJti("token-id").setIssuedAt(NOW_SECONDS - 5).setNotBefore(NOW_SECONDS - 5)
+        .setExpirationTime(NOW_SECONDS + 60).sign(new TextEncoder().encode(CLIENT_SECRET));
+      const identity = await verifyShopifyIdToken(`Bearer ${token}`, { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, currentDate: NOW });
+      expect(identity.sessionId).toBe(expected);
+    });
+
+  it("carries the refusing step and the store, never provider detail, onto the auth error", async () => {
+    const { result } = auth(await idToken(), undefined, vi.fn(async () => {
+      throw new ShopifyCurrentStaffError("SERVICE_UNAVAILABLE", "probe_status", 502);
+    }));
+    await expect(result).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE", detail: { reason: "probe_status", providerStatus: 502, storeId: 7 } });
+  });
+
+  it.each([
+    ["PERMISSION_DENIED", "CURRENT_STAFF_PERMISSION_DENIED"],
+    ["AUTHENTICATION_REQUIRED", "AUTHORIZATION_REQUIRED"],
+    ["SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE"],
+  ] as const)("fails closed on current-staff %s without retaining provider detail", async (providerCode, expected) => {
+    const authorize = vi.fn(async () => { throw new ShopifyCurrentStaffError(providerCode); });
+    await expectCode(auth(await idToken(), undefined, authorize).result, expected);
+  });
+
+  it("never asks for online authority for an invalid ID token or a different stored shop", async () => {
+    const authorize = vi.fn(async () => {});
+    await expectCode(auth("not-a-token", undefined, authorize).result, "TOKEN_INVALID");
+    const db = scriptedDb({ select: { [STORES]: [[{ ...activeStore, shopDomain: "other.myshopify.com" }]] } });
+    await expectCode(auth(await idToken(), db, authorize).result, "SHOP_MISMATCH");
+    expect(authorize).not.toHaveBeenCalled();
   });
 });
