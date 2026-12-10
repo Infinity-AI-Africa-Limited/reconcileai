@@ -6,7 +6,7 @@
 
 Review contracts/core/schema first. Review SQL/source/service/API/worker against that exact parent. Review the supervision workspace last. Keep the draft stack unmerged until Claude finishes hardening and Richard approves and personally performs the permitted merges.
 
-The schema candidate is not registered with Drizzle. The execution worker is not registered with application startup. API activation flags do not schedule work. The existing application startup has legacy writer behavior, so do not boot it against production merely to inspect this feature.
+The schema candidate is not registered with Drizzle. The execution worker is not registered with application startup. API activation flags do not schedule work. Until a worker has started in the serving process, the service reports the feature as not running and refuses every operation, so the flags alone cannot admit a review that nothing will process. The existing application startup has legacy writer behavior, so do not boot it against production merely to inspect this feature.
 
 ## Reproduce synthetic checks
 
@@ -36,7 +36,7 @@ Run application and registered-test TypeScript checks in the same fresh environm
 1. Claude accepts the hardening review. Richard's separate key-adoption prerequisite is met before the next main merge.
 2. The portable-backup and successful-isolated-restore gate is accepted. Reconcile the candidate with then-current migration history and provider behavior; approve the exact migration separately.
 3. Assess source and execution-table account privileges. The SELECT-only source code is not proof of SELECT-only database grants.
-4. Choose an approved worker runtime and durable Redis/BullMQ configuration. Prove connectivity, bounded connection behavior, scheduling ownership, recovery observation and maintenance drain. Do not select the test memory store.
+4. Choose an approved worker runtime and durable Redis/BullMQ configuration. Prove connectivity, bounded connection behavior, scheduling ownership, recovery observation and maintenance drain. Do not select the test memory store. The running check (`server/execution/workerRegistry.ts`) sees only workers in the serving process. A worker in a separate process needs a shared running signal first; until one exists, people see the feature as off.
 5. Register exactly one intended lifecycle-owned producer per deployment design. It awaits bounded `tick()` calls and respects stop/drain before queue resource closure. Distributed duplicates remain safe through SQL claims; they are not a substitute for operating ownership.
 6. Approve the exact tenant/operator enrollment and a synthetic rehearsal. Rehearse duplicate wake-up, process loss before/after dispatch, lease takeover, pause/cancel races, source drift, access revocation and unknown enqueue acceptance.
 7. Approve a real-tenant shadow pilot only after those results. Financial decisions remain in the existing governed exception workflow.

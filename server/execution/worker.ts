@@ -4,6 +4,7 @@ import { applicationLifecycle, type ApplicationLifecycle } from "../maintenance/
 import type { ExecutionEnrollment } from "./access";
 import type { ExecutionService } from "./service";
 import type { ExecutionStore } from "./store";
+import { registerExecutionWorker } from "./workerRegistry";
 
 export interface ExecutionWake { organizationId: number; runId: string }
 export interface ExecutionWorkerDependencies {
@@ -25,8 +26,10 @@ export async function createExecutionWorker(deps: ExecutionWorkerDependencies) {
   const now = deps.now ?? Date.now;
   const workerId = deps.workerId ?? randomUUID();
   let stopped = false;
+  // People are offered the feature only while a worker runs (workerRegistry.ts).
+  let unregisterWorker = () => {};
   let inFlight: Promise<{ dispatched: number; recovered: number }> | undefined;
-  const unregisterStop = lifecycle.registerStop(() => { stopped = true; });
+  const unregisterStop = lifecycle.registerStop(() => { stopped = true; unregisterWorker(); });
   let queue: JobQueue<ExecutionWake>;
   try {
     queue = await (deps.queueFactory ?? createQueue)("deterministic-investigations-v1", async ({ data }) => {
@@ -37,6 +40,7 @@ export async function createExecutionWorker(deps: ExecutionWorkerDependencies) {
     // The factory's requireDurable refuses fallback. Also reject an invalid injected backend.
     if (queue.backend !== "bullmq") { await queue.close(); throw new ExecutionWorkerError(); }
   } catch { unregisterStop(); throw new ExecutionWorkerError(); }
+  if (!stopped) unregisterWorker = registerExecutionWorker();
 
   async function dispatch() {
     if (stopped || !deps.enrollment().enabled) throw new ExecutionWorkerError();
@@ -65,6 +69,7 @@ export async function createExecutionWorker(deps: ExecutionWorkerDependencies) {
     /** Stop acquisition through normal app drain first; close resources only after it completes. */
     async close() {
       stopped = true;
+      unregisterWorker();
       await inFlight;
       await queue.close();
       unregisterStop();
