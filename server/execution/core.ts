@@ -34,6 +34,12 @@ export interface CommandInput {
  * block, fail), so a run can always be closed however much history it has.
  * Without the reserve, a run that used its 64 receipts on pause and resume could
  * never be cancelled or acknowledged again, and stayed open for good.
+ *
+ * `attemptsPerStep` limits a step's TRIES; `attempts` caps the run's attempt
+ * history. Attempts a pause stopped before dispatch are not tries but do take
+ * history, so a run whose history is full can have a step that still has tries
+ * left. `prepareAttempt` then refuses with CAPACITY_EXCEEDED. Trying again
+ * cannot help, so whatever runs the worker must end the run for that reason.
  */
 export const EXECUTION_LIMITS = Object.freeze({
   events: 128, commands: 64, attempts: 9, attemptsPerStep: 3, evidence: 4, leaseMs: 30000,
@@ -46,7 +52,19 @@ const positive = (value: unknown): value is number => validTime(value) && value 
 function fail(code: ConstructorParameters<typeof ExecutionError>[0]): never { throw new ExecutionError(code); }
 const activeAttempt = (run: ExecutionRun) => run.attempts.find(a => a.finishedAt === null && (a.outcome === "prepared" || a.outcome === "dispatched"));
 const allCompleted = (run: ExecutionRun) => run.steps.every(s => s.status === "completed");
-const attemptCount = (run: ExecutionRun, key: ExecutionStepKey) => run.attempts.filter(a => a.stepKey === key).length;
+/**
+ * Recorded on an attempt a person's pause stopped before it was dispatched,
+ * while its worker still held the lease. Nothing ran and nothing failed, so it
+ * is not one of the step's tries. It still has its own number: every attempt
+ * stays unique, and the run's history cap (`EXECUTION_LIMITS.attempts`) still
+ * bounds how many there can be.
+ */
+export const PAUSED_BEFORE_DISPATCH = "PAUSED_BEFORE_DISPATCH";
+const stoppedByPause = (a: ExecutionAttempt) => a.outcome === "failed" && a.errorCode === PAUSED_BEFORE_DISPATCH;
+/** Every attempt the step has had: numbers each new attempt, so none is reused. */
+const attemptsMade = (run: ExecutionRun, key: ExecutionStepKey) => run.attempts.filter(a => a.stepKey === key).length;
+/** The step's tries, against `attemptsPerStep`: attempts a pause stopped before dispatch are not tries. */
+const triesUsed = (run: ExecutionRun, key: ExecutionStepKey) => run.attempts.filter(a => a.stepKey === key && !stoppedByPause(a)).length;
 
 function assertRun(run: ExecutionRun): void {
   if (run.workflowVersion !== EXECUTION_VERSION) fail("VERSION_MISMATCH");
@@ -136,12 +154,13 @@ export function prepareAttempt(run: ExecutionRun, input: AttemptInput): Executio
   if (!validId(input.attemptId) || run.attempts.some(a => a.id === input.attemptId)) fail("ATTEMPT_CONFLICT");
   const step = run.steps.find(s => s.status !== "completed");
   if (!step || step.status !== "pending") fail("INVALID_STATE");
-  if (attemptCount(run, step.key) >= EXECUTION_LIMITS.attemptsPerStep) fail("RETRY_EXHAUSTED");
+  if (triesUsed(run, step.key) >= EXECUTION_LIMITS.attemptsPerStep) fail("RETRY_EXHAUSTED");
   if (run.attempts.length >= EXECUTION_LIMITS.attempts) fail("CAPACITY_EXCEEDED");
   const next = copy(run);
   next.steps.find(s => s.key === step.key)!.status = "running";
-  next.attempts.push({ id: input.attemptId, stepKey: step.key, number: attemptCount(run, step.key) + 1,
-    fence: run.fence, invocationKey: canonicalDigest({ runId: run.id, workflowVersion: run.workflowVersion, snapshotDigest: run.snapshotDigest, stepKey: step.key, attemptNumber: attemptCount(run, step.key) + 1 }),
+  const number = attemptsMade(run, step.key) + 1;
+  next.attempts.push({ id: input.attemptId, stepKey: step.key, number,
+    fence: run.fence, invocationKey: canonicalDigest({ runId: run.id, workflowVersion: run.workflowVersion, snapshotDigest: run.snapshotDigest, stepKey: step.key, attemptNumber: number }),
     outcome: "prepared", startedAt: input.now, finishedAt: null, errorCode: null });
   return event(next, "attempt_prepared", input.now, null, `Prepared ${step.key}.`);
 }
@@ -187,7 +206,7 @@ export function failAttempt(run: ExecutionRun, input: FailAttemptInput): Executi
   const retryCodes: ActivityFailureCode[] = ["ACTIVITY_FAILED", "ACTIVITY_TIMEOUT", "TRANSIENT_FAILURE"];
   const safeCodes: ActivityFailureCode[] = [...retryCodes, "INVALID_INPUT", "INVALID_SNAPSHOT", "INVALID_OUTPUT", "INTEGRITY_ERROR"];
   if (!safeCodes.includes(input.errorCode) || (input.retryable !== undefined && typeof input.retryable !== "boolean")) fail("INVALID_INPUT");
-  const retry = input.retryable !== false && retryCodes.includes(input.errorCode) && attemptCount(run, attempt.stepKey) < EXECUTION_LIMITS.attemptsPerStep;
+  const retry = input.retryable !== false && retryCodes.includes(input.errorCode) && triesUsed(run, attempt.stepKey) < EXECUTION_LIMITS.attemptsPerStep;
   const next = copy(run);
   const saved = next.attempts.find(a => a.id === input.attemptId)!;
   saved.outcome = "failed"; saved.finishedAt = input.now; saved.errorCode = input.errorCode;
@@ -214,7 +233,7 @@ export function recoverExpiredRun(run: ExecutionRun, input: { now: number }): Ex
     attempt.outcome = dispatched ? "unknown" : "failed";
     attempt.errorCode = dispatched ? "UNKNOWN_LOCAL_DISPATCH" : "NOT_DISPATCHED";
     attempt.finishedAt = input.now;
-    exhausted = attemptCount(next, attempt.stepKey) >= EXECUTION_LIMITS.attemptsPerStep;
+    exhausted = triesUsed(next, attempt.stepKey) >= EXECUTION_LIMITS.attemptsPerStep;
     next.steps.find(s => s.key === attempt.stepKey)!.status = exhausted ? "failed" : "pending";
   }
   const expired = input.now >= run.deadlineAt;
@@ -271,12 +290,17 @@ export function applyCommand(run: ExecutionRun, input: CommandInput): ExecutionR
     case "pause": {
       if (!["queued", "running", "needs_review"].includes(run.state)) fail("INVALID_STATE");
       const active = activeAttempt(next);
-      if (active?.outcome === "dispatched" && run.leaseUntil !== null && input.now < run.leaseUntil && input.now < run.deadlineAt) {
+      const leaseHeld = run.leaseUntil !== null && input.now < run.leaseUntil && input.now < run.deadlineAt;
+      if (active?.outcome === "dispatched" && leaseHeld) {
         next.state = "pausing"; // No new dispatch; only the existing result may reach its safe checkpoint.
       } else {
         if (active) {
+          // With the lease held, the worker could have carried on: the pause stopped
+          // this attempt, so it is not a try. Once the lease has run out the worker
+          // had already lost it, and the attempt counts exactly as recovery counts it.
+          const byPause = active.outcome === "prepared" && leaseHeld;
           active.outcome = active.outcome === "dispatched" ? "unknown" : "failed";
-          active.errorCode = active.outcome === "unknown" ? "UNKNOWN_LOCAL_DISPATCH" : "NOT_DISPATCHED";
+          active.errorCode = byPause ? PAUSED_BEFORE_DISPATCH : active.outcome === "unknown" ? "UNKNOWN_LOCAL_DISPATCH" : "NOT_DISPATCHED";
           active.finishedAt = input.now;
           next.steps.find(s => s.key === active.stepKey)!.status = "pending";
         }
@@ -290,7 +314,7 @@ export function applyCommand(run: ExecutionRun, input: CommandInput): ExecutionR
     case "resume":
       assertDeadline(run, input.now);
       if (run.state !== "paused" || activeAttempt(run)) fail("INVALID_STATE");
-      if (next.steps.some(s => s.status !== "completed" && attemptCount(next, s.key) >= EXECUTION_LIMITS.attemptsPerStep)) fail("RETRY_EXHAUSTED");
+      if (next.steps.some(s => s.status !== "completed" && triesUsed(next, s.key) >= EXECUTION_LIMITS.attemptsPerStep)) fail("RETRY_EXHAUSTED");
       next.state = allCompleted(next) ? "needs_review" : "queued";
       break;
     case "cancel": {

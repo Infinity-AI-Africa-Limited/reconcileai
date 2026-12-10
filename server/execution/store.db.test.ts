@@ -218,7 +218,9 @@ describe.skipIf(!socketPath && !loopbackUrl)(
         .filter(Boolean))
         await admin.query(statement);
       pool = createAppPool(syntheticUri(true)).promise();
-      store = createSqlExecutionStore(pool);
+      // Reached through a lookup, as the runtime reaches the server's own pool,
+      // so every test below runs that path. The restart test uses a plain pool.
+      store = createSqlExecutionStore(async () => pool);
     }, 30000);
 
     beforeEach(async () => {
