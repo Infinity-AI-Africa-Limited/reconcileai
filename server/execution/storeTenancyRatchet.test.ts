@@ -1,20 +1,24 @@
 /**
- * Every statement the execution store sends names the tenant.
- *
- * The store is raw SQL through mysql2, so the repository's tenancy ratchets,
- * which read Drizzle calls (`db.update(`, `db.select(` and friends), cannot see
- * it (#261). This one reads the store's own source instead: each SELECT, UPDATE
- * and DELETE must say `organization_id=?` in its WHERE, with no OR beside it,
- * and each INSERT must write organization_id. The statements that span tenants
- * on purpose are listed below with the reason. Anything new that spans tenants
- * fails CI until it is either scoped or listed here.
+ * Raw execution SQL must name its tenant. The Drizzle tenancy ratchets cannot
+ * see these stores, so inspect every mysql2 call, including the budget store's
+ * local `one(sql, values)` forwarding helper. Unresolved SQL fails closed.
  */
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-const SOURCE = readFileSync(new URL("./store.ts", import.meta.url), "utf8");
+const SOURCES = [
+  [
+    "execution store",
+    readFileSync(new URL("./store.ts", import.meta.url), "utf8"),
+  ],
+  [
+    "model budget store",
+    readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8"),
+  ],
+] as const;
 
-/** The store's deliberate cross-tenant statements, as they begin, and why each is safe. */
+/** Deliberate cross-tenant statements, with a reason for each exact prefix. */
 const CROSS_TENANT: Record<string, string> = {
   "SELECT organization_id AS organizationId,id AS runId,revision FROM execution_runs WHERE wake_at<=?":
     "Worker recovery scan. It returns identifiers only, and each run it names is re-read through transact(organizationId, id).",
@@ -24,60 +28,220 @@ const CROSS_TENANT: Record<string, string> = {
     "Marks one outbox row by its server-generated id, taken from the dispatcher scan above. No caller supplies it.",
 };
 
-/** Every SQL string literal in the source, whitespace folded. */
-function statementsIn(source: string): string[] {
-  return [...source.matchAll(/(["`])((?:SELECT|INSERT|UPDATE|DELETE)\b[\s\S]*?)\1/g)].map(match =>
-    match[2].replace(/\s+/g, " ").trim()
+function nodesIn(source: string): { file: ts.SourceFile; nodes: ts.Node[] } {
+  const file = ts.createSourceFile(
+    "store.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS
   );
+  const nodes: ts.Node[] = [];
+  const visit = (node: ts.Node): void => {
+    nodes.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return { file, nodes };
 }
+
+const databaseCall = (node: ts.Node): node is ts.CallExpression =>
+  ts.isCallExpression(node) &&
+  ts.isPropertyAccessExpression(node.expression) &&
+  ["execute", "query"].includes(node.expression.name.text);
+
+/** Preserve complete outer templates, even when SET contains nested backticks. */
+function sqlLiteral(
+  expression: ts.Expression | undefined,
+  file: ts.SourceFile
+): string {
+  let sql: string;
+  if (
+    expression &&
+    (ts.isStringLiteral(expression) ||
+      ts.isNoSubstitutionTemplateLiteral(expression))
+  )
+    sql = expression.text;
+  else if (expression && ts.isTemplateExpression(expression))
+    sql =
+      expression.head.text +
+      expression.templateSpans
+        .map(
+          span => "${" + span.expression.getText(file) + "}" + span.literal.text
+        )
+        .join("");
+  else
+    throw new Error(
+      "Unresolved SQL at a database call; use an explicit SQL literal."
+    );
+  if (!/^(SELECT|INSERT|UPDATE|DELETE)\b/.test(sql))
+    throw new Error(
+      "Unrecognised database statement; extend the tenancy check explicitly."
+    );
+  return sql.replace(/\s+/g, " ").trim();
+}
+
+function scan(source: string): {
+  statements: string[];
+  calls: number;
+  coveredCalls: number;
+} {
+  const { file, nodes } = nodesIn(source);
+  const calls = nodes.filter(databaseCall);
+  const statements: string[] = [];
+  let coveredCalls = 0;
+  for (const call of calls) {
+    const argument = call.arguments[0];
+    if (!argument || !ts.isIdentifier(argument)) {
+      statements.push(sqlLiteral(argument, file));
+      coveredCalls++;
+      continue;
+    }
+    // Resolve only a local arrow helper forwarding an unchanged SQL parameter.
+    // Every reference to the helper must be a call with a literal first argument.
+    let parent: ts.Node | undefined = call.parent;
+    while (parent && !ts.isArrowFunction(parent)) parent = parent.parent;
+    if (
+      !parent ||
+      !ts.isArrowFunction(parent) ||
+      !ts.isVariableDeclaration(parent.parent) ||
+      !ts.isIdentifier(parent.parent.name) ||
+      parent.parameters[0]?.name.getText(file) !== argument.text
+    )
+      throw new Error("Unresolved SQL forwarding helper.");
+    const helper = parent.parent;
+    const parameter = parent.parameters[0].name;
+    const helperBodyNodes = nodes.filter(
+      node => node.pos >= parent.pos && node.end <= parent.end
+    );
+    const parameterRefs = helperBodyNodes.filter(
+      node => ts.isIdentifier(node) && node.text === argument.text
+    );
+    if (
+      parameterRefs.length !== 2 ||
+      !parameterRefs.includes(parameter) ||
+      !parameterRefs.includes(argument) ||
+      helperBodyNodes.filter(databaseCall).length !== 1
+    )
+      throw new Error(
+        "SQL forwarding helper must pass its parameter unchanged to exactly one database call."
+      );
+    const references = nodes.filter(
+      node => ts.isIdentifier(node) && node.text === helper.name.getText(file)
+    );
+    const uses = references.filter(node => node !== helper.name);
+    if (!uses.length)
+      throw new Error("SQL forwarding helper has no inspected callers.");
+    for (const use of uses) {
+      if (!ts.isCallExpression(use.parent) || use.parent.expression !== use)
+        throw new Error("SQL forwarding helper escapes inspection.");
+      statements.push(sqlLiteral(use.parent.arguments[0], file));
+    }
+    coveredCalls++;
+  }
+  return { statements, calls: calls.length, coveredCalls };
+}
+
+const statementsIn = (source: string): string[] => scan(source).statements;
 
 /** Why a statement is not confined to one tenant, or null when it is. */
 function tenantProblem(statement: string): string | null {
   if (statement.startsWith("INSERT")) {
     const columns = /^INSERT INTO \w+ \(([^)]*)\)/.exec(statement)?.[1];
     if (columns === undefined) return "is an INSERT without a column list";
-    return columns.split(",").map(column => column.trim()).includes("organization_id") ? null : "writes no organization_id";
+    return columns
+      .split(",")
+      .map(column => column.trim())
+      .includes("organization_id")
+      ? null
+      : "writes no organization_id";
   }
-  const where = /\bWHERE\b(.*?)(?:\bORDER BY\b|\bLIMIT\b|\bFOR UPDATE\b|$)/.exec(statement)?.[1];
+  const normalized = statement.replace(/\$\{lock \? " FOR UPDATE" : ""\}/g, "");
+  const where =
+    /\bWHERE\b(.*?)(?:\bORDER BY\b|\bLIMIT\b|\bFOR UPDATE\b|$)/.exec(
+      normalized
+    )?.[1];
   if (where === undefined) return "has no WHERE";
-  if (/\bOR\b/i.test(where)) return "uses OR in its WHERE, so the tenant predicate may not bind";
-  return /(^|\s|\()organization_id=\?/.test(where) ? null : "has no organization_id=? in its WHERE";
+  // Only the known optional lock suffix may be dynamic in a scoped predicate.
+  if (where.includes("${")) return "has an unresolved template in its WHERE";
+  if (/\bOR\b/i.test(where))
+    return "uses OR in its WHERE, so the tenant predicate may not bind";
+  return /(^|\s|\()organization_id=\?/.test(where)
+    ? null
+    : "has no organization_id=? in its WHERE";
 }
 
-const listedAs = (statement: string) => Object.keys(CROSS_TENANT).find(prefix => statement.startsWith(prefix));
+const listedAs = (statement: string) =>
+  Object.keys(CROSS_TENANT).find(prefix => statement.startsWith(prefix));
 
-describe("when the execution store talks to the database", () => {
-  const statements = statementsIn(SOURCE);
+for (const [name, source] of SOURCES) {
+  describe(`when the ${name} talks to the database`, () => {
+    it("should inspect every database call including every SQL helper caller", () => {
+      const checked = scan(source);
+      const textualCalls = source.match(/\.(execute|query)\s*[<(]/g) ?? [];
+      expect(checked.statements.length).toBeGreaterThan(0);
+      expect(checked.calls).toBe(textualCalls.length);
+      expect(checked.coveredCalls).toBe(checked.calls);
+    });
 
-  it("should find one statement for every database call, so none escapes the check", () => {
-    const calls = SOURCE.match(/\.(execute|query)\s*[<(]/g) ?? [];
-    expect(statements.length).toBeGreaterThan(0);
-    expect(statements).toHaveLength(calls.length);
+    it("should confine every statement to one tenant except those listed with a reason", () => {
+      const offenders = statementsIn(source)
+        .filter(statement => !listedAs(statement))
+        .map(statement => ({ statement, problem: tenantProblem(statement) }))
+        .filter(entry => entry.problem !== null);
+      expect(
+        offenders,
+        "Scope SQL to organization_id; do not ignore unrecognised SQL."
+      ).toEqual([]);
+    });
   });
+}
 
-  it("should confine every statement to one tenant, except those listed with a reason", () => {
-    const offenders = statements
-      .filter(statement => !listedAs(statement))
-      .map(statement => ({ statement, problem: tenantProblem(statement) }))
-      .filter(entry => entry.problem !== null);
-    expect(offenders, "Scope the statement to organization_id, or list it in CROSS_TENANT with the reason.").toEqual([]);
-  });
-
-  it("should list only statements that still exist", () => {
-    const stale = Object.keys(CROSS_TENANT).filter(prefix => !statements.some(statement => statement.startsWith(prefix)));
+describe("when the tenancy check reads its cross-tenant exceptions", () => {
+  it("should list only statements that still exist in the execution store", () => {
+    const statements = statementsIn(SOURCES[0][1]);
+    const stale = Object.keys(CROSS_TENANT).filter(
+      prefix => !statements.some(statement => statement.startsWith(prefix))
+    );
     expect(stale).toEqual([]);
+  });
+
+  it("should give the budget store no cross-tenant exceptions", () => {
+    expect(statementsIn(SOURCES[1][1]).filter(listedAs)).toEqual([]);
   });
 });
 
 describe("when the check reads a statement", () => {
   it.each([
-    ["SELECT snapshot FROM execution_runs WHERE id=?", "has no organization_id=? in its WHERE"],
+    [
+      "SELECT snapshot FROM execution_runs WHERE id=?",
+      "has no organization_id=? in its WHERE",
+    ],
     ["SELECT snapshot FROM execution_runs", "has no WHERE"],
-    ["UPDATE execution_runs SET state=? WHERE organization_id=? OR id=?", "uses OR in its WHERE, so the tenant predicate may not bind"],
-    ["UPDATE execution_runs SET state=? WHERE other_organization_id=? AND id=?", "has no organization_id=? in its WHERE"],
-    ["DELETE FROM execution_events WHERE run_id=?", "has no organization_id=? in its WHERE"],
-    ["INSERT INTO execution_events (run_id,id) VALUES (?,?)", "writes no organization_id"],
-    ["INSERT INTO execution_events VALUES (?,?)", "is an INSERT without a column list"],
+    [
+      "UPDATE execution_runs SET state=? WHERE organization_id=? OR id=?",
+      "uses OR in its WHERE, so the tenant predicate may not bind",
+    ],
+    [
+      "UPDATE execution_runs SET state=? WHERE other_organization_id=? AND id=?",
+      "has no organization_id=? in its WHERE",
+    ],
+    [
+      "DELETE FROM execution_events WHERE run_id=?",
+      "has no organization_id=? in its WHERE",
+    ],
+    [
+      "INSERT INTO execution_events (run_id,id) VALUES (?,?)",
+      "writes no organization_id",
+    ],
+    [
+      "INSERT INTO execution_events VALUES (?,?)",
+      "is an INSERT without a column list",
+    ],
+    [
+      "SELECT * FROM model_budget_runs WHERE organization_id=? ${condition}",
+      "has an unresolved template in its WHERE",
+    ],
   ])("should refuse %s", (statement, problem) => {
     expect(tenantProblem(statement)).toBe(problem);
   });
@@ -90,9 +254,49 @@ describe("when the check reads a statement", () => {
     expect(tenantProblem(statement)).toBeNull();
   });
 
-  it("should read template literals and multi-line statements as one statement", () => {
-    expect(statementsIn("x.execute(`SELECT a\n  FROM t WHERE organization_id=? LIMIT ${n}`, [o])")).toEqual([
-      "SELECT a FROM t WHERE organization_id=? LIMIT ${n}",
-    ]);
+  it("should read templates and multi-line statements as one statement", () => {
+    expect(
+      statementsIn(
+        "x.execute(`SELECT a\n  FROM t WHERE organization_id=? LIMIT ${n}`, [o])"
+      )
+    ).toEqual(["SELECT a FROM t WHERE organization_id=? LIMIT ${n}"]);
+  });
+
+  it("should retain the WHERE after nested SET templates and detect an unscoped update", () => {
+    const source =
+      'x.execute(`UPDATE model_budget_runs SET ${columns.map(column => `${column}=?`).join(",")} WHERE run_id=?`, [r])';
+    const [statement] = statementsIn(source);
+    expect(statement).toBe(
+      'UPDATE model_budget_runs SET ${columns.map(column => `${column}=?`).join(",")} WHERE run_id=?'
+    );
+    expect(tenantProblem(statement)).toBe(
+      "has no organization_id=? in its WHERE"
+    );
+    expect(
+      tenantProblem(
+        statement.replace(
+          "WHERE run_id=?",
+          "WHERE organization_id=? AND run_id=?"
+        )
+      )
+    ).toBeNull();
+  });
+
+  it("should resolve every literal caller of the unchanged local SQL helper", () => {
+    expect(
+      statementsIn(
+        'const one = async (sql: string) => { const [rows] = await x.execute(sql); return rows[0]; }; one("SELECT * FROM t WHERE organization_id=?"); one(`SELECT * FROM u WHERE organization_id=?`);'
+      )
+    ).toHaveLength(2);
+  });
+
+  it.each([
+    "x.execute(sql)",
+    "const one = async (sql: string) => x.execute(sql); one(sqlFromCaller);",
+    "const one = async (sql: string) => x.execute(sql); export { one };",
+    'const one = async (sql: string) => { sql = replacement; return x.execute(sql); }; one("SELECT * FROM t WHERE organization_id=?");',
+    'x.query("CALL arbitrary_sql()")',
+  ])("should fail closed for unresolved SQL %s", source => {
+    expect(() => statementsIn(source)).toThrow();
   });
 });

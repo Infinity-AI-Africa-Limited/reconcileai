@@ -10,6 +10,7 @@ import {
 import { lstat, readFile, realpath } from "node:fs/promises";
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { createAppPool } from "../../dbSession";
+import { classifyDatabaseTarget } from "../../dbTarget";
 import { createSqlBudgetStore } from "./budgetStore";
 import {
   zeroBudget,
@@ -18,9 +19,17 @@ import {
   type ReserveBudget,
 } from "./budget";
 
-// No DATABASE_URL, application configuration, bootstrap, network service or credentials.
+// No application configuration, bootstrap, provider or migration imports. Like
+// store.db.test.ts, accept only the exact isolated socket or a provably local
+// DATABASE_URL. Never connect to, create or drop the URL's named database.
 const socketPath = process.env.EXECUTION_TEST_MYSQL_SOCKET;
 const allowedSocket = "/tmp/rai-exec-mysql/mysql.sock";
+const approvedSocket = socketPath === allowedSocket;
+const databaseUrl = process.env.DATABASE_URL;
+const loopbackUrl =
+  !socketPath && databaseUrl && classifyDatabaseTarget(databaseUrl).local
+    ? databaseUrl
+    : null;
 const database = "reconcileai_model_budget_synthetic";
 const limits = (n = 100): BudgetVector => ({
   costMicros: n,
@@ -53,12 +62,92 @@ const settlement = {
     nested: { b: 2, a: 1 },
   },
 };
-const syntheticUri = (withDatabase: boolean) =>
-  `mysql://root@localhost/${withDatabase ? database : ""}?socketPath=${encodeURIComponent(allowedSocket)}&connectionLimit=12&multipleStatements=false&supportBigNumbers=true&bigNumberStrings=true`;
+function syntheticUri(withDatabase: boolean): string {
+  if (approvedSocket)
+    return `mysql://root@localhost/${withDatabase ? database : ""}?socketPath=${encodeURIComponent(allowedSocket)}&connectionLimit=12&multipleStatements=false&supportBigNumbers=true&bigNumberStrings=true`;
+  const url = new URL(loopbackUrl!);
+  url.pathname = withDatabase ? `/${database}` : "/";
+  // Discard URL options (including any socketPath); retain only local host,
+  // credentials and port, with fixture-owned connection settings.
+  url.search =
+    "connectionLimit=12&multipleStatements=false&supportBigNumbers=true&bigNumberStrings=true";
+  return url.toString();
+}
 const fixturePool = (withDatabase: boolean): Pool =>
   createAppPool(syntheticUri(withDatabase)).promise();
 
-describe.skipIf(!socketPath)(
+function gate(): { promise: Promise<void>; open(): void } {
+  let open!: () => void;
+  const promise = new Promise<void>(resolve => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+async function bounded<T>(promise: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Synthetic SQL race timed out: ${label}`)),
+          5000
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+/** Interleave real SQL sessions without modifying the store or using sleeps. */
+function gatedPool(
+  pool: Pool,
+  hooks: {
+    beforeExecute?(sql: string): void;
+    transformSql?(sql: string): string;
+    afterExecute?(sql: string): Promise<void>;
+    beforeCommit?(): Promise<void>;
+  }
+): Pool {
+  return new Proxy(pool, {
+    get(target, field) {
+      if (field === "getConnection")
+        return async () => {
+          const connection = await target.getConnection();
+          await connection.query(
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+          );
+          await connection.query("SET SESSION innodb_lock_wait_timeout=5");
+          return new Proxy(connection, {
+            get(session, method) {
+              if (method === "execute")
+                return async (sql: string, values?: unknown[]) => {
+                  hooks.beforeExecute?.(sql);
+                  const result = await session.execute(
+                    hooks.transformSql?.(sql) ?? sql,
+                    values
+                  );
+                  await hooks.afterExecute?.(sql);
+                  return result;
+                };
+              if (method === "commit")
+                return async () => {
+                  await hooks.beforeCommit?.();
+                  return session.commit();
+                };
+              const value = Reflect.get(session, method);
+              return typeof value === "function" ? value.bind(session) : value;
+            },
+          });
+        };
+      const value = Reflect.get(target, field);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+// Refused/missing targets skip at collection, before any filesystem/connection I/O.
+describe.skipIf(!approvedSocket && !loopbackUrl)(
   "SQL model budget store on explicitly isolated synthetic MySQL",
   () => {
     let adminPool: Pool | undefined;
@@ -69,28 +158,29 @@ describe.skipIf(!socketPath)(
     let peer: BudgetStore;
     let authorized = false;
     beforeAll(async () => {
-      if (socketPath !== allowedSocket)
-        throw new Error(
-          "Synthetic MySQL requires the exact approved private Unix socket."
-        );
-      const directory = await lstat("/tmp/rai-exec-mysql");
-      const socket = await lstat(socketPath);
-      if (
-        directory.isSymbolicLink() ||
-        (await realpath("/tmp/rai-exec-mysql")) !== "/tmp/rai-exec-mysql" ||
-        !socket.isSocket() ||
-        socket.isSymbolicLink()
-      )
-        throw new Error(
-          "Synthetic MySQL socket must be a real socket in the approved non-symlink directory."
-        );
+      if (approvedSocket) {
+        const directory = await lstat("/tmp/rai-exec-mysql");
+        const socket = await lstat(allowedSocket);
+        if (
+          directory.isSymbolicLink() ||
+          (await realpath("/tmp/rai-exec-mysql")) !== "/tmp/rai-exec-mysql" ||
+          (await realpath(allowedSocket)) !== allowedSocket ||
+          !socket.isSocket() ||
+          socket.isSymbolicLink()
+        )
+          throw new Error(
+            "Synthetic MySQL socket must be a real socket in the approved non-symlink directory."
+          );
+      }
       adminPool = fixturePool(false);
       admin = await adminPool.getConnection();
-      const [rows] = await admin.execute<
-        (RowDataPacket & { disabled: number })[]
-      >("SELECT @@skip_networking AS disabled");
-      if (Number(rows[0]?.disabled) !== 1)
-        throw new Error("Synthetic MySQL must have TCP networking disabled.");
+      if (approvedSocket) {
+        const [rows] = await admin.execute<
+          (RowDataPacket & { disabled: number })[]
+        >("SELECT @@skip_networking AS disabled");
+        if (Number(rows[0]?.disabled) !== 1)
+          throw new Error("Synthetic MySQL must have TCP networking disabled.");
+      }
       authorized = true;
       // These fixed literals are the only database this suite may create or drop.
       await admin.query(
@@ -138,7 +228,6 @@ describe.skipIf(!socketPath)(
       });
       await store.provisionRun({
         organizationId: 201,
-        periodId: "period-1",
         runId: "run-1",
         limits: limits(),
       });
@@ -168,6 +257,272 @@ describe.skipIf(!socketPath)(
     });
     const competingStore = (index: number) => (index % 2 === 0 ? store : peer);
 
+    it("when the SQL candidate is applied twice should retain period-independent runs and nullable reservation dispatch digests", async () => {
+      const [runColumns] = await admin!.query<RowDataPacket[]>(
+        "SHOW COLUMNS FROM model_budget_runs"
+      );
+      const [reservationColumns] = await admin!.query<RowDataPacket[]>(
+        "SHOW COLUMNS FROM model_budget_reservations"
+      );
+      expect(runColumns.map(column => column.Field)).not.toContain("period_id");
+      expect(reservationColumns.map(column => column.Field)).toContain(
+        "period_id"
+      );
+      expect(
+        reservationColumns.find(column => column.Field === "dispatch_digest")
+      ).toMatchObject({ Null: "YES", Default: null });
+      await store.reserve(request());
+      const [rows] = await admin!.execute<RowDataPacket[]>(
+        "SELECT period_id,dispatch_digest FROM model_budget_reservations WHERE organization_id=? AND invocation_key=?",
+        [201, "call-1"]
+      );
+      expect(rows[0]).toMatchObject({
+        period_id: "period-1",
+        dispatch_digest: null,
+      });
+    });
+
+    it("when one lifetime run crosses tenant periods should preserve held and consumed caps and settle against each reservation original period", async () => {
+      const runId = "lifetime-run";
+      await store.provisionRun({
+        organizationId: 201,
+        runId,
+        limits: limits(15),
+      });
+      await store.reserve(request("call-1", runId, { now: 1999 }));
+      await store.provisionTenant({
+        organizationId: 201,
+        periodId: "period-2",
+        startsAt: 2000,
+        endsAt: 3000,
+        limits: limits(),
+      });
+      // Reprovisioning the same lifetime run cannot reset its original hold.
+      expect(
+        (
+          await peer.provisionRun({
+            organizationId: 201,
+            runId,
+            limits: limits(15),
+          })
+        ).held
+      ).toEqual(request().requested);
+      const later = request("call-2", runId, {
+        periodId: "period-2",
+        now: 2000,
+      });
+      await expect(peer.reserve(later)).rejects.toMatchObject({
+        code: "BUDGET_EXCEEDED",
+      });
+      await store.dispatch(key);
+      await peer.settle(settlement);
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        settlement.actual
+      );
+      expect((await store.getTenant(201, "period-2"))!.consumed).toEqual(
+        zeroBudget()
+      );
+      await expect(peer.reserve(later)).rejects.toMatchObject({
+        code: "BUDGET_EXCEEDED",
+      });
+      await peer.reserve({
+        ...later,
+        requested: {
+          costMicros: 8,
+          inputTokens: 9,
+          outputTokens: 10,
+          calls: 1,
+        },
+      });
+      expect((await store.getRun(201, runId))!.held).toEqual({
+        costMicros: 8,
+        inputTokens: 9,
+        outputTokens: 10,
+        calls: 1,
+      });
+      expect((await store.getRun(201, runId))!.consumed).toEqual(
+        settlement.actual
+      );
+      expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+        zeroBudget()
+      );
+      expect((await store.getTenant(201, "period-2"))!.held.costMicros).toBe(8);
+      await expect(
+        store.reserve(
+          request("call-3", runId, {
+            periodId: "period-2",
+            now: 2001,
+            requested: {
+              costMicros: 1,
+              inputTokens: 1,
+              outputTokens: 1,
+              calls: 1,
+            },
+          })
+        )
+      ).rejects.toMatchObject({ code: "BUDGET_EXCEEDED" });
+    });
+
+    it.each([
+      ["the store run FOR UPDATE", true],
+      ["a synthetic plain run read negative control", false],
+    ] as const)(
+      "when release has a locator snapshot and overlapping-period reserve uses %s should demonstrate lifetime run lock necessity",
+      async (_name, keepRunLock) => {
+        await store.reserve(request());
+        await store.provisionTenant({
+          organizationId: 201,
+          periodId: "period-2",
+          startsAt: 1000,
+          endsAt: 2000,
+          limits: limits(),
+        });
+        const locatorRead = gate();
+        const resumeRelease = gate();
+        const reserveReadyToCommit = gate();
+        const commitReserve = gate();
+        const releaseRunRead = gate();
+        let locatorCount = 0;
+        const releasing = createSqlBudgetStore(
+          gatedPool(pool!, {
+            beforeExecute(sql) {
+              if (sql.startsWith("SELECT * FROM model_budget_runs"))
+                releaseRunRead.open();
+            },
+            transformSql(sql) {
+              // Negative control removes only A's run lock on its synthetic session,
+              // never a production source edit or the tenant/reservation locks.
+              return !keepRunLock &&
+                sql.startsWith("SELECT * FROM model_budget_runs")
+                ? sql.replace(/ FOR UPDATE$/, "")
+                : sql;
+            },
+            async afterExecute(sql) {
+              if (
+                sql.startsWith("SELECT * FROM model_budget_reservations") &&
+                !sql.includes("FOR UPDATE")
+              ) {
+                locatorCount++;
+                locatorRead.open();
+                await bounded(
+                  resumeRelease.promise,
+                  "resume release after locator snapshot"
+                );
+              }
+            },
+          })
+        );
+        const reserving = createSqlBudgetStore(
+          gatedPool(peerPool!, {
+            async beforeCommit() {
+              reserveReadyToCommit.open();
+              await bounded(
+                commitReserve.promise,
+                "allow competing reservation commit"
+              );
+            },
+          })
+        );
+        const pending: Promise<unknown>[] = [];
+        const requested = {
+          costMicros: 70,
+          inputTokens: 70,
+          outputTokens: 70,
+          calls: 1,
+        };
+        try {
+          const released = releasing.release(key);
+          pending.push(released);
+          // Attach handlers immediately so a bounded orchestration failure cannot
+          // leave an unhandled SQL promise rejection in the worker.
+          void released.catch(() => undefined);
+          await bounded(locatorRead.promise, "release locator read");
+          const reserved = reserving.reserve(
+            request("call-2", "run-1", { periodId: "period-2", requested })
+          );
+          pending.push(reserved);
+          void reserved.catch(() => undefined);
+          await bounded(
+            reserveReadyToCommit.promise,
+            "competing reserve holds run before commit"
+          );
+          resumeRelease.open();
+          await bounded(
+            releaseRunRead.promise,
+            "release attempts current run read while reserve holds lock"
+          );
+          commitReserve.open();
+          expect(
+            (await bounded(reserved, "competing reserve committed")).state
+          ).toBe("reserved");
+          expect((await bounded(released, "release committed")).state).toBe(
+            "released"
+          );
+          expect(locatorCount).toBe(1);
+          // Without run FOR UPDATE, REPEATABLE READ uses A's locator snapshot:
+          // run held=10 becomes zero and overwrites B's committed 70-unit hold.
+          expect((await store.getRun(201, "run-1"))!.held).toEqual(
+            keepRunLock ? requested : zeroBudget()
+          );
+          expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+            zeroBudget()
+          );
+          expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+            requested
+          );
+          expect((await store.get(201, "call-2"))!.state).toBe("reserved");
+          const next = peer.reserve(
+            request("call-3", "run-1", {
+              periodId: "period-1",
+              requested: {
+                costMicros: 31,
+                inputTokens: 31,
+                outputTokens: 31,
+                calls: 1,
+              },
+            })
+          );
+          if (keepRunLock)
+            await expect(next).rejects.toMatchObject({
+              code: "BUDGET_EXCEEDED",
+            });
+          else {
+            // The unsafe control now admits 101 units across the two live holds,
+            // proving this exact interleaving detects a removed run lock.
+            expect((await next).state).toBe("reserved");
+            expect(
+              (await store.getTenant(201, "period-1"))!.held.costMicros +
+                (await store.getTenant(201, "period-2"))!.held.costMicros
+            ).toBe(101);
+            expect((await store.getRun(201, "run-1"))!.limits.costMicros).toBe(
+              100
+            );
+          }
+        } finally {
+          resumeRelease.open();
+          commitReserve.open();
+          await bounded(Promise.allSettled(pending), "race cleanup");
+        }
+      },
+      20000
+    );
+
+    it("when markUnknown receives an undispatched reserved invocation should refuse without altering either hold", async () => {
+      const original = await store.reserve(request());
+      for (const candidate of [store, peer]) {
+        await expect(candidate.markUnknown(key)).rejects.toMatchObject({
+          code: "INVALID_STATE",
+        });
+        expect(await candidate.get(201, "call-1")).toEqual(original);
+        expect((await candidate.getTenant(201, "period-1"))!.held).toEqual(
+          request().requested
+        );
+        expect((await candidate.getRun(201, "run-1"))!.held).toEqual(
+          request().requested
+        );
+      }
+    });
+
     it("when either SQL store receives a switching requested Proxy should reject zero-call admission before any insert", async () => {
       for (const [index, candidate] of [store, peer].entries()) {
         const periodId = `zero-${index}`;
@@ -182,7 +537,6 @@ describe.skipIf(!socketPath)(
         });
         await candidate.provisionRun({
           organizationId: 201,
-          periodId,
           runId,
           limits: zeroBudget(),
         });
@@ -239,7 +593,6 @@ describe.skipIf(!socketPath)(
         await candidate.provisionRun(
           proxy({
             organizationId,
-            periodId: "period-1",
             runId: "run-1",
             limits: proxy(limits()),
           })
@@ -314,13 +667,11 @@ describe.skipIf(!socketPath)(
         expect((await provisionTenant).limits).toEqual(limits());
         const run = {
           organizationId,
-          periodId: "period-1",
           runId: "run-1",
           limits: limits(),
         };
         const provisionRun = candidate.provisionRun(run);
         run.organizationId = 999;
-        run.periodId = "changed";
         run.runId = "changed";
         run.limits.calls = 0;
         expect((await provisionRun).limits).toEqual(limits());
@@ -415,7 +766,6 @@ describe.skipIf(!socketPath)(
     it("when independent connections race shared allowances should admit only one of two seventy-unit requests", async () => {
       await store.provisionRun({
         organizationId: 201,
-        periodId: "period-1",
         runId: "run-2",
         limits: limits(),
       });
@@ -455,7 +805,6 @@ describe.skipIf(!socketPath)(
         for (let index = 0; index < 20; index++)
           await store.provisionRun({
             organizationId: 201,
-            periodId,
             runId: `${dimension}-${index}`,
             limits: limits(),
           });
@@ -494,7 +843,6 @@ describe.skipIf(!socketPath)(
         const runId = `run-${dimension}`;
         await store.provisionRun({
           organizationId: 201,
-          periodId: "period-1",
           runId,
           limits: { ...limits(), [dimension]: dimension === "calls" ? 1 : 10 },
         });
@@ -555,7 +903,6 @@ describe.skipIf(!socketPath)(
       await store.reserve(request());
       await store.provisionRun({
         organizationId: 201,
-        periodId: "period-1",
         runId: "run-2",
         limits: limits(),
       });
@@ -568,7 +915,6 @@ describe.skipIf(!socketPath)(
       });
       await store.provisionRun({
         organizationId: 201,
-        periodId: "period-2",
         runId: "run-3",
         limits: limits(),
       });
@@ -767,7 +1113,6 @@ describe.skipIf(!socketPath)(
       });
       await store.provisionRun({
         organizationId: 202,
-        periodId: "period-1",
         runId: "run-1",
         limits: limits(),
       });

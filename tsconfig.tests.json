@@ -23,7 +23,7 @@
     "server/execution/model/independentRegression.test.ts",
     "server/execution/model/budget.test.ts",
     "server/execution/model/budgetStore.test.ts",
-    "server/execution/model/budgetStore.mysql.test.ts",
+    "server/execution/model/budgetStore.db.test.ts",
     "server/execution/model/validator.test.ts",
     "server/execution/activities.test.ts",
     "server/execution/core.test.ts",
