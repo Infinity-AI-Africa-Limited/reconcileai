@@ -31,6 +31,8 @@
     "server/execution/worker.test.ts",
     "server/routers/execution.test.ts",
     "client/src/lib/executionPresentation.test.ts",
+    "client/src/lib/useNavFeatures.test.ts",
+    "client/src/lib/navItems.test.ts",
     ".github/scripts/startTestMysql.test.ts",
     "scripts/bootstrapAdminGuard.test.ts",
     "scripts/closeDuplicateRetailExceptions.test.ts",

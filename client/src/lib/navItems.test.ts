@@ -12,7 +12,7 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { NAV_ITEMS, navFor, navGroup, labelFor, type NavEntry } from "./navItems";
+import { NAV_FEATURES, NAV_ITEMS, navFor, navGroup, labelFor, type NavEntry } from "./navItems";
 import { canReachPath } from "./routeAccess";
 import type { Segment } from "./segments";
 
@@ -325,7 +325,11 @@ describe("when Infinity AI staff use their own account", () => {
   // The real shape of the operator's account: super_admin ROLE, and an
   // organisation whose SEGMENT is also super_admin. The two are independently
   // mutable, which is why nothing here may key on the segment.
-  const staffNav = navFor("super_admin", "super_admin").map((e) => e.path);
+  //
+  // Every server switch is on here. Whether a switched surface is on for a
+  // tenant is a separate question, tested in "when a surface is switched on per
+  // tenant by the server"; these tests ask who may see and open each entry.
+  const staffNav = navFor("super_admin", "super_admin", { features: NAV_FEATURES }).map((e) => e.path);
 
   it("should show CBN Reports", () => {
     expect(staffNav).toContain("/cbn-compliance");
@@ -456,5 +460,30 @@ describe("when a vertical has its own word for the same surface", () => {
     // forces it to be a deliberate addition rather than a silent rename.
     const overridden = NAV_ITEMS.filter((e) => e.labels).map((e) => e.path);
     expect(overridden).toEqual(["/transactions"]);
+  });
+});
+
+describe("when a surface is switched on per tenant by the server", () => {
+  it("should not link Investigations until the server says it is on", () => {
+    for (const role of ["admin", "operations", "cfo", "user", "super_admin"]) {
+      expect(paths(navFor("financial_services", role)), role).not.toContain("/investigations");
+    }
+    expect(paths(navFor("financial_services", "super_admin", { portal: true }))).not.toContain("/investigations");
+  });
+
+  it("should link Investigations for financial services once the server says it is on", () => {
+    const on = { features: NAV_FEATURES };
+    expect(paths(navFor("financial_services", "operations", on))).toContain("/investigations");
+    expect(paths(navFor("super_admin", "super_admin", on))).toContain("/investigations");
+  });
+
+  it("should still keep Investigations from verticals it is not built for", () => {
+    const on = { features: NAV_FEATURES };
+    expect(paths(navFor("retail_commerce", "admin", on))).not.toContain("/investigations");
+    expect(paths(navFor("corporate_b2b", "admin", on))).not.toContain("/investigations");
+  });
+
+  it("should leave the address open, so the page itself can say the feature is off", () => {
+    expect(canReachPath("/investigations", "financial_services", "operations")).toBe(true);
   });
 });
