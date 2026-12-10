@@ -215,6 +215,10 @@
     "server/outboundDestination.test.ts",
     "server/webhookDestination.db.test.ts",
     "tools/publicPolicyClaims.test.ts",
-    "tools/shopifyAppHomeHandoff.test.ts"
+    "tools/shopifyAppHomeHandoff.test.ts",
+    "server/execution/evidence/validation.test.ts",
+    "server/execution/evidence/retained.test.ts",
+    "server/execution/evidence/sourceReader.test.ts",
+    "server/execution/evidence/sourceReader.db.test.ts"
   ]
 }
