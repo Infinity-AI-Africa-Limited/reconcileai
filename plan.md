@@ -25,3 +25,7 @@ shared/durableExecution.ts: DTOs and version identity. server/execution/: reduce
 ## UI design
 
 Use existing ReconcileAI dashboard visual language, typography, controls and spacing. No new branding or illustrations. A persistent tenant/run header separates execution state from financial outcome. Inbox prioritizes work needing human attention. Evidence and timeline remain available across reloads. Labels state the exact effect: pause investigation, resume investigation, cancel investigation and acknowledge review pack. Display disabled/denied/error/stale states distinctly; never simulate thinking or optimistic completion.
+
+## Model-contract increment — 10 December 2026
+
+Implement `docs/execution/MODEL_BUDGET_ARCHITECTURE.md`: atomic SQL tenant-period/per-run accounting with one reservation per invocation, unknown-call holds, and independent typed model completion validation without recomputation. Compose these through an injected asynchronous coordinator and synthetic providers. Keep the original pure workflow unchanged; no routes, startup, real adapters or registered migrations. Test competing reservations through independent local MySQL connections, plus timeout, stale-result, invalid-output, duplicate-receipt and unknown-recovery cases. Use compile-only checks in a clean environment. The new branch was created from fresh authoritative main and fast-forwarded through the explicit unmerged #260–#262 dependency, not merged into main. Mirror publication requires new cost approval.

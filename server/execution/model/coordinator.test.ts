@@ -1,0 +1,248 @@
+import { describe, expect, it, vi } from "vitest";
+import { canonicalDigest } from "../activities";
+import { createMemoryBudgetStore } from "./budgetStore";
+import { createModelCoordinator } from "./coordinator";
+import { MODEL_CONTRACT_VERSION, type CurrentModelContext, type ModelInput, type ModelOutput, type ModelPolicy, type ModelProvider, type ProviderReceipt } from "./contracts";
+
+const limits = { costMicros: 1000, inputTokens: 1000, outputTokens: 1000, calls: 10 };
+const budget = { periodId: "synthetic-period", maxInputTokens: 10, maxOutputTokens: 10 };
+function input(invocationKey = "invocation-1", runId = "run-1"): ModelInput {
+  const route = { provider: "synthetic", model: "fake-v1" };
+  const prices = { inputMicroUsdPerMillionTokens: 2000000, outputMicroUsdPerMillionTokens: 3000000 };
+  const policy: ModelPolicy = { schemaVersion: 1, tenantId: 201, allowedActivities: ["diagnose_exception", "draft_investigation"], route, pricingVersion: "synthetic-price-v1", prices, effectClass: "model_read_only", financialAuthority: "none" };
+  const evidence = { schemaVersion: 1 as const, tenantId: 201, items: [{ id: "evidence-1", contentDigest: "a".repeat(64), facts: [{ id: "rows", kind: "count" as const, value: 2 }] }] };
+  return { contractVersion: MODEL_CONTRACT_VERSION, tenantId: 201, runId, invocationKey, attempt: 1, fence: 1, revision: 1, activity: "diagnose_exception", activityVersion: "diagnose-v1", promptVersion: "prompt-v1", adapterVersion: "adapter-v1", policyDigest: canonicalDigest(policy), evidenceDigest: canonicalDigest(evidence), policy, evidence, route, pricingVersion: policy.pricingVersion, prices, deadlineAt: 100000, leaseOwner: "worker-1", leaseId: "lease-1", leaseUntil: 90000, effectClass: "model_read_only", financialAuthority: "none" };
+}
+function current(i: ModelInput): CurrentModelContext {
+  return { tenantId: i.tenantId, runId: i.runId, invocationKey: i.invocationKey, attempt: i.attempt, fence: i.fence, revision: i.revision, leaseOwner: i.leaseOwner, leaseId: i.leaseId, leaseUntil: i.leaseUntil, deadlineAt: i.deadlineAt, inputDigest: canonicalDigest(i), evidenceDigest: i.evidenceDigest, policyDigest: i.policyDigest, now: 1000, cancelled: false, accessAllowed: true };
+}
+function output(i: ModelInput, text = "Possible evidence discrepancy."): ModelOutput {
+  return { contractVersion: MODEL_CONTRACT_VERSION, schemaVersion: 1, tenantId: i.tenantId, summary: "Synthetic hypothesis only.", financialAuthority: "none", effectClass: "model_read_only", kind: "diagnosis", activity: "diagnose_exception", hypotheses: [{ label: "hypothesis", text, references: [{ id: "evidence-1", contentDigest: "a".repeat(64) }], numericClaims: [] }] };
+}
+function receipt(i: ModelInput, result: unknown = output(i)): ProviderReceipt {
+  return { provider: i.route.provider, model: i.route.model, providerRequestId: "request-1", inputTokens: 4, outputTokens: 3, output: result };
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+async function setup(provider: ModelProvider, override: Partial<Parameters<typeof createModelCoordinator>[0]> = {}, shared = limits) {
+  const store = createMemoryBudgetStore();
+  await store.provisionTenant({ organizationId: 201, periodId: budget.periodId, startsAt: 0, endsAt: 200000, limits: shared });
+  await store.provisionRun({ organizationId: 201, periodId: budget.periodId, runId: "run-1", limits });
+  const coordinator = createModelCoordinator({ enabled: true, store, provider, current: async i => current(i), now: () => 1000, timeoutMs: 1000, ...override });
+  return { store, coordinator };
+}
+
+describe("synthetic model coordinator", () => {
+  it("when not explicitly enabled should reject before admission or provider dispatch", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { enabled: false });
+    await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "MODEL_DISABLED" });
+    expect(await store.get(201, "invocation-1")).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when a synthetic provider returns should persist dispatch before I/O and settle usage with the structured receipt", async () => {
+    let bound: unknown;
+    const provider: ModelProvider = { invoke: async (i, _signal, admitted) => {
+      bound = admitted;
+      expect((await store.get(i.tenantId, i.invocationKey))?.state).toBe("dispatched");
+      expect(Object.isFrozen(i)).toBe(true);
+      return receipt(i);
+    } };
+    const { store, coordinator } = await setup(provider);
+    const result = await coordinator.investigate(input(), budget);
+    expect(bound).toEqual({ maxInputTokens: 10, maxOutputTokens: 10 });
+    expect(result.reservation.state).toBe("settled");
+    expect(result.reservation.actual).toEqual({ costMicros: 17, inputTokens: 4, outputTokens: 3, calls: 1 });
+    expect(result.receipt?.disposition).toBe("accepted");
+    expect(result.receipt?.financialAuthority).toBe("none");
+    expect(result.reservation.receiptDigest).toBe(canonicalDigest(result.receipt));
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(0);
+  });
+
+  it("when the same invocation races should grant one dispatch and never call the provider again on replay", async () => {
+    const gate = deferred<ProviderReceipt>();
+    const entered = deferred<void>();
+    const invoke = vi.fn(async () => { entered.resolve(); return gate.promise; });
+    const { coordinator } = await setup({ invoke });
+    const first = coordinator.investigate(input(), budget);
+    await entered.promise;
+    const rest = await Promise.all(Array.from({ length: 12 }, () => coordinator.investigate(input(), budget)));
+    expect(rest.every(r => r.replayed && r.reservation.state === "dispatched")).toBe(true);
+    gate.resolve(receipt(input()));
+    await first;
+    const replay = await coordinator.investigate(input(), budget);
+    expect(replay.replayed).toBe(true);
+    expect(replay.receipt?.disposition).toBe("accepted");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when separate runs compete for shared capacity should admit only the request fitting the locked allowance", async () => {
+    const gate = deferred<ProviderReceipt>();
+    const entered = deferred<void>();
+    const invoke = vi.fn(async (i: ModelInput) => { entered.resolve(); return gate.promise.then(() => receipt(i)); });
+    const { store, coordinator } = await setup({ invoke }, {}, { ...limits, calls: 1 });
+    await store.provisionRun({ organizationId: 201, periodId: budget.periodId, runId: "run-2", limits });
+    const first = coordinator.investigate(input(), budget);
+    await entered.promise;
+    await expect(coordinator.investigate(input("invocation-2", "run-2"), budget)).rejects.toMatchObject({ code: "BUDGET_EXCEEDED" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    gate.resolve(receipt(input()));
+    await first;
+  });
+
+  it("when a provider times out should abort, retain its hold and require explicit receipt ingestion without retry", async () => {
+    const late = deferred<ProviderReceipt>();
+    let aborted = false;
+    const invoke = vi.fn(async (_i: ModelInput, signal: AbortSignal) => {
+      signal.addEventListener("abort", () => { aborted = true; });
+      return late.promise;
+    });
+    const { store, coordinator } = await setup({ invoke }, { timeoutMs: 5 });
+    const timed = await coordinator.investigate(input(), budget);
+    expect(timed.reservation.state).toBe("unknown");
+    expect(aborted).toBe(true);
+    await expect(store.release({ organizationId: 201, invocationKey: "invocation-1" })).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await coordinator.investigate(input(), budget);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    late.resolve(receipt(input()));
+    await late.promise;
+    expect((await store.get(201, "invocation-1"))?.state).toBe("unknown");
+    const accounted = await coordinator.recordReceipt(input(), receipt(input()));
+    expect(accounted.reservation.state).toBe("settled");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when a caller cancels after dispatch should abort and keep the billable call unknown", async () => {
+    const entered = deferred<void>();
+    const late = deferred<ProviderReceipt>();
+    const controller = new AbortController();
+    const invoke = vi.fn(async (_i: ModelInput, signal: AbortSignal) => {
+      entered.resolve();
+      signal.addEventListener("abort", () => late.resolve(receipt(input())));
+      return late.promise;
+    });
+    const { coordinator, store } = await setup({ invoke });
+    const pending = coordinator.investigate(input(), budget, controller.signal);
+    await entered.promise;
+    controller.abort();
+    const result = await pending;
+    expect(result.reservation.state).toBe("unknown");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    await coordinator.investigate(input(), budget);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when admission options contain an accessor should reject without executing it", async () => {
+    let getters = 0;
+    const unsafe = { ...budget, get maxInputTokens() { getters++; return 10; } };
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { coordinator } = await setup({ invoke });
+    await expect(coordinator.investigate(input(), unsafe)).rejects.toMatchObject({ code: "INVALID_OPTIONS" });
+    expect(getters).toBe(0);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when a dispatch checkpoint survives but no provider call is known should preserve uncertainty after reconstruction", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke });
+    const i = input();
+    await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: i.runId, invocationKey: i.invocationKey, requestDigest: canonicalDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
+    await store.dispatch({ organizationId: 201, invocationKey: i.invocationKey });
+    const recovered = await coordinator.investigate(i, budget);
+    expect(recovered.replayed).toBe(true);
+    expect(recovered.reservation.state).toBe("dispatched");
+    expect(invoke).not.toHaveBeenCalled();
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+  });
+
+  it.each(["fence", "cancel", "access", "lease", "policy"])("when %s changes during a provider call should account usage but reject result acceptance", async reason => {
+    const gate = deferred<ProviderReceipt>();
+    const entered = deferred<void>();
+    let changed = false;
+    const invoke = vi.fn(async () => { entered.resolve(); return gate.promise; });
+    const { coordinator } = await setup({ invoke }, { now: () => changed && reason === "lease" ? input().leaseUntil : 1000, current: async i => {
+      const c = current(i);
+      if (changed) {
+        if (reason === "fence") return { ...c, fence: 2 };
+        if (reason === "cancel") return { ...c, cancelled: true };
+        if (reason === "access") return { ...c, accessAllowed: false };
+        if (reason === "lease") return { ...c, now: i.leaseUntil };
+        return { ...c, policyDigest: "b".repeat(64) };
+      }
+      return c;
+    } });
+    const pending = coordinator.investigate(input(), budget);
+    await entered.promise;
+    changed = true;
+    gate.resolve(receipt(input()));
+    const result = await pending;
+    expect(result.reservation.state).toBe("settled");
+    expect(result.receipt?.disposition).toBe("stale");
+    expect(result.reservation.actual?.costMicros).toBe(17);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when output contains an executable field should reject output while still settling measured usage", async () => {
+    const { coordinator } = await setup({ invoke: async i => receipt(i, { ...output(i), approve: true }) });
+    const result = await coordinator.investigate(input(), budget);
+    expect(result.receipt?.disposition).toBe("invalid");
+    expect(result.receipt?.output).toBeNull();
+    expect(result.reservation.actual?.calls).toBe(1);
+  });
+
+  it("when usage is missing should retain the hold and return only a static unknown outcome", async () => {
+    const { coordinator } = await setup({ invoke: async i => ({ ...receipt(i), inputTokens: undefined } as unknown as ProviderReceipt) });
+    const result = await coordinator.investigate(input(), budget);
+    expect(result.reservation.state).toBe("unknown");
+    expect(result.receipt).toBeNull();
+  });
+
+  it("when provider throws restricted-looking text should expose neither the exception nor its raw contents", async () => {
+    const { coordinator } = await setup({ invoke: async () => { throw new Error("synthetic-restricted-marker"); } });
+    const result = await coordinator.investigate(input(), budget);
+    expect(JSON.stringify(result)).not.toContain("synthetic-restricted-marker");
+    expect(result.reservation.state).toBe("unknown");
+  });
+
+  it("when known receipt processing loses current authority should still charge usage and mark the result stale", async () => {
+    let reads = 0;
+    const { coordinator } = await setup({ invoke: async i => receipt(i) }, { current: async i => { if (++reads > 1) throw new Error("synthetic-read-failure"); return current(i); } });
+    const result = await coordinator.investigate(input(), budget);
+    expect(result.reservation.state).toBe("settled");
+    expect(result.receipt?.disposition).toBe("stale");
+    expect(result.receipt?.errorCode).toBe("INVALID_CURRENT");
+  });
+
+  it("when measured usage exceeds its admitted estimate should preserve overage and block later admission", async () => {
+    const { store, coordinator } = await setup({ invoke: async i => ({ ...receipt(i), inputTokens: 400, outputTokens: 400 }) }, {}, { ...limits, costMicros: 100 });
+    const result = await coordinator.investigate(input(), budget);
+    expect(result.reservation.actual?.costMicros).toBe(2000);
+    expect((await store.getTenant(201, budget.periodId))?.consumed.costMicros).toBe(2000);
+    await expect(coordinator.investigate(input("invocation-2"), budget)).rejects.toMatchObject({ code: "BUDGET_EXCEEDED" });
+  });
+
+  it("when a duplicate receipt arrives after cancellation should preserve the original disposition and charge exactly once", async () => {
+    let cancelled = false;
+    const { store, coordinator } = await setup({ invoke: async i => receipt(i) }, { current: async i => ({ ...current(i), cancelled }) });
+    await coordinator.investigate(input(), budget);
+    cancelled = true;
+    const replay = await coordinator.recordReceipt(input(), receipt(input()));
+    expect(replay.replayed).toBe(true);
+    expect(replay.receipt?.disposition).toBe("accepted");
+    expect((await store.getTenant(201, budget.periodId))?.consumed.calls).toBe(1);
+    await expect(coordinator.recordReceipt(input(), receipt(input(), output(input(), "Different text.")))).rejects.toMatchObject({ code: "SETTLEMENT_CONFLICT" });
+  });
+
+  it("when access is revoked before dispatch should not invoke the provider", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { coordinator, store } = await setup({ invoke }, { current: async i => ({ ...current(i), accessAllowed: false }) });
+    await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "NOT_CURRENT" });
+    expect(invoke).not.toHaveBeenCalled();
+    expect((await store.get(201, "invocation-1"))?.state).toBe("released");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(0);
+  });
+});
