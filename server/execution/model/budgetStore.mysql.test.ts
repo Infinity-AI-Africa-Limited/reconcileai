@@ -1,0 +1,818 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
+import { createAppPool } from "../../dbSession";
+import { createSqlBudgetStore } from "./budgetStore";
+import {
+  zeroBudget,
+  type BudgetStore,
+  type BudgetVector,
+  type ReserveBudget,
+} from "./budget";
+
+// No DATABASE_URL, application configuration, bootstrap, network service or credentials.
+const socketPath = process.env.EXECUTION_TEST_MYSQL_SOCKET;
+const allowedSocket = "/tmp/rai-exec-mysql/mysql.sock";
+const database = "reconcileai_model_budget_synthetic";
+const limits = (n = 100): BudgetVector => ({
+  costMicros: n,
+  inputTokens: n,
+  outputTokens: n,
+  calls: n,
+});
+const request = (
+  invocationKey = "call-1",
+  runId = "run-1",
+  overrides: Partial<ReserveBudget> = {}
+): ReserveBudget => ({
+  organizationId: 201,
+  periodId: "period-1",
+  runId,
+  invocationKey,
+  requestDigest: "a".repeat(64),
+  requested: { costMicros: 10, inputTokens: 10, outputTokens: 10, calls: 1 },
+  now: 1000,
+  ...overrides,
+});
+const key = { organizationId: 201, invocationKey: "call-1" };
+const settlement = {
+  ...key,
+  actual: { costMicros: 7, inputTokens: 6, outputTokens: 5, calls: 1 },
+  receiptDigest: "b".repeat(64),
+  receipt: {
+    schemaVersion: 1,
+    disposition: "synthetic",
+    nested: { b: 2, a: 1 },
+  },
+};
+const syntheticUri = (withDatabase: boolean) =>
+  `mysql://root@localhost/${withDatabase ? database : ""}?socketPath=${encodeURIComponent(allowedSocket)}&connectionLimit=12&multipleStatements=false&supportBigNumbers=true&bigNumberStrings=true`;
+const fixturePool = (withDatabase: boolean): Pool =>
+  createAppPool(syntheticUri(withDatabase)).promise();
+
+describe.skipIf(!socketPath)(
+  "SQL model budget store on explicitly isolated synthetic MySQL",
+  () => {
+    let adminPool: Pool | undefined;
+    let admin: PoolConnection | undefined;
+    let pool: Pool | undefined;
+    let store: BudgetStore;
+    let peerPool: Pool | undefined;
+    let peer: BudgetStore;
+    let authorized = false;
+    beforeAll(async () => {
+      if (socketPath !== allowedSocket)
+        throw new Error(
+          "Synthetic MySQL requires the exact approved private Unix socket."
+        );
+      const directory = await lstat("/tmp/rai-exec-mysql");
+      const socket = await lstat(socketPath);
+      if (
+        directory.isSymbolicLink() ||
+        (await realpath("/tmp/rai-exec-mysql")) !== "/tmp/rai-exec-mysql" ||
+        !socket.isSocket() ||
+        socket.isSymbolicLink()
+      )
+        throw new Error(
+          "Synthetic MySQL socket must be a real socket in the approved non-symlink directory."
+        );
+      adminPool = fixturePool(false);
+      admin = await adminPool.getConnection();
+      const [rows] = await admin.execute<
+        (RowDataPacket & { disabled: number })[]
+      >("SELECT @@skip_networking AS disabled");
+      if (Number(rows[0]?.disabled) !== 1)
+        throw new Error("Synthetic MySQL must have TCP networking disabled.");
+      authorized = true;
+      // These fixed literals are the only database this suite may create or drop.
+      await admin.query(
+        "DROP DATABASE IF EXISTS `reconcileai_model_budget_synthetic`"
+      );
+      await admin.query(
+        "CREATE DATABASE `reconcileai_model_budget_synthetic` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
+      );
+      await admin.changeUser({ database });
+      const ddl = (
+        await readFile(
+          new URL(
+            "../../../docs/execution/MODEL_BUDGET_SCHEMA_REVIEW.sql",
+            import.meta.url
+          ),
+          "utf8"
+        )
+      )
+        .split("\n")
+        .filter(line => !line.trimStart().startsWith("--"))
+        .join("\n")
+        .split(";")
+        .map(statement => statement.trim())
+        .filter(Boolean);
+      for (let pass = 0; pass < 2; pass++)
+        for (const statement of ddl) await admin.query(statement);
+      pool = fixturePool(true);
+      peerPool = fixturePool(true);
+      store = createSqlBudgetStore(pool);
+      peer = createSqlBudgetStore(peerPool);
+    }, 30000);
+    beforeEach(async () => {
+      for (const table of [
+        "model_budget_reservations",
+        "model_budget_runs",
+        "model_budget_tenants",
+      ])
+        await admin!.query(`DELETE FROM ${table}`);
+      await store.provisionTenant({
+        organizationId: 201,
+        periodId: "period-1",
+        startsAt: 1000,
+        endsAt: 2000,
+        limits: limits(),
+      });
+      await store.provisionRun({
+        organizationId: 201,
+        periodId: "period-1",
+        runId: "run-1",
+        limits: limits(),
+      });
+    });
+    afterEach(async () => {
+      if (authorized) {
+        await admin!.query(
+          "DROP TRIGGER IF EXISTS synthetic_budget_reject_insert"
+        );
+        await admin!.query(
+          "DROP TRIGGER IF EXISTS synthetic_budget_reject_update"
+        );
+      }
+    });
+    afterAll(async () => {
+      await pool?.end();
+      await peerPool?.end();
+      try {
+        if (authorized)
+          await admin!.query(
+            "DROP DATABASE IF EXISTS `reconcileai_model_budget_synthetic`"
+          );
+      } finally {
+        admin?.release();
+        await adminPool?.end();
+      }
+    });
+    const competingStore = (index: number) => (index % 2 === 0 ? store : peer);
+
+    it("when either SQL store receives a switching requested Proxy should reject zero-call admission before any insert", async () => {
+      for (const [index, candidate] of [store, peer].entries()) {
+        const periodId = `zero-${index}`;
+        const runId = `zero-run-${index}`;
+        const invocationKey = `zero-call-${index}`;
+        await candidate.provisionTenant({
+          organizationId: 201,
+          periodId,
+          startsAt: 1000,
+          endsAt: 2000,
+          limits: zeroBudget(),
+        });
+        await candidate.provisionRun({
+          organizationId: 201,
+          periodId,
+          runId,
+          limits: zeroBudget(),
+        });
+        let reads = 0;
+        const base = request(invocationKey, runId, {
+          periodId,
+          requested: { ...zeroBudget(), calls: 1 },
+        });
+        const proxy = new Proxy(base, {
+          get(target, field, receiver) {
+            if (field === "requested")
+              return ++reads === 1 ? target.requested : zeroBudget();
+            return Reflect.get(target, field, receiver);
+          },
+        });
+        await expect(candidate.reserve(proxy)).rejects.toMatchObject({
+          code: "BUDGET_EXCEEDED",
+          message: "BUDGET_EXCEEDED",
+        });
+        expect(reads).toBe(0);
+        expect(await candidate.get(201, invocationKey)).toBeNull();
+        await expect(
+          candidate.dispatch({ organizationId: 201, invocationKey })
+        ).rejects.toMatchObject({ code: "RESERVATION_NOT_FOUND" });
+        expect((await candidate.getTenant(201, periodId))!.held).toEqual(
+          zeroBudget()
+        );
+        expect((await candidate.getRun(201, runId))!.held).toEqual(
+          zeroBudget()
+        );
+      }
+    });
+    it("when either SQL store receives Proxies for every operation should use descriptor values including nested receipt arrays", async () => {
+      let reads = 0;
+      const proxy = <T extends object>(value: T): T =>
+        new Proxy(value, {
+          get() {
+            reads++;
+            throw new Error("private source read");
+          },
+        });
+      for (const [index, candidate] of [store, peer].entries()) {
+        const organizationId = 203 + index;
+        const localKey = { organizationId, invocationKey: "call-1" };
+        await candidate.provisionTenant(
+          proxy({
+            organizationId,
+            periodId: "period-1",
+            startsAt: 1000,
+            endsAt: 2000,
+            limits: proxy(limits()),
+          })
+        );
+        await candidate.provisionRun(
+          proxy({
+            organizationId,
+            periodId: "period-1",
+            runId: "run-1",
+            limits: proxy(limits()),
+          })
+        );
+        const admitted = await candidate.reserve(
+          proxy(
+            request("call-1", "run-1", {
+              organizationId,
+              requested: proxy(request().requested),
+            })
+          )
+        );
+        expect(admitted.requested).toEqual(request().requested);
+        expect(admitted.requested.calls).toBe(1);
+        expect(
+          (await candidate.dispatch(proxy({ ...localKey }))).dispatchGranted
+        ).toBe(true);
+        expect(
+          (await candidate.markUnknown(proxy({ ...localKey }))).state
+        ).toBe("unknown");
+        const settled = await candidate.settle(
+          proxy({
+            ...settlement,
+            ...localKey,
+            actual: proxy({ ...settlement.actual }),
+            receipt: proxy({
+              nested: proxy({ measured: 7 }),
+              list: proxy([proxy({ safe: true })]),
+            }),
+          })
+        );
+        expect(settled.actual).toEqual(settlement.actual);
+        expect(settled.receipt).toEqual({
+          nested: { measured: 7 },
+          list: [{ safe: true }],
+        });
+        await candidate.reserve(
+          proxy(request("call-2", "run-1", { organizationId }))
+        );
+        expect(
+          (
+            await candidate.release(
+              proxy({ organizationId, invocationKey: "call-2" })
+            )
+          ).state
+        ).toBe("released");
+        expect(
+          (await candidate.getTenant(organizationId, "period-1"))!.consumed
+        ).toEqual(settlement.actual);
+        expect((await candidate.getRun(organizationId, "run-1"))!.held).toEqual(
+          zeroBudget()
+        );
+      }
+      expect(reads).toBe(0);
+    });
+    it("when caller-owned values mutate during SQL acquisition should preserve the captured identities bounds usage and receipt", async () => {
+      for (const [index, candidate] of [store, peer].entries()) {
+        const organizationId = 203 + index;
+        const tenant = {
+          organizationId,
+          periodId: "period-1",
+          startsAt: 1000,
+          endsAt: 2000,
+          limits: limits(),
+        };
+        const provisionTenant = candidate.provisionTenant(tenant);
+        tenant.organizationId = 999;
+        tenant.periodId = "changed";
+        tenant.startsAt = 2000;
+        tenant.endsAt = 1000;
+        tenant.limits.calls = 0;
+        expect((await provisionTenant).limits).toEqual(limits());
+        const run = {
+          organizationId,
+          periodId: "period-1",
+          runId: "run-1",
+          limits: limits(),
+        };
+        const provisionRun = candidate.provisionRun(run);
+        run.organizationId = 999;
+        run.periodId = "changed";
+        run.runId = "changed";
+        run.limits.calls = 0;
+        expect((await provisionRun).limits).toEqual(limits());
+        const admission = request("call-1", "run-1", { organizationId });
+        const reserve = candidate.reserve(admission);
+        admission.organizationId = 999;
+        admission.periodId = "changed";
+        admission.runId = "changed";
+        admission.invocationKey = "changed";
+        admission.requestDigest = "c".repeat(64);
+        admission.now = 2000;
+        admission.requested.calls = 0;
+        expect((await reserve).requested).toEqual(request().requested);
+        const localKey = { organizationId, invocationKey: "call-1" };
+        const dispatchKey = { ...localKey };
+        const dispatch = candidate.dispatch(dispatchKey);
+        dispatchKey.organizationId = 999;
+        dispatchKey.invocationKey = "changed";
+        expect((await dispatch).dispatchGranted).toBe(true);
+        const unknownKey = { ...localKey };
+        const unknown = candidate.markUnknown(unknownKey);
+        unknownKey.organizationId = 999;
+        unknownKey.invocationKey = "changed";
+        expect((await unknown).state).toBe("unknown");
+        const measured = {
+          ...settlement,
+          ...localKey,
+          actual: { ...settlement.actual },
+          receipt: { nested: { measured: 7 }, list: [{ safe: true }] },
+        };
+        const settle = candidate.settle(measured);
+        measured.organizationId = 999;
+        measured.invocationKey = "changed";
+        measured.receiptDigest = "c".repeat(64);
+        measured.actual.costMicros = 0;
+        measured.actual.calls = 0;
+        measured.receipt.nested.measured = 0;
+        measured.receipt.list[0].safe = false;
+        expect(await settle).toMatchObject({
+          actual: settlement.actual,
+          receiptDigest: settlement.receiptDigest,
+          receipt: { nested: { measured: 7 }, list: [{ safe: true }] },
+        });
+        await candidate.reserve(request("call-2", "run-1", { organizationId }));
+        const releaseKey = { organizationId, invocationKey: "call-2" };
+        const release = candidate.release(releaseKey);
+        releaseKey.organizationId = 999;
+        releaseKey.invocationKey = "changed";
+        expect((await release).state).toBe("released");
+        expect(
+          (await candidate.getTenant(organizationId, "period-1"))!.consumed
+        ).toEqual(settlement.actual);
+        expect((await candidate.getRun(organizationId, "run-1"))!.held).toEqual(
+          zeroBudget()
+        );
+        expect(await candidate.getTenant(999, "changed")).toBeNull();
+      }
+    });
+    it("when either SQL store captures invalid requested or actual one-call bounds should reject without changing any rows", async () => {
+      for (const candidate of [store, peer]) {
+        const requested = new Proxy(
+          { ...request().requested, calls: 0 },
+          { get: () => 1 }
+        );
+        await expect(
+          candidate.reserve(request("bad", "run-1", { requested }))
+        ).rejects.toMatchObject({ code: "INVALID_BUDGET" });
+        expect(await candidate.get(201, "bad")).toBeNull();
+        expect((await candidate.getTenant(201, "period-1"))!.held).toEqual(
+          zeroBudget()
+        );
+      }
+      await store.reserve(request());
+      await store.dispatch(key);
+      for (const candidate of [store, peer]) {
+        const actual = new Proxy(
+          { ...settlement.actual, calls: 0 },
+          { get: () => 1 }
+        );
+        await expect(
+          candidate.settle({ ...settlement, actual })
+        ).rejects.toMatchObject({ code: "INVALID_BUDGET" });
+        expect((await candidate.get(201, "call-1"))!.state).toBe("dispatched");
+        expect((await candidate.getTenant(201, "period-1"))!.held).toEqual(
+          request().requested
+        );
+        expect((await candidate.getRun(201, "run-1"))!.consumed).toEqual(
+          zeroBudget()
+        );
+      }
+    });
+    it("when independent connections race shared allowances should admit only one of two seventy-unit requests", async () => {
+      await store.provisionRun({
+        organizationId: 201,
+        periodId: "period-1",
+        runId: "run-2",
+        limits: limits(),
+      });
+      const requested = {
+        costMicros: 70,
+        inputTokens: 70,
+        outputTokens: 70,
+        calls: 1,
+      };
+      const results = await Promise.allSettled([
+        store.reserve(request("call-1", "run-1", { requested })),
+        peer.reserve(request("call-2", "run-2", { requested })),
+      ]);
+      expect(
+        results.filter(result => result.status === "fulfilled")
+      ).toHaveLength(1);
+      expect(
+        results.find(result => result.status === "rejected")
+      ).toMatchObject({ reason: { code: "BUDGET_EXCEEDED" } });
+      expect((await store.getTenant(201, "period-1"))!.held).toEqual(requested);
+    });
+    it("when many independent connections race every shared dimension should enforce consumed plus held limits", async () => {
+      for (const dimension of [
+        "costMicros",
+        "inputTokens",
+        "outputTokens",
+        "calls",
+      ] as const) {
+        const periodId = `period-${dimension}`;
+        await store.provisionTenant({
+          organizationId: 201,
+          periodId,
+          startsAt: 1000,
+          endsAt: 2000,
+          limits: { ...limits(), [dimension]: dimension === "calls" ? 5 : 50 },
+        });
+        for (let index = 0; index < 20; index++)
+          await store.provisionRun({
+            organizationId: 201,
+            periodId,
+            runId: `${dimension}-${index}`,
+            limits: limits(),
+          });
+        const results = await Promise.allSettled(
+          Array.from({ length: 20 }, (_, index) =>
+            competingStore(index).reserve(
+              request(`${dimension}-call-${index}`, `${dimension}-${index}`, {
+                periodId,
+              })
+            )
+          )
+        );
+        expect(
+          results.filter(result => result.status === "fulfilled")
+        ).toHaveLength(5);
+        expect(
+          results
+            .filter(result => result.status === "rejected")
+            .every(
+              result =>
+                result.status === "rejected" &&
+                result.reason.code === "BUDGET_EXCEEDED"
+            )
+        ).toBe(true);
+        const tenant = (await peer.getTenant(201, periodId))!;
+        expect(tenant.held[dimension]).toBe(tenant.limits[dimension]);
+      }
+    });
+    it("when many independent connections race every run dimension should reject without changing the shared totals", async () => {
+      for (const dimension of [
+        "costMicros",
+        "inputTokens",
+        "outputTokens",
+        "calls",
+      ] as const) {
+        const runId = `run-${dimension}`;
+        await store.provisionRun({
+          organizationId: 201,
+          periodId: "period-1",
+          runId,
+          limits: { ...limits(), [dimension]: dimension === "calls" ? 1 : 10 },
+        });
+        const results = await Promise.allSettled(
+          Array.from({ length: 12 }, (_, index) =>
+            competingStore(index).reserve(
+              request(`${dimension}-call-${index}`, runId)
+            )
+          )
+        );
+        expect(
+          results.filter(result => result.status === "fulfilled")
+        ).toHaveLength(1);
+        expect(
+          results
+            .filter(result => result.status === "rejected")
+            .every(
+              result =>
+                result.status === "rejected" &&
+                result.reason.code === "BUDGET_EXCEEDED"
+            )
+        ).toBe(true);
+      }
+      expect((await store.getTenant(201, "period-1"))!.held).toEqual({
+        costMicros: 40,
+        inputTokens: 40,
+        outputTokens: 40,
+        calls: 4,
+      });
+    });
+    it("when an invocation is repeatedly reserved and dispatched should hold once and grant dispatch exactly once", async () => {
+      const reservations = await Promise.all(
+        Array.from({ length: 20 }, (_, index) =>
+          competingStore(index).reserve(request())
+        )
+      );
+      expect(reservations.every(item => item.state === "reserved")).toBe(true);
+      expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+        request().requested
+      );
+      const dispatches = await Promise.all(
+        Array.from({ length: 20 }, (_, index) =>
+          competingStore(index).dispatch(key)
+        )
+      );
+      expect(dispatches.filter(item => item.dispatchGranted)).toHaveLength(1);
+      expect((await peer.get(201, "call-1"))!.state).toBe("dispatched");
+      await peer.markUnknown(key);
+      await expect(store.release(key)).rejects.toMatchObject({
+        code: "INVALID_STATE",
+      });
+      expect((await store.dispatch(key)).dispatchGranted).toBe(false);
+      expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+        request().requested
+      );
+    });
+    it("when request digest requested bounds run or period conflict should reject invocation identity reuse", async () => {
+      await store.reserve(request());
+      await store.provisionRun({
+        organizationId: 201,
+        periodId: "period-1",
+        runId: "run-2",
+        limits: limits(),
+      });
+      await store.provisionTenant({
+        organizationId: 201,
+        periodId: "period-2",
+        startsAt: 2000,
+        endsAt: 3000,
+        limits: limits(),
+      });
+      await store.provisionRun({
+        organizationId: 201,
+        periodId: "period-2",
+        runId: "run-3",
+        limits: limits(),
+      });
+      for (const input of [
+        request("call-1", "run-1", { requestDigest: "c".repeat(64) }),
+        request("call-1", "run-1", {
+          requested: { ...request().requested, inputTokens: 11 },
+        }),
+        request("call-1", "run-2"),
+        request("call-1", "run-3", { periodId: "period-2", now: 2100 }),
+      ])
+        await expect(peer.reserve(input)).rejects.toMatchObject({
+          code: "REQUEST_CONFLICT",
+        });
+      expect((await store.getRun(201, "run-2"))!.held).toEqual(zeroBudget());
+      expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+        zeroBudget()
+      );
+    });
+    it("when unknown usage settles concurrently should atomically persist one canonical receipt and reject contradictory settlement", async () => {
+      await store.reserve(request());
+      await store.dispatch(key);
+      await store.markUnknown(key);
+      const results = await Promise.all(
+        Array.from({ length: 12 }, (_, index) =>
+          competingStore(index).settle(settlement)
+        )
+      );
+      expect(
+        results.every(
+          item =>
+            item.state === "settled" &&
+            item.receiptDigest === settlement.receiptDigest
+        )
+      ).toBe(true);
+      expect(await peer.get(201, "call-1")).toMatchObject({
+        state: "settled",
+        actual: settlement.actual,
+        receipt: settlement.receipt,
+      });
+      expect(
+        await peer.settle({
+          ...settlement,
+          receipt: {
+            nested: { a: 1, b: 2 },
+            disposition: "synthetic",
+            schemaVersion: 1,
+          },
+        })
+      ).toEqual(results[0]);
+      for (const change of [
+        { actual: { ...settlement.actual, costMicros: 8 } },
+        { receiptDigest: "c".repeat(64) },
+        { receipt: { schemaVersion: 2 } },
+      ])
+        await expect(
+          store.settle({ ...settlement, ...change })
+        ).rejects.toMatchObject({ code: "SETTLEMENT_CONFLICT" });
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        settlement.actual
+      );
+      expect((await store.getRun(201, "run-1"))!.held).toEqual(zeroBudget());
+      expect((await store.dispatch(key)).dispatchGranted).toBe(false);
+    });
+    it("when settlement exceeds estimate and limit should retain observed overage and block all new reservations", async () => {
+      await store.reserve(request());
+      await store.dispatch(key);
+      const actual = {
+        costMicros: 101,
+        inputTokens: 102,
+        outputTokens: 103,
+        calls: 1,
+      };
+      await store.settle({ ...settlement, actual });
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        actual
+      );
+      expect((await store.getRun(201, "run-1"))!.consumed).toEqual(actual);
+      await expect(peer.reserve(request("call-2"))).rejects.toMatchObject({
+        code: "BUDGET_EXCEEDED",
+      });
+    });
+    it("when settlement arithmetic overflows should preserve both full holds state and absent receipt", async () => {
+      await store.reserve(request());
+      await store.reserve(request("call-2"));
+      await store.dispatch(key);
+      const original = await store.get(201, "call-1");
+      await expect(
+        store.settle({
+          ...settlement,
+          actual: { ...settlement.actual, costMicros: Number.MAX_SAFE_INTEGER },
+        })
+      ).rejects.toMatchObject({ code: "BUDGET_OVERFLOW" });
+      expect(await peer.get(201, "call-1")).toEqual(original);
+      expect((await store.getTenant(201, "period-1"))!.held.costMicros).toBe(
+        20
+      );
+      expect((await store.getRun(201, "run-1"))!.held.costMicros).toBe(20);
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        zeroBudget()
+      );
+    });
+    it("when reservation insertion fails should roll back both scope holds and leave no partial reservation", async () => {
+      await admin!.query(
+        "CREATE TRIGGER synthetic_budget_reject_insert BEFORE INSERT ON model_budget_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic private failure'"
+      );
+      await expect(store.reserve(request())).rejects.toMatchObject({
+        code: "STORE_UNAVAILABLE",
+        message: "STORE_UNAVAILABLE",
+      });
+      expect(await peer.get(201, "call-1")).toBeNull();
+      expect((await peer.getTenant(201, "period-1"))!.held).toEqual(
+        zeroBudget()
+      );
+      expect((await peer.getRun(201, "run-1"))!.held).toEqual(zeroBudget());
+      await admin!.query("DROP TRIGGER synthetic_budget_reject_insert");
+      expect((await peer.reserve(request())).state).toBe("reserved");
+    });
+    it("when receipt persistence fails should roll back consumption hold removal and reservation transition", async () => {
+      await store.reserve(request());
+      await store.dispatch(key);
+      const original = await store.get(201, "call-1");
+      await admin!.query(
+        "CREATE TRIGGER synthetic_budget_reject_update BEFORE UPDATE ON model_budget_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic private receipt failure'"
+      );
+      await expect(store.settle(settlement)).rejects.toMatchObject({
+        code: "STORE_UNAVAILABLE",
+        message: "STORE_UNAVAILABLE",
+      });
+      expect(await peer.get(201, "call-1")).toEqual(original);
+      for (const account of [
+        await peer.getTenant(201, "period-1"),
+        await peer.getRun(201, "run-1"),
+      ]) {
+        expect(account!.held).toEqual(request().requested);
+        expect(account!.consumed).toEqual(zeroBudget());
+      }
+      await admin!.query("DROP TRIGGER synthetic_budget_reject_update");
+      expect((await peer.settle(settlement)).state).toBe("settled");
+    });
+    it("when dispatch persistence fails should never grant permission and should remain reserved without automatic retry", async () => {
+      await store.reserve(request());
+      await admin!.query(
+        "CREATE TRIGGER synthetic_budget_reject_update BEFORE UPDATE ON model_budget_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'synthetic dispatch failure'"
+      );
+      await expect(store.dispatch(key)).rejects.toMatchObject({
+        code: "STORE_UNAVAILABLE",
+      });
+      expect((await peer.get(201, "call-1"))!.state).toBe("reserved");
+      await admin!.query("DROP TRIGGER synthetic_budget_reject_update");
+      expect((await peer.dispatch(key)).dispatchGranted).toBe(true);
+      expect((await store.dispatch(key)).dispatchGranted).toBe(false);
+    });
+    it("when period boundaries pass should reject new admission and settle the original period after reopening", async () => {
+      await expect(
+        store.reserve(request("early", "run-1", { now: 999 }))
+      ).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+      await store.reserve(request("call-1", "run-1", { now: 1999 }));
+      await expect(
+        store.reserve(request("late", "run-1", { now: 2000 }))
+      ).rejects.toMatchObject({ code: "PERIOD_CLOSED" });
+      await store.provisionTenant({
+        organizationId: 201,
+        periodId: "period-2",
+        startsAt: 2000,
+        endsAt: 3000,
+        limits: limits(),
+      });
+      await store.dispatch(key);
+      await pool!.end();
+      pool = fixturePool(true);
+      store = createSqlBudgetStore(pool);
+      await store.settle(settlement);
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        settlement.actual
+      );
+      expect((await store.getTenant(201, "period-2"))!.consumed).toEqual(
+        zeroBudget()
+      );
+    });
+    it("when tenants share keys should scope reads and writes and preserve case-sensitive invocation identities", async () => {
+      await store.reserve(request());
+      await store.reserve(request("Call-1"));
+      expect(await peer.get(202, "call-1")).toBeNull();
+      expect(await peer.getTenant(202, "period-1")).toBeNull();
+      expect(await peer.getRun(202, "run-1")).toBeNull();
+      await expect(
+        peer.dispatch({ ...key, organizationId: 202 })
+      ).rejects.toMatchObject({ code: "RESERVATION_NOT_FOUND" });
+      await store.provisionTenant({
+        organizationId: 202,
+        periodId: "period-1",
+        startsAt: 1000,
+        endsAt: 2000,
+        limits: limits(),
+      });
+      await store.provisionRun({
+        organizationId: 202,
+        periodId: "period-1",
+        runId: "run-1",
+        limits: limits(),
+      });
+      await peer.reserve(request("call-1", "run-1", { organizationId: 202 }));
+      await peer.release({ ...key, organizationId: 202 });
+      await peer.release({ ...key, organizationId: 202 });
+      expect((await store.get(201, "call-1"))!.state).toBe("reserved");
+      expect((await store.getTenant(202, "period-1"))!.held).toEqual(
+        zeroBudget()
+      );
+      expect((await store.getTenant(201, "period-1"))!.held.calls).toBe(2);
+    });
+    it("when caller supplies totals state unsafe bounds or raw receipt shapes should reject or ignore without trusting them", async () => {
+      const admitted = await store.reserve({
+        ...request(),
+        state: "settled",
+        consumed: limits(999),
+      } as ReserveBudget);
+      expect(admitted.state).toBe("reserved");
+      expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+        zeroBudget()
+      );
+      await expect(
+        store.reserve(
+          request("bad", "run-1", {
+            requested: { ...request().requested, calls: 2 },
+          })
+        )
+      ).rejects.toMatchObject({ code: "INVALID_BUDGET" });
+      await expect(
+        store.reserve(
+          request("bad", "run-1", { now: Number.MAX_SAFE_INTEGER + 1 })
+        )
+      ).rejects.toMatchObject({ code: "INVALID_BUDGET" });
+      await store.dispatch(key);
+      await expect(
+        store.settle({
+          ...settlement,
+          receipt: { raw: new Error("private provider message") },
+        })
+      ).rejects.toMatchObject({
+        code: "INVALID_BUDGET",
+        message: "INVALID_BUDGET",
+      });
+      expect((await store.get(201, "call-1"))!.receipt).toBeNull();
+    });
+  }
+);
