@@ -74,6 +74,11 @@ jobs:
         run: pnpm lint
       - name: Build
         run: pnpm build
+      # Manus's editor tooling serves its development sandbox only, and
+      # vite.config.ts keeps it on the dev server. This reads what was actually
+      # built, so it cannot come back into the site by another route.
+      - name: Check the built pages carry no editor tooling
+        run: node .github/scripts/check-built-pages.mjs dist/public
 
   # BLOCKING. Runs the full suite against a throwaway MySQL service.
   #
