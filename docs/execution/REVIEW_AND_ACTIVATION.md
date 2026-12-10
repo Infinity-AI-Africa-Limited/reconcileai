@@ -8,6 +8,8 @@ Review contracts/core/schema first. Review SQL/source/service/API/worker against
 
 The schema candidate is not registered with Drizzle. The execution worker is not registered with application startup. API activation flags do not schedule work. Until a worker has started in the serving process, the service reports the feature as not running and refuses every operation, so the flags alone cannot admit a review that nothing will process. The existing application startup has legacy writer behavior, so do not boot it against production merely to inspect this feature.
 
+Users see nothing until enrollment. The sidebar links Investigations only when `execution.access` reports the feature on for the signed-in account's own tenant (never inside another tenant's portal), and the page at its address says when it is off.
+
 ## Reproduce synthetic checks
 
 Use a fresh environment with no production credentials or project environment files. The execution-specific Vitest configuration sets `envDir: false`. With only a trusted Node 22 toolchain on PATH, the basic command is:

@@ -33,6 +33,13 @@ import type { Segment } from "./segments";
 /** Where an entry appears in the sidebar. */
 export type NavGroup = "main" | "admin" | "advanced" | "superAdmin";
 
+/** Surfaces the server switches on per tenant. See `requiresFeature`. */
+export const NAV_FEATURES = ["investigations"] as const;
+export type NavFeature = (typeof NAV_FEATURES)[number];
+
+/** `portal`: a super admin inside a tenant's portal. `features`: see `navFor`. */
+export type NavOptions = { portal?: boolean; features?: readonly NavFeature[] };
+
 export type NavEntry = {
   /**
    * The default wording, used by every vertical that does not override it in
@@ -86,6 +93,19 @@ export type NavEntry = {
    * on it is what keeps the link and the guard agreeing.
    */
   staffOnly?: boolean;
+  /**
+   * Linked only while the server reports this feature on for the session.
+   *
+   * For a surface that is off until a tenant is enrolled. Investigations ships
+   * that way, and a link shown to every bank user led to a page that could only
+   * say it was off. Unknown counts as off: while the answer is loading, or the
+   * server refused or failed to answer, the link is hidden.
+   *
+   * Hides the LINK only. `canReachPath` does not read this, so the address
+   * still opens a page that says the feature is off, and the server refuses the
+   * procedures behind it either way.
+   */
+  requiresFeature?: NavFeature;
 };
 
 /**
@@ -127,6 +147,11 @@ export const NAV_ITEMS: NavEntry[] = [
   // AI boundary in Pilot Controls.
   { label: "Super Agent", path: "/super-agent", group: "main", segments: ["financial_services", "super_admin"] },
   { label: "Exception Intelligence", path: "/exception-intelligence", group: "main", segments: ["financial_services", "super_admin"] },
+  // Off by default: linked only when execution.access says it is on for this
+  // session (`requiresFeature`). Visibility is not operations authority: the
+  // page uses execution.access and the selected run's canOperate flag, never
+  // the viewer's role.
+  { label: "Investigations", path: "/investigations", group: "main", segments: ["financial_services", "super_admin"], requiresFeature: "investigations" },
   { label: "Demo Dashboard", path: "/demo-dashboard", group: "main", staffOnly: true },
   { label: "Distributor Registry", path: "/distributors", group: "main", segments: ["corporate_b2b"] },
   { label: "Pilot Controls", path: "/corporate-pilot-controls", group: "main", roles: ["admin", "cfo"], segments: ["corporate_b2b"], strictSegment: true },
@@ -256,6 +281,11 @@ export function passesStaffGate(entry: NavEntry, role: string | undefined): bool
   return !entry.staffOnly || isStaff(role);
 }
 
+/** Is the entry's server-switched feature on for this session? Ungated entries always are. */
+export function passesFeatureGate(entry: NavEntry, features: readonly NavFeature[] = []): boolean {
+  return !entry.requiresFeature || features.includes(entry.requiresFeature);
+}
+
 /**
  * The sidebar for one viewer.
  *
@@ -286,20 +316,27 @@ export function passesStaffGate(entry: NavEntry, role: string | undefined): bool
  * Keyed on the ROLE, like `passesStaffGate` and `canReachPath`, never on the
  * organisation's segment: the two are independently mutable, and reading the
  * segment is precisely how this broke.
+ *
+ * `features` lists the server-switched features that are on for this session
+ * (`requiresFeature`), in a portal too. Omitted means none.
  */
 export function navFor(
   segment: Segment | null,
   role: string | undefined,
-  opts: { portal?: boolean } = {},
+  opts: NavOptions = {},
 ): NavEntry[] {
   if (opts.portal) {
     return NAV_ITEMS.filter(
-      (e) => e.group !== "superAdmin" && !e.staffOnly && inSegment(e, segment),
+      (e) => e.group !== "superAdmin" && !e.staffOnly && inSegment(e, segment) && passesFeatureGate(e, opts.features),
     ).map((e) => resolveLabel(e, segment));
   }
   const staff = isStaff(role);
   return NAV_ITEMS.filter(
-    (e) => passesStaffGate(e, role) && inRole(e, role) && (e.strictSegment ? inSegment(e, segment) : staff || inSegment(e, segment)),
+    (e) =>
+      passesStaffGate(e, role) &&
+      passesFeatureGate(e, opts.features) &&
+      inRole(e, role) &&
+      (e.strictSegment ? inSegment(e, segment) : staff || inSegment(e, segment)),
   ).map((e) => resolveLabel(e, segment));
 }
 
@@ -325,7 +362,7 @@ export function navGroup(
   group: NavGroup,
   segment: Segment | null,
   role: string | undefined,
-  opts: { portal?: boolean } = {},
+  opts: NavOptions = {},
 ): NavEntry[] {
   return navFor(segment, role, opts).filter((e) => e.group === group);
 }

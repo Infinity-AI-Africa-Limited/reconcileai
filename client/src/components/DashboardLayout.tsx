@@ -1,4 +1,5 @@
 import { useAuth } from "@/_core/hooks/useAuth";
+import { useNavFeatures } from "@/hooks/useNavFeatures";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
   DropdownMenu,
@@ -79,6 +80,7 @@ const NAV_ICONS: Record<string, React.ElementType> = {
   "/daily-control": ClipboardCheck,
   "/super-agent": Sparkles,
   "/exception-intelligence": Network,
+  "/investigations": ClipboardList,
   "/demo-dashboard": LayoutGrid,
   "/distributors": Building2,
   "/corporate-pilot-controls": ClipboardCheck,
@@ -292,7 +294,10 @@ function DashboardLayoutContent({
   // In portal mode role gating is dropped (staff are inspecting the tenant's
   // surface, not exercising their own permissions) but segment gating stays,
   // which is the whole point of entering a portal.
-  const navOpts = { portal: isViewingAs && viewAsOrg !== null };
+  // Server-switched entries (Investigations) appear only once the server says
+  // they are on for this session.
+  const navFeatures = useNavFeatures();
+  const navOpts = { portal: isViewingAs && viewAsOrg !== null, features: navFeatures };
   const visibleMenuItems = navGroup("main", segment, user?.role, navOpts).map(withIcon);
   const visibleAdminItems = navGroup("admin", segment, user?.role, navOpts).map(withIcon);
   const visibleAdvancedItems = navGroup("advanced", segment, user?.role, navOpts).map(withIcon);
