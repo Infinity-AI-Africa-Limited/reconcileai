@@ -135,6 +135,16 @@ export const SHOPLINE_API_VERSION = "v20260601";
 /** Access tokens expire after 10 hours; refresh proactively well before. */
 export const SHOPLINE_TOKEN_TTL_HOURS = 10;
 
+/**
+ * The path every SHOPLINE webhook is delivered to, on the app's own origin
+ * (`APP_URL`). The receiver route serves it (server/connectors/shopline/routes.ts),
+ * and every subscription is registered at it, at install and by the webhook
+ * reconciler. One constant, so nothing can register a subscription at a path
+ * the server does not serve: a removed admin procedure did, at
+ * /api/shopline/webhook.
+ */
+export const SHOPLINE_WEBHOOK_PATH = "/api/webhooks/shopline";
+
 /** Webhook topics the Tier 1 connector subscribes to per store (reconciliation). */
 export const SHOPLINE_WEBHOOK_TOPICS = [
   "orders/create",

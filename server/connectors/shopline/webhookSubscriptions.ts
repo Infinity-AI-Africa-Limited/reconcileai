@@ -131,7 +131,7 @@ export type StoreWebhookCheck =
 export interface EnsureShoplineWebhooksOptions {
   slStoreId: number;
   api: ShoplineApiOptions;
-  /** Where SHOPLINE delivers: `<app URL>/api/webhooks/shopline`. */
+  /** Where SHOPLINE delivers: APP_URL + SHOPLINE_WEBHOOK_PATH (`/api/webhooks/shopline`), the route routes.ts serves. */
   callbackUrl: string;
   /** How long to wait for another check of this store to finish. Default: not at all. */
   waitMs?: number;

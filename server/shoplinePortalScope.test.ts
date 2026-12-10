@@ -86,14 +86,10 @@ const SCOPED_CALLS: ReadonlyArray<readonly [string, (c: Caller, orgId: number) =
     (c, orgId) => c.shoplineConnector.exceptionIntelligence({ category: "retail_chargeback", organizationId: orgId }),
   ],
   // Admin mutations on a `connectorAdminProcedure` builder, which the old
-  // source-text roster never matched: these three were outside this suite until
-  // the roster was read from the router itself.
+  // source-text roster never matched: these were outside this suite until the
+  // roster was read from the router itself. (A third, `registerWebhooks`, was
+  // removed in December 2026; webhookRegistrationGate.test.ts says why.)
   ["syncNow", (c, orgId) => c.shoplineConnector.syncNow({ storeId: 1, organizationId: orgId })],
-  [
-    "registerWebhooks",
-    (c, orgId) =>
-      c.shoplineConnector.registerWebhooks({ storeId: 1, organizationId: orgId, callbackBaseUrl: "https://example.test" }),
-  ],
   ["uninstall", (c, orgId) => c.shoplineConnector.uninstall({ storeId: 1, organizationId: orgId })],
 ] as const;
 

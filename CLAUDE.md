@@ -605,8 +605,8 @@ The SHOPLINE connector follows the same pattern as `server/connectors/woodcore/`
 | `syncOrchestrator.ts` | Full sync cycle: fetch orders+payments+payouts → normalise → persist → run retail reconciliation engine → create exceptions |
 | `settlementSync.ts` | Settlement-specific sync: normalises settlement records and runs retail reconciliation |
 | `onboarding.ts` | Self-serve provisioning: creates org (segment `retail_commerce`), admin user, channels, connector rows, seeds templates |
-| `routes.ts` | Express routes: `/api/shopline/install`, `/api/shopline/callback`, `/api/webhooks/shopline`, GDPR endpoints |
-| `webhookSubscriptions.ts` | List a store's webhook subscriptions and register the missing required topics, under the store's lease in `scheduled_work_leases` (the reconciler and an install both use it; §2B.7) |
+| `routes.ts` | Express routes: `/api/shopline/install`, `/api/shopline/callback`, `/api/webhooks/shopline` (`SHOPLINE_WEBHOOK_PATH`), GDPR endpoints |
+| `webhookSubscriptions.ts` | List a store's webhook subscriptions and register the missing required topics, under the store's lease in `scheduled_work_leases`. The only code that registers a subscription; the reconciler and an install call it (§2B.7) |
 | `pollSchedule.ts`, `dailyBatchSchedule.ts`, `webhookReconcilerSchedule.ts` | The server's own schedules for the poll, the daily batch and the reconciler, on `server/scheduledChain.ts` (§2B.7) |
 
 ### 2B.5 Database Schema (4 Phase 1 tables, plus the charge ledger)
@@ -798,6 +798,16 @@ against four, and skipped the daily batch on 2026-12-02.
       `webhookRegistrationAttempts.db.test.ts` runs the real client's retry: with
       the lease checked only before the first attempt, the retry registers the
       topic a second time.
+  - **Nothing else registers a subscription.** Both callers register at
+    `APP_URL` + `SHOPLINE_WEBHOOK_PATH` (`/api/webhooks/shopline`), the route
+    `routes.ts` serves. `webhookRegistrationGate.test.ts` fails CI on any other
+    caller of `ensureShoplineWebhooks` or of the raw `registerWebhook`, and on
+    `webhooks.json` written outside the API client.
+    - Until December 2026 a tRPC procedure, `shoplineConnector.registerWebhooks`,
+      did. It took the address from its caller, registered at
+      `/api/shopline/webhook`, which nothing serves, and held no lease. Nothing
+      in the client called it. It was removed rather than rebuilt, since the
+      reconciler already restores a missing topic within 6 hours.
   - **Assumed, not proven:** that SHOPLINE's `/webhooks.json` lists a
     subscription as soon as the request registering it has answered, and that
     a request it left unanswered is acted on or dropped within 15 minutes.
@@ -816,8 +826,12 @@ against four, and skipped the daily batch on 2026-12-02.
   - A run cut off by a restart is not retried; the next is at its next time.
   - A chain lost just before one of its times, and restarted after it, misses
     that run. The workflow still calls each.
-  - The reconciler registers to `APP_URL`. Without it a run lists only, and
-    reports each missing topic as an error.
+  - The reconciler registers at `APP_URL`, from server configuration only,
+    whichever trigger runs it. Until December 2026 the HTTP trigger fell back to
+    the request's `Origin` header, so the caller chose the address. Without
+    `APP_URL` a run lists only, reports each missing topic as an error, and
+    answers `subscriptionsElsewhere` as unknown (`null`; the workflow prints
+    `?`).
   - Not proven: either chain on production's Redis. Check `/api/health` and the
     log lines above after it deploys.
 
@@ -1310,6 +1324,21 @@ Re-check this table when a new notice arrives, and add a row for it.
     created somewhere else. But a subscription that exists only in the legacy
     page may not be listed at all. So it is still **not known** whether that page
     shows those same 12 or a second, parallel set.
+    - **Addresses too, since December 2026.** The line gives each subscription
+      listed at an address other than this app's receiver (`elsewhere=`). It
+      keeps the path on our own origin and only the origin on any other, and
+      never a query: either can be a credential. The response counts them
+      (`subscriptionsElsewhere`), and the workflow warns when that is above 0.
+      Before this, nothing showed where a subscription delivers: #213 reported
+      topic and version only.
+    - **Why it matters:** a topic counts as present whatever its address. So a
+      subscription at a wrong address hides a dark topic from the reconciler,
+      which then never restores it. It is reported, not repaired: a second
+      subscription to that topic is the parallel set this rehearsal must rule
+      out first.
+    - **Not yet observed:** that SHOPLINE's list carries each subscription's
+      address. The first run after this deploys shows it; a subscription listed
+      without one reads `(no-address)`.
     - *If they are the same 12,* a replacement changes that topic's event version.
       Order topics do not feel it: `scheduleReconciliation` takes only the
       organisation, store and topic, and the sync it schedules pulls through the

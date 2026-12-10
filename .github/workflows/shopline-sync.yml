@@ -240,6 +240,12 @@ jobs:
             echo "Left to another check of the same store, which held its webhook lease (not an error): $(count storesBusy)."
             echo "Topics missing: $(count totalMissing); re-registered: $(count totalRegistered)."
             echo "Subscriptions listed: $(count subscriptionsListed); at an API version other than the pinned one: $(count subscriptionsNotPinned)."
+            # "?" when the server has no APP_URL to compare addresses with.
+            elsewhere=$(count subscriptionsElsewhere)
+            echo "Subscriptions listed at an address other than this app's webhook receiver: $elsewhere."
+            if [ "$elsewhere" != "?" ] && [ "$elsewhere" -gt 0 ]; then
+              echo "::warning::$elsewhere subscription(s) are listed at an address other than this app's webhook receiver, so their events may not reach it. Which store, topic and address is in the server log (Railway): search \"[$HANDLER] store=\"."
+            fi
           else
             stores=$(count storesProcessed)
             failed=$(count failCount)
