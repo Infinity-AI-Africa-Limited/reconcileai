@@ -93,7 +93,7 @@ export function executeActivity(snapshot: CompletedJobSnapshot, stepKey: Executi
   switch (stepKey) {
     case "verify_snapshot":
       return { ...common, stepKey, jobId: s.jobId, sourceRevision: s.sourceRevision, engineVersion: s.engineVersion };
-    case "validate_results":
+    case "record_results":
       return { ...common, stepKey, currency: s.currency, reportedCounts: { source: s.sourceCount, target: s.targetCount, matched: s.matchedCount, exceptions: s.exceptionCount } };
     case "prepare_review_pack":
       return { ...common, stepKey, reviewPack: {
