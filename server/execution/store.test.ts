@@ -431,4 +431,27 @@ describe("SQL store dependency and redaction boundary", () => {
       /SENSITIVE|SELECT|parameters|secret/
     );
   });
+  it("when given a way to reach a pool should look it up for each use and never before", async () => {
+    const pool = { execute: vi.fn().mockResolvedValue([[]]) };
+    const reach = vi.fn().mockResolvedValue(pool);
+    const store = createSqlExecutionStore(reach);
+    expect(reach).not.toHaveBeenCalled();
+    expect(await store.get(12, "run-1")).toBeNull();
+    expect(await store.pendingOutbox()).toEqual([]);
+    expect(reach).toHaveBeenCalledTimes(2);
+    expect(pool.execute).toHaveBeenCalledTimes(2);
+  });
+  it("when the pool cannot be reached should expose nothing of why", async () => {
+    const reach = vi
+      .fn()
+      .mockRejectedValue(new Error("mysql://user:SENSITIVE@db.internal/app"));
+    const store = createSqlExecutionStore(reach);
+    // A plain read, and a write that opens a transaction.
+    for (const attempt of [store.get(12, "run-1"), store.create(fixture())]) {
+      const error = await attempt.catch(error => error);
+      expect(error).toBeInstanceOf(ExecutionStoreError);
+      expect(error.code).toBe("STORE_UNAVAILABLE");
+      expect(JSON.stringify(error)).not.toMatch(/SENSITIVE|mysql:|internal/);
+    }
+  });
 });

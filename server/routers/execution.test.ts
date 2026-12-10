@@ -87,6 +87,7 @@ function fixture() {
     store,
     source,
     enrollment: () => state.enrollment,
+    workerRunning: () => true,
     now: () => 1_000,
     id: () => `synthetic-${++sequence}`,
   });

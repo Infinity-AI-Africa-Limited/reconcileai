@@ -348,20 +348,31 @@ function safeError(error: unknown): ExecutionStoreError | ExecutionError {
     : new ExecutionStoreError("STORE_UNAVAILABLE");
 }
 
+/**
+ * A pool, or how to reach one when the store needs it. The runtime passes the
+ * application's own pool this way, so the store follows whichever pool the
+ * server is using and never opens a second one.
+ */
+export type ExecutionPoolSource = Pool | (() => Promise<Pool>);
+
 /** Caller owns the pool and its lifecycle. No environment reads, DDL, or connections on import. */
-export function createSqlExecutionStore(pool: Pool): ExecutionStore {
+export function createSqlExecutionStore(pool: ExecutionPoolSource): ExecutionStore {
   return new SqlExecutionStore(pool);
 }
 
 class SqlExecutionStore implements ExecutionStore {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly source: ExecutionPoolSource) {}
+
+  private async pool(): Promise<Pool> {
+    return typeof this.source === "function" ? this.source() : this.source;
+  }
 
   private async transaction<T>(
     work: (connection: PoolConnection) => Promise<T>
   ): Promise<T> {
     let connection: PoolConnection | undefined;
     try {
-      connection = await this.pool.getConnection();
+      connection = await (await this.pool()).getConnection();
       await connection.beginTransaction();
       const result = await work(connection);
       await connection.commit();
@@ -415,7 +426,7 @@ class SqlExecutionStore implements ExecutionStore {
         throw error;
       // INSERT uniqueness arbitrates concurrent admission; inspect only this tenant's key after rollback.
       try {
-        const [rows] = await this.pool.execute<RunRow[]>(
+        const [rows] = await (await this.pool()).execute<RunRow[]>(
           "SELECT organization_id,id,revision,snapshot FROM execution_runs WHERE organization_id=? AND request_key=?",
           [run.organizationId, run.requestKey]
         );
@@ -432,7 +443,7 @@ class SqlExecutionStore implements ExecutionStore {
 
   async get(organizationId: number, id: string): Promise<ExecutionRun | null> {
     try {
-      const [rows] = await this.pool.execute<RunRow[]>(
+      const [rows] = await (await this.pool()).execute<RunRow[]>(
         "SELECT organization_id,id,revision,snapshot FROM execution_runs WHERE organization_id=? AND id=?",
         [organizationId, id]
       );
@@ -444,7 +455,7 @@ class SqlExecutionStore implements ExecutionStore {
 
   async list(organizationId: number, limit?: number): Promise<ExecutionRun[]> {
     try {
-      const [rows] = await this.pool.execute<RunRow[]>(
+      const [rows] = await (await this.pool()).execute<RunRow[]>(
         `SELECT organization_id,id,revision,snapshot FROM execution_runs WHERE organization_id=? ORDER BY updated_at DESC,id ASC LIMIT ${boundedLimit(limit)}`,
         [organizationId]
       );
@@ -460,7 +471,7 @@ class SqlExecutionStore implements ExecutionStore {
   ): Promise<RecoverableExecution[]> {
     if (!integer(now)) invalid();
     try {
-      const [rows] = await this.pool.execute<
+      const [rows] = await (await this.pool()).execute<
         (RowDataPacket & RecoverableExecution)[]
       >(
         `SELECT organization_id AS organizationId,id AS runId,revision FROM execution_runs WHERE wake_at<=? ORDER BY wake_at,id,organization_id LIMIT ${boundedLimit(limit)}`,
@@ -615,7 +626,7 @@ class SqlExecutionStore implements ExecutionStore {
 
   async pendingOutbox(limit?: number): Promise<ExecutionOutboxEntry[]> {
     try {
-      const [rows] = await this.pool.execute<
+      const [rows] = await (await this.pool()).execute<
         (RowDataPacket & ExecutionOutboxEntry)[]
       >(
         `SELECT id,organization_id AS organizationId,run_id AS runId,event_sequence AS eventSequence FROM execution_outbox WHERE dispatched_at IS NULL ORDER BY created_at,id LIMIT ${boundedLimit(limit)}`
@@ -633,7 +644,7 @@ class SqlExecutionStore implements ExecutionStore {
 
   async markDispatched(id: string): Promise<void> {
     try {
-      await this.pool.execute(
+      await (await this.pool()).execute(
         "UPDATE execution_outbox SET dispatched_at=COALESCE(dispatched_at,?) WHERE id=?",
         [Date.now(), id]
       );
