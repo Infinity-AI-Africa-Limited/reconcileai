@@ -5,7 +5,7 @@ import {
   type CurrentModelContext, type ModelInput, type ModelOutput, type ModelPolicy, type ProviderReceipt,
 } from "./contracts";
 import {
-  canAccept, checkCurrent, ModelValidationError, priceUsage, validateCompletion,
+  canAccept, checkCurrent, modelRequestDigest, ModelValidationError, priceUsage, validateCompletion,
   validateEvidence, validateModelInput, validateModelOutput, validatePolicy, validateProviderUsage,
 } from "./validator";
 
@@ -63,7 +63,7 @@ function repinEvidence(i: ModelInput, e: AuthorizedEvidenceManifest): ModelInput
 }
 
 describe("model envelope", () => {
-  it("validates detached immutable input with separate read-only contract identity", () => {
+  it("when the input is valid should return detached immutable read-only contract identity", () => {
     const original = input();
     const before = structuredClone(original);
     const result = validateModelInput(original);
@@ -74,7 +74,7 @@ describe("model envelope", () => {
     expect(result.contractVersion).not.toBe("completed-job-review/v1");
     expect(result.financialAuthority).toBe("none");
   });
-  it.each([undefined, null, "{malformed-json", JSON.stringify(input()), [], NaN, Infinity, () => 1, new Date(), new Map()])("rejects non-JSON envelope %s", v => {
+  it.each([undefined, null, "{malformed-json", JSON.stringify(input()), [], NaN, Infinity, () => 1, new Date(), new Map()])("when an envelope is non-JSON %s should reject it", v => {
     shouldFail(() => validateModelInput(v), "INVALID_MODEL_INPUT");
   });
   it.each([
@@ -85,10 +85,10 @@ describe("model envelope", () => {
     { financialAuthority: "approve" }, { effectClass: "external_write" },
     { policyDigest: "A".repeat(64) }, { evidenceDigest: "bad" }, { leaseUntil: 2001 }, { deadlineAt: 0 },
     { rawCustomerPayload: "forbidden" }, { tools: [] }, { action: "pay" },
-  ])("rejects invalid envelope fields %j", change => {
+  ])("when envelope fields are invalid %j should reject them", change => {
     shouldFail(() => validateModelInput({ ...input(), ...change }), "INVALID_MODEL_INPUT");
   });
-  it("rejects nested cycles, descriptors, undefined and malformed arrays without running getters", () => {
+  it("when nested input is malformed should reject cycles, descriptors and arrays without running getters", () => {
     let getterCalls = 0;
     const top = { ...input() };
     Object.defineProperty(top, "tenantId", { enumerable: true, get() { getterCalls++; return 7; } });
@@ -105,7 +105,7 @@ describe("model envelope", () => {
     shouldFail(() => validateModelInput({ ...input(), evidence: { ...evidence(), items: new Array(2) } }), "INVALID_MODEL_INPUT");
     shouldFail(() => validateModelInput(Object.create(input())), "INVALID_MODEL_INPUT");
   });
-  it("checks evidence and policy tenant ownership, exact fields, digest binding and policy route", () => {
+  it("when evidence or policy identity changes should enforce tenant, digest and route binding", () => {
     shouldFail(() => validateEvidence({ ...evidence(), tenantId: 8 }, 7), "INVALID_EVIDENCE");
     shouldFail(() => validateEvidence({ ...evidence(), payload: {} }, 7), "INVALID_EVIDENCE");
     shouldFail(() => validatePolicy({ ...policy(), tenantId: 8 }, 7), "INVALID_POLICY");
@@ -120,7 +120,7 @@ describe("model envelope", () => {
     const p = { ...policy(), allowedActivities: ["draft_investigation" as const] };
     shouldFail(() => validateModelInput({ ...input(), policy: p, policyDigest: canonicalDigest(p) }), "INVALID_POLICY");
   });
-  it("uses bounded authorized manifests and exact safe integer/currency facts", () => {
+  it("when evidence manifests are supplied should enforce bounds and exact integer and currency facts", () => {
     for (const change of [{ value: 1.1 }, { value: Number.MAX_SAFE_INTEGER + 1 }, { value: -0 }, { currency: "ngn" }, { currency: "NGN\n" }, { kind: "decimal_amount" }, { approval: true }]) {
       const e = evidence();
       const item = { ...e.items[0], facts: [{ ...e.items[0].facts[0], ...change }] };
@@ -139,15 +139,58 @@ describe("model envelope", () => {
     shouldFail(() => validateEvidence({ ...e, items: [{ ...items[0], facts: [...items[0].facts, { id: "overflow", kind: "count", value: 0 }] }] }, 7), "INVALID_EVIDENCE");
     expect(validateEvidence({ ...e, items: [{ ...e.items[0], facts: [{ id: "negative", kind: "minor_units", value: -Number.MAX_SAFE_INTEGER, currency: "NGN" }] }] }, 7).items[0].facts[0].value).toBe(-Number.MAX_SAFE_INTEGER);
   });
-  it("accepts exact ID bounds and null-prototype JSON while rejecting one excess character", () => {
+  it("when identifiers reach exact bounds should accept null-prototype JSON and reject excess characters", () => {
     const i = { ...input(), runId: "x".repeat(MODEL_LIMITS.identifier) };
     expect(validateModelInput(Object.assign(Object.create(null), i)).runId).toHaveLength(160);
     shouldFail(() => validateModelInput({ ...i, runId: "x".repeat(161) }), "INVALID_MODEL_INPUT");
   });
+  it.each([
+    { attempt: 2 }, { fence: 3 }, { leaseOwner: "worker-2" }, { leaseId: "lease-2" }, { leaseUntil: 1600 },
+  ])("when transient execution ownership changes %j should preserve logical identity but change full provenance", change => {
+    const original = input();
+    const recovered = { ...original, ...change };
+    expect(modelRequestDigest(recovered)).toBe(modelRequestDigest(original));
+    expect(canonicalDigest(recovered)).not.toBe(canonicalDigest(original));
+    expect(checkCurrent(recovered, current(original)).ok).toBe(false);
+  });
+  it.each([
+    { revision: 4 }, { runId: "run-2" }, { invocationKey: "invoke-2" },
+    { activity: "draft_investigation" as const }, { activityVersion: "activity-v2" },
+    { promptVersion: "prompt-v2" }, { adapterVersion: "adapter-v2" }, { deadlineAt: 2100 },
+  ])("when semantic request identity changes %j should change the logical digest", change => {
+    expect(modelRequestDigest({ ...input(), ...change })).not.toBe(modelRequestDigest(input()));
+  });
+  it("when evidence, policy, route, prices or tenant change should preserve their full semantic binding", () => {
+    const original = input();
+    const e = evidence();
+    const changedEvidence = { ...e, items: [{ ...e.items[0], facts: [{ id: "row-count", kind: "count" as const, value: 3 }] }] };
+    expect(modelRequestDigest(repinEvidence(original, changedEvidence))).not.toBe(modelRequestDigest(original));
+    const changedPolicies: ModelPolicy[] = [
+      { ...policy(), allowedActivities: ["diagnose_exception"] },
+      { ...policy(), route: { provider: "synthetic-2", model: "test-model/v2" } },
+      { ...policy(), pricingVersion: "synthetic-prices/v2" },
+      { ...policy(), prices: { ...policy().prices, inputMicroUsdPerMillionTokens: 2000001 } },
+    ];
+    for (const p of changedPolicies) {
+      const changed = { ...original, policy: p, policyDigest: canonicalDigest(p), route: p.route, pricingVersion: p.pricingVersion, prices: p.prices };
+      expect(modelRequestDigest(changed)).not.toBe(modelRequestDigest(original));
+    }
+    const tenantPolicy = { ...policy(), tenantId: 8 };
+    const tenantEvidence = { ...evidence(), tenantId: 8 };
+    expect(modelRequestDigest({ ...original, tenantId: 8, policy: tenantPolicy, policyDigest: canonicalDigest(tenantPolicy), evidence: tenantEvidence, evidenceDigest: canonicalDigest(tenantEvidence) })).not.toBe(modelRequestDigest(original));
+  });
+  it("when transient fields contain accessors or unknown fields should validate before excluding them from the digest", () => {
+    let calls = 0;
+    const unsafe = { ...input() };
+    Object.defineProperty(unsafe, "leaseOwner", { enumerable: true, get() { calls++; return "worker-1"; } });
+    shouldFail(() => modelRequestDigest(unsafe), "INVALID_MODEL_INPUT");
+    shouldFail(() => modelRequestDigest({ ...input(), unexpected: "not-semantic" }), "INVALID_MODEL_INPUT");
+    expect(calls).toBe(0);
+  });
 });
 
 describe("non-deterministic structured output", () => {
-  it("accepts two different valid responses independently without model replay", () => {
+  it("when two responses are valid should accept them independently without model replay", () => {
     const i = input();
     const first = validateModelOutput(output(i, "Timing is one possible explanation."), i);
     const second = validateModelOutput(output(i, "Mapping inconsistency is another hypothesis."), i);
@@ -155,7 +198,7 @@ describe("non-deterministic structured output", () => {
     expect(first).toEqual(validateModelOutput(first, i));
     expect(Object.isFrozen(statement(first).references)).toBe(true);
   });
-  it("supports explicitly labeled internal drafts with no executable fields", () => {
+  it("when internal drafts are supplied should require explicit labels and no executable fields", () => {
     const i: ModelInput = { ...input(), activity: "draft_investigation" };
     expect(validateModelOutput(output(i), i).kind).toBe("draft");
     shouldFail(() => validateModelOutput(output(input()), i), "INVALID_MODEL_OUTPUT");
@@ -167,16 +210,16 @@ describe("non-deterministic structured output", () => {
     { activity: "draft_investigation" }, { financialAuthority: "approve" }, { effectClass: "external_write" },
     { summary: "" }, { summary: " " }, { summary: "bad\u0000text" }, { summary: "x".repeat(1001) },
     { tools: [] }, { tool_calls: [] }, { actions: [] }, { approval: true }, { executable: "pay()" },
-  ])("rejects extra/executable or wrong identity output fields %j", change => {
+  ])("when output fields have executable or wrong identity data %j should reject them", change => {
     shouldFail(() => validateModelOutput({ ...output(), ...change }, input()), "INVALID_MODEL_OUTPUT");
   });
-  it("rejects executable fields at every permitted nested level", () => {
+  it("when executable fields appear at permitted nested levels should reject them", () => {
     const o = output(); const s = statement(o);
     for (const change of [{ action: "pay" }, { tool: "write_source" }, { label: "fact" }, { text: "x".repeat(2001) }, { references: [] }, { numericClaims: [{ ...s.numericClaims[0], action: "pay" }] }, { references: [{ ...s.references[0], tools: [] }] }, { numericClaims: [{ ...s.numericClaims[0], fact: { ...s.numericClaims[0].fact, executable: true } }] }]) {
       shouldFail(() => validateModelOutput({ ...o, hypotheses: [{ ...s, ...change }] }, input()), "INVALID_MODEL_OUTPUT");
     }
   });
-  it("rejects malformed, cyclic, sparse and accessor output without invoking getters", () => {
+  it("when output is malformed, cyclic, sparse or accessor-backed should reject it without invoking getters", () => {
     let calls = 0;
     const o = output();
     const s = { ...statement(o) };
@@ -188,7 +231,7 @@ describe("non-deterministic structured output", () => {
       shouldFail(() => validateModelOutput(invalid, input()), "INVALID_MODEL_OUTPUT");
     }
   });
-  it("rejects fabricated evidence, changed digests, cross-tenant references and numeric drift", () => {
+  it("when references are fabricated, cross-tenant or numerically changed should reject them", () => {
     const o = output(); const s = statement(o); const claim = s.numericClaims[0];
     for (const change of [
       { references: [{ ...s.references[0], id: "fabricated" }] },
@@ -207,7 +250,7 @@ describe("non-deterministic structured output", () => {
     expect(validateModelOutput({ ...o, hypotheses: [{ ...s, numericClaims: [countClaim] }] }, input())).toBeTruthy();
     shouldFail(() => validateModelOutput({ ...o, hypotheses: [{ ...s, numericClaims: [{ ...countClaim, fact: { ...countClaim.fact, value: 3 } }] }] }, input()), "INVALID_MODEL_OUTPUT");
   });
-  it("checks exact text and statement bounds; text semantic truth remains unproven", () => {
+  it("when text and statements reach exact bounds should enforce limits without asserting semantic truth", () => {
     const o = output(input(), "x".repeat(MODEL_LIMITS.text));
     const atLimit = { ...o, summary: "x".repeat(MODEL_LIMITS.summary), hypotheses: Array(MODEL_LIMITS.statements).fill({ ...statement(o), text: "x" }) };
     expect(validateModelOutput(atLimit, input())).toEqual(atLimit);
@@ -216,7 +259,7 @@ describe("non-deterministic structured output", () => {
     // Numeric text is NOT parsed into monetary proof, executable instructions, or approvals.
     expect(validateModelOutput(output(input(), "Unproven prose mentioning 999 USD."), input())).toBeTruthy();
   });
-  it("caps whole UTF-8 output exactly, including multibyte text, while retaining measured charges", () => {
+  it("when UTF-8 output exceeds exact bounds should reject it while retaining measured charges", () => {
     const base = output(); const s = statement(base);
     const atLimit = { ...base, summary: "x", hypotheses: Array.from({ length: 16 }, () => ({ ...s, text: "x" })) };
     let remaining = MODEL_LIMITS.outputBytes - Buffer.byteLength(JSON.stringify(atLimit), "utf8");
@@ -243,7 +286,7 @@ describe("non-deterministic structured output", () => {
 });
 
 describe("independent provider accounting", () => {
-  it("prices fixed-point micro-USD per million tokens with one combined ceiling", () => {
+  it("when token usage is priced should use fixed-point micro-USD with one combined ceiling", () => {
     expect(priceUsage(input().prices, 10, 20)).toBe(80);
     expect(priceUsage(input().prices, 0, 0)).toBe(0);
     expect(priceUsage({ inputMicroUsdPerMillionTokens: 1000000, outputMicroUsdPerMillionTokens: 0 }, Number.MAX_SAFE_INTEGER, 0)).toBe(Number.MAX_SAFE_INTEGER);
@@ -253,7 +296,7 @@ describe("independent provider accounting", () => {
     expect(priceUsage({ inputMicroUsdPerMillionTokens: 1, outputMicroUsdPerMillionTokens: 1 }, 1000000, 1)).toBe(2);
     expect(priceUsage({ inputMicroUsdPerMillionTokens: Number.MAX_SAFE_INTEGER, outputMicroUsdPerMillionTokens: 0 }, 1000000, 0)).toBe(Number.MAX_SAFE_INTEGER);
   });
-  it("rejects token multiplication, addition and total-token overflows rather than losing accounting precision", () => {
+  it("when token arithmetic overflows should reject it rather than lose accounting precision", () => {
     shouldFail(() => priceUsage({ inputMicroUsdPerMillionTokens: 2000000, outputMicroUsdPerMillionTokens: 0 }, Number.MAX_SAFE_INTEGER, 0), "USAGE_OVERFLOW");
     shouldFail(() => priceUsage({ inputMicroUsdPerMillionTokens: Number.MAX_SAFE_INTEGER, outputMicroUsdPerMillionTokens: 1000000 }, 1000000, 1), "USAGE_OVERFLOW");
     shouldFail(() => priceUsage({ inputMicroUsdPerMillionTokens: 0, outputMicroUsdPerMillionTokens: 0 }, Number.MAX_SAFE_INTEGER, 1), "USAGE_OVERFLOW");
@@ -264,7 +307,7 @@ describe("independent provider accounting", () => {
     const result = validateCompletion({ ...provider(), inputTokens: Number.MAX_SAFE_INTEGER }, input(), current());
     expect(result).toEqual({ accounting: "unknown", code: "USAGE_OVERFLOW" });
   });
-  it("pins actual provider/model identity and opaque bounded request ID", () => {
+  it("when usage is supplied should pin provider, model and opaque bounded request ID", () => {
     for (const change of [{ provider: "other-provider" }, { model: "other-model" }]) {
       shouldFail(() => validateProviderUsage({ ...provider(), ...change }, input()), "ROUTE_MISMATCH");
       expect(validateCompletion({ ...provider(), ...change }, input(), current())).toEqual({ accounting: "unknown", code: "ROUTE_MISMATCH" });
@@ -274,7 +317,7 @@ describe("independent provider accounting", () => {
     }
     expect(validateProviderUsage({ ...provider(), providerRequestId: "x".repeat(160) }, input()).providerRequestId).toHaveLength(160);
   });
-  it("missing or accessor usage is unknown and never guessed or read through getters", () => {
+  it("when usage is missing or accessor-backed should remain unknown without guessing or reading getters", () => {
     const p = provider(); const { inputTokens: _unused, ...missing } = p;
     expect(validateCompletion(missing, input(), current())).toEqual({ accounting: "unknown", code: "MISSING_USAGE" });
     let calls = 0;
@@ -286,7 +329,7 @@ describe("independent provider accounting", () => {
     expect(calls).toBe(0);
     shouldFail(() => validateProviderUsage({ ...p, error: "raw-secret" }, input()), "INVALID_PROVIDER_RECEIPT");
   });
-  it("does not traverse raw invalid output and still accounts for the measured charge", () => {
+  it("when raw output is invalid should retain measured charges without traversing it", () => {
     let calls = 0;
     const raw = { get secret() { calls++; throw new Error("raw-secret"); } };
     const cycle: Record<string, unknown> = {}; cycle.self = cycle;
@@ -302,7 +345,7 @@ describe("independent provider accounting", () => {
     }
     expect(calls).toBe(0);
   });
-  it("rejects raw output accessors without evaluating them or discarding verified usage", () => {
+  it("when raw output uses accessors should reject it without evaluating them or discarding verified usage", () => {
     let calls = 0;
     const p = { ...provider() };
     Object.defineProperty(p, "output", { enumerable: true, get() { calls++; throw new Error("raw-secret"); } });
@@ -314,7 +357,7 @@ describe("independent provider accounting", () => {
 });
 
 describe("fenced pure completion", () => {
-  it("builds a normalized immutable provenance receipt without regenerating output", () => {
+  it("when completion is valid should build normalized immutable provenance without regenerating output", () => {
     const i = input(); const p = provider(i); const before = structuredClone(p);
     const result = validateCompletion(p, i, current(i));
     expect(result.accounting).toBe("known");
@@ -344,7 +387,7 @@ describe("fenced pure completion", () => {
     [{ leaseUntil: 1501 }, "LEASE_CHANGED"], [{ now: 1500 }, "LEASE_EXPIRED"],
     [{ now: 2000 }, "DEADLINE_EXCEEDED"], [{ cancelled: true }, "CANCELLED"], [{ accessAllowed: false }, "ACCESS_REVOKED"],
     [{ now: -1 }, "INVALID_CURRENT"], [{ extra: true }, "INVALID_CURRENT"],
-  ])("refuses stale current state %j without dropping accounting", (change, code) => {
+  ])("when current state is stale %j should refuse acceptance without dropping accounting", (change, code) => {
     const c = { ...current(), ...change } as CurrentModelContext;
     expect(checkCurrent(input(), c)).toEqual({ ok: false, code });
     expect(canAccept(input(), c)).toBe(false);
@@ -354,7 +397,7 @@ describe("fenced pure completion", () => {
     expect(result.receipt).toMatchObject({ disposition: "stale", errorCode: code, costMicroUsd: 80, inputTokens: 10, outputTokens: 20, financialAuthority: "none" });
     expect(result.receipt.outputDigest).toBe(canonicalDigest(output()));
   });
-  it("accepts just before expiry, rejects exact lease/deadline boundary and never reads current getters", () => {
+  it("when leases approach expiry should enforce exact boundaries without reading current getters", () => {
     expect(checkCurrent(input(), { ...current(), now: 1499 })).toEqual({ ok: true });
     const i = { ...input(), leaseUntil: input().deadlineAt };
     expect(checkCurrent(i, { ...current(i), now: 1999 })).toEqual({ ok: true });
@@ -367,7 +410,7 @@ describe("fenced pure completion", () => {
     const cycle: Record<string, unknown> = { ...current() }; cycle.extra = cycle;
     expect(checkCurrent(input(), cycle as unknown as CurrentModelContext)).toEqual({ ok: false, code: "INVALID_CURRENT" });
   });
-  it("preserves accounting even when output is both invalid and stale", () => {
+  it("when output is both invalid and stale should preserve accounting", () => {
     const result = validateCompletion({ ...provider(), output: { tools: ["pay"] } }, input(), { ...current(), cancelled: true });
     expect(result.accounting).toBe("known");
     if (result.accounting !== "known") throw new Error("EXPECTED_KNOWN");

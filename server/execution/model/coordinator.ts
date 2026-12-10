@@ -1,9 +1,9 @@
 import { canonicalDigest } from "../activities";
-import { BudgetError, type BudgetReservation, type BudgetStore } from "./budget";
+import { assertSameReservation, BudgetError, type BudgetReservation, type BudgetStore } from "./budget";
 import type {
   CompletionReceipt, CurrentModelContext, ModelInput, ModelProvider, ModelValidationCode, ProviderReceipt,
 } from "./contracts";
-import { checkCurrent, priceUsage, validateCompletion, validateModelInput, validateModelOutput, validateProviderUsage } from "./validator";
+import { checkCurrent, modelRequestDigest, priceUsage, validateCompletion, validateModelInput, validateModelOutput, validateProviderUsage } from "./validator";
 
 export type CoordinatorCode = "MODEL_DISABLED" | "INVALID_OPTIONS" | "NOT_CURRENT" | "RECEIPT_UNKNOWN";
 export class ModelCoordinatorError extends Error {
@@ -83,10 +83,6 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     try { canonicalDigest(observed.value); return { ...structuredClone(observed.value), now: clock() }; }
     catch { return {} as CurrentModelContext; }
   }
-  async function releaseBeforeDispatch(i: ModelInput) {
-    try { await deps.store.release(identity(i)); }
-    catch (error) { if (!(error instanceof BudgetError) || error.code !== "INVALID_STATE") throw error; }
-  }
   function replay(prior: BudgetReservation, receipt: CompletionReceipt): InvestigationResult {
     const previous = knownReceipt(prior);
     if (!previous || canonicalDigest(stableReceipt(previous)) !== canonicalDigest(stableReceipt(receipt))) throw new BudgetError("SETTLEMENT_CONFLICT");
@@ -96,8 +92,11 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     const key = identity(i);
     const prior = await deps.store.get(key.organizationId, key.invocationKey);
     if (!prior) throw new BudgetError("RESERVATION_NOT_FOUND");
-    if (prior.requestDigest !== canonicalDigest(i) || prior.runId !== i.runId) throw new BudgetError("REQUEST_CONFLICT");
+    if (prior.requestDigest !== modelRequestDigest(i) || prior.runId !== i.runId) throw new BudgetError("REQUEST_CONFLICT");
     if (!["dispatched", "unknown", "settled"].includes(prior.state)) throw new BudgetError("INVALID_STATE");
+    // Lease recovery cannot relabel a dispatched call, even with identical semantic work.
+    // A legacy/missing dispatch digest fails closed rather than inventing provenance.
+    if (prior.dispatchDigest !== canonicalDigest(i)) throw new BudgetError("REQUEST_CONFLICT");
     if (captured === null) {
       if (prior.state !== "settled") await deps.store.markUnknown(key);
       throw new ModelCoordinatorError("RECEIPT_UNKNOWN");
@@ -136,7 +135,7 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     try { return await ingest(input, captured, stop); }
     finally { stop.close(); }
   }
-  async function investigate(value: ModelInput, source: InvestigationBudget, signal?: AbortSignal): Promise<InvestigationResult> {
+  async function begin(value: ModelInput, source: InvestigationBudget, signal: AbortSignal | undefined, recoveryOnly: boolean): Promise<InvestigationResult> {
     enabled();
     const input = copyInput(value);
     let budget: InvestigationBudget;
@@ -147,18 +146,28 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     } catch { throw new ModelCoordinatorError("INVALID_OPTIONS"); }
     if (!integer(budget.maxInputTokens) || !integer(budget.maxOutputTokens) || !/^[A-Za-z0-9._:-]{1,160}$/.test(budget.periodId)) throw new ModelCoordinatorError("INVALID_OPTIONS");
     const key = identity(input);
-    const reservation = await deps.store.reserve({ ...key, periodId: budget.periodId, runId: input.runId,
-      requestDigest: canonicalDigest(input), requested: { costMicros: priceUsage(input.prices, budget.maxInputTokens, budget.maxOutputTokens), inputTokens: budget.maxInputTokens, outputTokens: budget.maxOutputTokens, calls: 1 }, now: clock() });
+    const admission = { ...key, periodId: budget.periodId, runId: input.runId,
+      requestDigest: modelRequestDigest(input), requested: { costMicros: priceUsage(input.prices, budget.maxInputTokens, budget.maxOutputTokens), inputTokens: budget.maxInputTokens, outputTokens: budget.maxOutputTokens, calls: 1 }, now: clock() };
+    let reservation: BudgetReservation;
+    if (recoveryOnly) {
+      const prior = await deps.store.get(key.organizationId, key.invocationKey);
+      if (!prior) throw new BudgetError("RESERVATION_NOT_FOUND");
+      assertSameReservation(prior, admission);
+      reservation = prior;
+    } else reservation = await deps.store.reserve(admission);
     if (reservation.state !== "reserved") return { reservation, receipt: knownReceipt(reservation), replayed: true };
     const stop = stopFor(input, signal);
     try {
       const current = await observe(input, stop);
       if (stop.code() || !checkCurrent(input, current).ok) {
-        await releaseBeforeDispatch(input);
+        // A stale/failed observation is NOT authority to destroy another owner's recoverable hold.
+        // Key-only store.release cannot atomically fence ownership, so no automatic release occurs.
         throw new ModelCoordinatorError("NOT_CURRENT");
       }
-      const grant = await deps.store.dispatch(key);
+      const dispatchDigest = canonicalDigest(input);
+      const grant = await deps.store.dispatch({ ...key, dispatchDigest });
       if (!grant.dispatchGranted) return { reservation: grant.reservation, receipt: knownReceipt(grant.reservation), replayed: true };
+      if (grant.reservation.dispatchDigest !== dispatchDigest) throw new BudgetError("REQUEST_CONFLICT");
       const unknown = () => ({ kind: "unknown" as const });
       const called = Promise.resolve().then(() => {
         if (stop.code() || clock() >= input.deadlineAt || clock() >= input.leaseUntil) return unknown();
@@ -180,5 +189,16 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
       }
     } finally { stop.close(); }
   }
-  return { investigate, recordReceipt };
+  async function investigate(value: ModelInput, source: InvestigationBudget, signal?: AbortSignal): Promise<InvestigationResult> {
+    return begin(value, source, signal, false);
+  }
+  /** Explicit single-hold recovery: no admission, scan, age release, route, or sweeper registration.
+   * Only an authoritative matching current observation can attempt the store's reserved->dispatched CAS.
+   * Dispatched/unknown/settled holds are replayed, never redispatched or released.
+   * A changed semantic revision requires a new invocation or a separately ownership-fenced release API.
+   */
+  async function recoverReserved(value: ModelInput, source: InvestigationBudget, signal?: AbortSignal): Promise<InvestigationResult> {
+    return begin(value, source, signal, true);
+  }
+  return { investigate, recordReceipt, recoverReserved };
 }

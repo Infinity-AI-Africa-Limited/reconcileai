@@ -40,7 +40,6 @@ interface Access {
   run(
     organizationId: number,
     runId: string,
-    periodId?: string,
     lock?: boolean
   ): Promise<RunBudget | null>;
   reservation(
@@ -72,10 +71,7 @@ function sameTenant(account: TenantBudget, input: ProvisionTenant): boolean {
   );
 }
 function sameRun(account: RunBudget, input: ProvisionRun): boolean {
-  return (
-    account.periodId === input.periodId &&
-    sameBudget(account.limits, input.limits)
-  );
+  return sameBudget(account.limits, input.limits);
 }
 async function lockedReservation(
   access: Access,
@@ -98,12 +94,7 @@ async function lockedReservation(
     true
   );
   if (!tenant) throw new BudgetError("ACCOUNT_NOT_FOUND");
-  const run = await access.run(
-    key.organizationId,
-    locator.runId,
-    locator.periodId,
-    true
-  );
+  const run = await access.run(key.organizationId, locator.runId, true);
   if (!run) throw new BudgetError("RUN_NOT_FOUND");
   const reservation = await access.reservation(
     key.organizationId,
@@ -148,18 +139,12 @@ function makeStore(backend: Backend): BudgetStore {
     async provisionRun(source) {
       const input = budgetInputSnapshot(source, [
         "organizationId",
-        "periodId",
         "runId",
         "limits",
       ]);
       validateProvisionRun(input);
       return backend.transaction(async access => {
-        const tenant = await access.tenant(
-          input.organizationId,
-          input.periodId,
-          true
-        );
-        if (!tenant) throw new BudgetError("ACCOUNT_NOT_FOUND");
+        // A lifetime run has no admission period; provisioning only locks its run row.
         await access.createRun({
           ...input,
           held: zeroBudget(),
@@ -168,7 +153,6 @@ function makeStore(backend: Backend): BudgetStore {
         const account = await access.run(
           input.organizationId,
           input.runId,
-          undefined,
           true
         );
         if (!account || !sameRun(account, input))
@@ -188,16 +172,21 @@ function makeStore(backend: Backend): BudgetStore {
       ]);
       validateReserveBudget(input);
       return backend.transaction(async access => {
+        // A plain locator preserves original scope on replay. Never lock a reservation
+        // before its tenant-period and lifetime run, even if this snapshot is stale.
+        const locator = await access.reservation(
+          input.organizationId,
+          input.invocationKey
+        );
         const tenant = await access.tenant(
           input.organizationId,
-          input.periodId,
+          locator?.periodId ?? input.periodId,
           true
         );
         if (!tenant) throw new BudgetError("ACCOUNT_NOT_FOUND");
         const run = await access.run(
           input.organizationId,
-          input.runId,
-          input.periodId,
+          locator?.runId ?? input.runId,
           true
         );
         if (!run) throw new BudgetError("RUN_NOT_FOUND");
@@ -208,6 +197,8 @@ function makeStore(backend: Backend): BudgetStore {
         );
         if (existing) {
           assertSameReservation(existing, input);
+          // A concurrent admission may have pinned another period after our locator.
+          // This is read-only replay: never move or duplicate its original holds.
           return budgetClone(existing);
         }
         if (input.now < tenant.startsAt || input.now >= tenant.endsAt)
@@ -222,6 +213,7 @@ function makeStore(backend: Backend): BudgetStore {
           runId: input.runId,
           invocationKey: input.invocationKey,
           requestDigest: input.requestDigest,
+          dispatchDigest: null,
           requested: input.requested,
           state: "reserved",
           actual: null,
@@ -238,19 +230,27 @@ function makeStore(backend: Backend): BudgetStore {
       const key = budgetInputSnapshot(source, [
         "organizationId",
         "invocationKey",
+        "dispatchDigest",
       ]);
       validateBudgetKey(key);
+      if (key.dispatchDigest !== undefined) budgetDigest(key.dispatchDigest);
       return backend.transaction(async access => {
         const { reservation } = await lockedReservation(access, key);
         if (reservation.state !== "reserved") {
           if (reservation.state === "released")
             throw new BudgetError("INVALID_STATE");
+          if (
+            key.dispatchDigest !== undefined &&
+            key.dispatchDigest !== reservation.dispatchDigest
+          )
+            throw new BudgetError("REQUEST_CONFLICT");
           return {
             reservation: budgetClone(reservation),
             dispatchGranted: false,
           };
         }
         reservation.state = "dispatched";
+        reservation.dispatchDigest = key.dispatchDigest ?? null;
         await access.saveReservation(reservation);
         // Returned only after backend.transaction has committed, never while locks are held.
         return { reservation: budgetClone(reservation), dispatchGranted: true };
@@ -394,18 +394,14 @@ function decodeVector(row: RowDataPacket, prefix: string): BudgetVector {
 }
 function decodeAccount(
   row: RowDataPacket
-): Pick<
-  TenantBudget,
-  "organizationId" | "periodId" | "limits" | "held" | "consumed"
-> {
+): Pick<TenantBudget, "organizationId" | "limits" | "held" | "consumed"> {
   const account = {
     organizationId: storedInteger(row.organization_id),
-    periodId: row.period_id as string,
     limits: decodeVector(row, "limit"),
     held: decodeVector(row, "held"),
     consumed: decodeVector(row, "consumed"),
   };
-  validateScope(account.organizationId, account.periodId);
+  if (account.organizationId === 0) throw new BudgetError("INVALID_BUDGET");
   addBudget(account.held, account.consumed);
   return account;
 }
@@ -421,6 +417,10 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
   budgetIdentifier(row.period_id);
   budgetIdentifier(row.run_id);
   budgetDigest(row.request_digest);
+  const dispatchDigest = row.dispatch_digest as string | null;
+  if (dispatchDigest !== null) budgetDigest(dispatchDigest);
+  if ((state === "reserved" || state === "released") && dispatchDigest !== null)
+    throw new BudgetError("INVALID_BUDGET");
   const requested = decodeVector(row, "requested");
   validateBudgetVector(requested, true);
   const actual = row.actual_calls === null ? null : decodeVector(row, "actual");
@@ -444,6 +444,7 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
     runId: row.run_id as string,
     invocationKey: row.invocation_key as string,
     requestDigest: row.request_digest as string,
+    dispatchDigest,
     requested,
     state,
     actual,
@@ -468,16 +469,17 @@ function sqlAccess(connection: PoolConnection): Access {
       if (!row) return null;
       const account = {
         ...decodeAccount(row),
+        periodId: row.period_id as string,
         startsAt: storedInteger(row.starts_at),
         endsAt: storedInteger(row.ends_at),
       };
       validateProvisionTenant(account);
       return account;
     },
-    async run(organizationId, runId, periodId, lock = false) {
+    async run(organizationId, runId, lock = false) {
       const row = await one(
-        `SELECT * FROM model_budget_runs WHERE organization_id=? AND run_id=?${periodId === undefined ? "" : " AND period_id=?"}${lock ? " FOR UPDATE" : ""}`,
-        [organizationId, runId, ...(periodId === undefined ? [] : [periodId])]
+        `SELECT * FROM model_budget_runs WHERE organization_id=? AND run_id=?${lock ? " FOR UPDATE" : ""}`,
+        [organizationId, runId]
       );
       if (!row) return null;
       const account = { ...decodeAccount(row), runId: row.run_id as string };
@@ -505,13 +507,8 @@ function sqlAccess(connection: PoolConnection): Access {
     },
     async createRun(account) {
       await connection.execute(
-        `INSERT INTO model_budget_runs (organization_id,period_id,run_id,${accountColumns.join(",")}) VALUES (${Array(15).fill("?").join(",")}) ON DUPLICATE KEY UPDATE organization_id=organization_id`,
-        [
-          account.organizationId,
-          account.periodId,
-          account.runId,
-          ...accountValues(account),
-        ]
+        `INSERT INTO model_budget_runs (organization_id,run_id,${accountColumns.join(",")}) VALUES (${Array(14).fill("?").join(",")}) ON DUPLICATE KEY UPDATE organization_id=organization_id`,
+        [account.organizationId, account.runId, ...accountValues(account)]
       );
     },
     async saveTenant(account) {
@@ -522,19 +519,15 @@ function sqlAccess(connection: PoolConnection): Access {
     },
     async saveRun(account) {
       await connection.execute(
-        `UPDATE model_budget_runs SET ${accountColumns.map(column => `${column}=?`).join(",")} WHERE organization_id=? AND period_id=? AND run_id=?`,
-        [
-          ...accountValues(account),
-          account.organizationId,
-          account.periodId,
-          account.runId,
-        ]
+        `UPDATE model_budget_runs SET ${accountColumns.map(column => `${column}=?`).join(",")} WHERE organization_id=? AND run_id=?`,
+        [...accountValues(account), account.organizationId, account.runId]
       );
     },
     async saveReservation(reservation, insert = false) {
       const columns = [
         ...vectorColumns("requested"),
         "state",
+        "dispatch_digest",
         ...vectorColumns("actual"),
         "receipt_digest",
         "receipt_json",
@@ -542,6 +535,7 @@ function sqlAccess(connection: PoolConnection): Access {
       const values = [
         ...vectorValues(reservation.requested),
         reservation.state,
+        reservation.dispatchDigest,
         ...(reservation.actual
           ? vectorValues(reservation.actual)
           : [null, null, null, null]),
@@ -552,7 +546,7 @@ function sqlAccess(connection: PoolConnection): Access {
       ];
       if (insert) {
         await connection.execute(
-          `INSERT INTO model_budget_reservations (organization_id,period_id,run_id,invocation_key,request_digest,${columns.join(",")}) VALUES (${Array(16).fill("?").join(",")})`,
+          `INSERT INTO model_budget_reservations (organization_id,period_id,run_id,invocation_key,request_digest,${columns.join(",")}) VALUES (${Array(17).fill("?").join(",")})`,
           [
             reservation.organizationId,
             reservation.periodId,
@@ -651,11 +645,10 @@ export function createMemoryBudgetStore(): BudgetStore {
           working.tenants.get(key(organizationId, periodId)) ?? null
         );
       },
-      async run(organizationId, runId, periodId) {
-        const run = working.runs.get(key(organizationId, runId));
-        return run && (periodId === undefined || run.periodId === periodId)
-          ? budgetClone(run)
-          : null;
+      async run(organizationId, runId) {
+        return budgetClone(
+          working.runs.get(key(organizationId, runId)) ?? null
+        );
       },
       async reservation(organizationId, invocationKey) {
         return budgetClone(

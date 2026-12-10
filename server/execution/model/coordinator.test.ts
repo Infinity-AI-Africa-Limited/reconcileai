@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { canonicalDigest } from "../activities";
 import { createMemoryBudgetStore } from "./budgetStore";
 import { createModelCoordinator } from "./coordinator";
+import { modelRequestDigest } from "./validator";
 import { MODEL_CONTRACT_VERSION, type CurrentModelContext, type ModelInput, type ModelOutput, type ModelPolicy, type ModelProvider, type ProviderReceipt } from "./contracts";
 
 const limits = { costMicros: 1000, inputTokens: 1000, outputTokens: 1000, calls: 10 };
@@ -30,9 +31,16 @@ function deferred<T>() {
 async function setup(provider: ModelProvider, override: Partial<Parameters<typeof createModelCoordinator>[0]> = {}, shared = limits) {
   const store = createMemoryBudgetStore();
   await store.provisionTenant({ organizationId: 201, periodId: budget.periodId, startsAt: 0, endsAt: 200000, limits: shared });
-  await store.provisionRun({ organizationId: 201, periodId: budget.periodId, runId: "run-1", limits });
+  await store.provisionRun({ organizationId: 201, runId: "run-1", limits });
   const coordinator = createModelCoordinator({ enabled: true, store, provider, current: async i => current(i), now: () => 1000, timeoutMs: 1000, ...override });
   return { store, coordinator };
+}
+async function reserveOnly(store: ReturnType<typeof createMemoryBudgetStore>, i: ModelInput = input()) {
+  return store.reserve({ organizationId: i.tenantId, periodId: budget.periodId, runId: i.runId, invocationKey: i.invocationKey,
+    requestDigest: modelRequestDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
+}
+function takeover(i: ModelInput = input()): ModelInput {
+  return { ...i, attempt: i.attempt + 1, fence: i.fence + 1, leaseOwner: "worker-2", leaseId: "lease-2", leaseUntil: 95000 };
 }
 
 describe("synthetic model coordinator", () => {
@@ -48,7 +56,7 @@ describe("synthetic model coordinator", () => {
     let bound: unknown;
     const provider: ModelProvider = { invoke: async (i, _signal, admitted) => {
       bound = admitted;
-      expect((await store.get(i.tenantId, i.invocationKey))?.state).toBe("dispatched");
+      expect(await store.get(i.tenantId, i.invocationKey)).toMatchObject({ state: "dispatched", requestDigest: modelRequestDigest(i), dispatchDigest: canonicalDigest(i) });
       expect(Object.isFrozen(i)).toBe(true);
       return receipt(i);
     } };
@@ -85,7 +93,7 @@ describe("synthetic model coordinator", () => {
     const entered = deferred<void>();
     const invoke = vi.fn(async (i: ModelInput) => { entered.resolve(); return gate.promise.then(() => receipt(i)); });
     const { store, coordinator } = await setup({ invoke }, {}, { ...limits, calls: 1 });
-    await store.provisionRun({ organizationId: 201, periodId: budget.periodId, runId: "run-2", limits });
+    await store.provisionRun({ organizationId: 201, runId: "run-2", limits });
     const first = coordinator.investigate(input(), budget);
     await entered.promise;
     await expect(coordinator.investigate(input("invocation-2", "run-2"), budget)).rejects.toMatchObject({ code: "BUDGET_EXCEEDED" });
@@ -150,8 +158,8 @@ describe("synthetic model coordinator", () => {
     const invoke = vi.fn(async (i: ModelInput) => receipt(i));
     const { store, coordinator } = await setup({ invoke });
     const i = input();
-    await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: i.runId, invocationKey: i.invocationKey, requestDigest: canonicalDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
-    await store.dispatch({ organizationId: 201, invocationKey: i.invocationKey });
+    await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: i.runId, invocationKey: i.invocationKey, requestDigest: modelRequestDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
+    await store.dispatch({ organizationId: 201, invocationKey: i.invocationKey, dispatchDigest: canonicalDigest(i) });
     const recovered = await coordinator.investigate(i, budget);
     expect(recovered.replayed).toBe(true);
     expect(recovered.reservation.state).toBe("dispatched");
@@ -237,12 +245,255 @@ describe("synthetic model coordinator", () => {
     await expect(coordinator.recordReceipt(input(), receipt(input(), output(input(), "Different text.")))).rejects.toMatchObject({ code: "SETTLEMENT_CONFLICT" });
   });
 
-  it("when access is revoked before dispatch should not invoke the provider", async () => {
+  it("when access is revoked before dispatch should retain the recoverable hold without invoking the provider", async () => {
     const invoke = vi.fn(async (i: ModelInput) => receipt(i));
     const { coordinator, store } = await setup({ invoke }, { current: async i => ({ ...current(i), accessAllowed: false }) });
     await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "NOT_CURRENT" });
     expect(invoke).not.toHaveBeenCalled();
-    expect((await store.get(201, "invocation-1"))?.state).toBe("released");
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+  });
+
+  it("when a crash leaves a reserve-before-dispatch checkpoint should recover the same logical hold and call once", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke });
+    const original = await reserveOnly(store);
+    expect(original).toMatchObject({ state: "reserved", dispatchDigest: null });
+    const recovered = await coordinator.investigate(input(), budget);
+    expect(recovered.reservation).toMatchObject({ state: "settled", requestDigest: original.requestDigest, dispatchDigest: canonicalDigest(input()) });
+    expect(recovered.replayed).toBe(false);
+    await coordinator.recoverReserved(input(), budget);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect((await store.getTenant(201, budget.periodId))?.consumed.calls).toBe(1);
+  });
+
+  it("when a new owner takes over the same semantic revision should explicitly recover the undispatched hold once", async () => {
+    const next = takeover();
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { current: async () => current(next) });
+    const original = await reserveOnly(store);
+    const recovered = await coordinator.recoverReserved(next, budget);
+    expect(recovered.reservation).toMatchObject({ state: "settled", requestDigest: original.requestDigest, dispatchDigest: canonicalDigest(next) });
+    expect(recovered.receipt).toMatchObject({ disposition: "accepted", inputDigest: canonicalDigest(next), revision: input().revision, leaseOwner: "worker-2", fence: 2, attempt: 2 });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls[0][0]).toEqual(next);
+    expect((await store.getRun(201, next.runId))?.consumed.calls).toBe(1);
     expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(0);
+  });
+
+  it("when concurrent takeover recoveries target one reserved hold should dispatch and charge once", async () => {
+    const next = takeover();
+    const entered = deferred<void>();
+    const gate = deferred<ProviderReceipt>();
+    const invoke = vi.fn(async () => { entered.resolve(); return gate.promise; });
+    const { store, coordinator } = await setup({ invoke }, { current: async () => current(next) });
+    await reserveOnly(store);
+    const first = coordinator.recoverReserved(next, budget);
+    await entered.promise;
+    const repeats = await Promise.all(Array.from({ length: 12 }, () => coordinator.recoverReserved(next, budget)));
+    expect(repeats.every(result => result.replayed && result.reservation.state === "dispatched")).toBe(true);
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    gate.resolve(receipt(next));
+    expect((await first).receipt?.inputDigest).toBe(canonicalDigest(next));
+    expect((await store.getRun(201, next.runId))?.consumed.calls).toBe(1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when the same owner renews its lease should recover a reserved hold using the new full dispatch identity", async () => {
+    const renewed = { ...input(), leaseUntil: 95000 };
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { current: async () => current(renewed) });
+    const original = await reserveOnly(store);
+    const result = await coordinator.recoverReserved(renewed, budget);
+    expect(result.reservation.requestDigest).toBe(original.requestDigest);
+    expect(result.reservation.dispatchDigest).toBe(canonicalDigest(renewed));
+    expect(result.receipt?.inputDigest).toBe(canonicalDigest(renewed));
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await expect(coordinator.recordReceipt(input(), receipt(input()))).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+  });
+
+  it("when a stale owner's authority read finishes while takeover is recovering should not release the new owner's reserved hold", async () => {
+    const next = takeover();
+    const oldEntered = deferred<void>();
+    const nextEntered = deferred<void>();
+    const oldGate = deferred<CurrentModelContext>();
+    const nextGate = deferred<CurrentModelContext>();
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    let nextReads = 0;
+    const { store, coordinator } = await setup({ invoke }, { current: async i => {
+      if (i.leaseOwner === "worker-1") { oldEntered.resolve(); return oldGate.promise; }
+      if (++nextReads === 1) { nextEntered.resolve(); return nextGate.promise; }
+      return current(next);
+    } });
+    const release = vi.spyOn(store, "release");
+    const stale = coordinator.investigate(input(), budget);
+    const staleOutcome = expect(stale).rejects.toMatchObject({ code: "NOT_CURRENT" });
+    await oldEntered.promise;
+    const recovering = coordinator.recoverReserved(next, budget);
+    await nextEntered.promise;
+    oldGate.resolve(current(next));
+    await staleOutcome;
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    expect(release).not.toHaveBeenCalled();
+    nextGate.resolve(current(next));
+    expect((await recovering).receipt?.disposition).toBe("accepted");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when a pre-dispatch authority read times out should retain the reserved hold for later matching-owner recovery", async () => {
+    const next = takeover();
+    const late = deferred<CurrentModelContext>();
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    let timedOut = false;
+    const { store, coordinator } = await setup({ invoke }, { timeoutMs: 5, current: async () => timedOut ? current(next) : late.promise });
+    const release = vi.spyOn(store, "release");
+    await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "NOT_CURRENT" });
+    timedOut = true;
+    late.resolve(current(next));
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect(release).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+    expect((await coordinator.recoverReserved(next, budget)).receipt?.disposition).toBe("accepted");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("when authority is unavailable before dispatch should not release the recoverable reservation", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { current: async () => { throw new Error("synthetic-read-failure"); } });
+    const release = vi.spyOn(store, "release");
+    await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "NOT_CURRENT" });
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect(release).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when explicit recovery has no reservation should reject without creating admission or calling authority or provider", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const read = vi.fn(async (i: ModelInput) => current(i));
+    const { store, coordinator } = await setup({ invoke }, { current: read });
+    const reserve = vi.spyOn(store, "reserve");
+    await expect(coordinator.recoverReserved(input(), budget)).rejects.toMatchObject({ code: "RESERVATION_NOT_FOUND" });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(["lease", "deadline"])("when a reserved hold reaches its %s boundary should not recover or age-release it", async boundary => {
+    const i = input();
+    const invoke = vi.fn(async (value: ModelInput) => receipt(value));
+    const { store, coordinator } = await setup({ invoke }, { now: () => boundary === "lease" ? i.leaseUntil : i.deadlineAt });
+    await reserveOnly(store, i);
+    const dispatch = vi.spyOn(store, "dispatch");
+    const release = vi.spyOn(store, "release");
+    await expect(coordinator.recoverReserved(i, budget)).rejects.toMatchObject({ code: "NOT_CURRENT" });
+    expect((await store.get(201, i.invocationKey))?.state).toBe("reserved");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(["dispatched", "unknown"] as const)("when a %s hold has a new owner should replay without redispatch or age release", async state => {
+    const original = input();
+    const next = takeover(original);
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const read = vi.fn(async () => current(next));
+    const { store, coordinator } = await setup({ invoke }, { current: read, now: () => 300000 });
+    await reserveOnly(store, original);
+    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original) });
+    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey });
+    const dispatch = vi.spyOn(store, "dispatch");
+    const release = vi.spyOn(store, "release");
+    const replay = await coordinator.recoverReserved(next, budget);
+    expect(replay).toMatchObject({ replayed: true, receipt: null, reservation: { state, dispatchDigest: canonicalDigest(original) } });
+    expect((await coordinator.investigate(next, budget)).replayed).toBe(true);
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each(["dispatched", "unknown"] as const)("when a %s receipt is relabeled with a recovered lease should reject substitution and settle only original dispatch provenance", async state => {
+    const original = input();
+    const next = takeover(original);
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { current: async () => current(next) });
+    await reserveOnly(store, original);
+    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original) });
+    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey });
+    await expect(coordinator.recordReceipt(next, receipt(next))).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    const settled = await coordinator.recordReceipt(original, receipt(original));
+    expect(settled.receipt).toMatchObject({ disposition: "stale", errorCode: "INVOCATION_CHANGED", inputDigest: canonicalDigest(original), leaseOwner: original.leaseOwner });
+    expect(settled.reservation.dispatchDigest).toBe(canonicalDigest(original));
+    await expect(coordinator.recordReceipt(next, receipt(next))).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect((await store.getTenant(201, budget.periodId))?.consumed.calls).toBe(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when a generic dispatch has no full provenance digest should reject receipt ingestion rather than infer an input", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke });
+    await reserveOnly(store);
+    await store.dispatch({ organizationId: 201, invocationKey: "invocation-1" });
+    await expect(coordinator.recordReceipt(input(), receipt(input()))).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect((await store.get(201, "invocation-1"))?.state).toBe("dispatched");
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when a stale receipt is replayed under restored current authority should preserve its original stale disposition", async () => {
+    let authoritative = takeover();
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke }, { current: async () => current(authoritative) });
+    await reserveOnly(store);
+    await store.dispatch({ organizationId: 201, invocationKey: "invocation-1", dispatchDigest: canonicalDigest(input()) });
+    const first = await coordinator.recordReceipt(input(), receipt(input()));
+    authoritative = input();
+    const replay = await coordinator.recordReceipt(input(), receipt(input()));
+    expect(replay.replayed).toBe(true);
+    expect(replay.receipt).toEqual(first.receipt);
+    expect(replay.receipt?.disposition).toBe("stale");
+    expect((await store.getTenant(201, budget.periodId))?.consumed.calls).toBe(1);
+  });
+
+  it.each([
+    { revision: 2 }, { promptVersion: "prompt-v2" }, { adapterVersion: "adapter-v2" },
+    { activityVersion: "diagnose-v2" }, { activity: "draft_investigation" as const }, { deadlineAt: 100001 },
+  ])("when semantic identity changes %j should conflict without dispatching or releasing the existing hold", async change => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke });
+    await reserveOnly(store);
+    const changed = { ...takeover(), ...change };
+    await expect(coordinator.investigate(changed, budget)).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    await expect(coordinator.recoverReserved(changed, budget)).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("when evidence, policy, route or price identity changes should require a new invocation rather than reuse a hold", async () => {
+    const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+    const { store, coordinator } = await setup({ invoke });
+    const original = input();
+    await reserveOnly(store, original);
+    const changedEvidence = { ...original.evidence, items: [{ ...original.evidence.items[0], contentDigest: "b".repeat(64) }] };
+    const policies: ModelPolicy[] = [
+      { ...original.policy, allowedActivities: ["diagnose_exception"] },
+      { ...original.policy, route: { provider: "synthetic-2", model: "fake-v2" } },
+      { ...original.policy, pricingVersion: "synthetic-price-v2" },
+      { ...original.policy, prices: { ...original.prices, inputMicroUsdPerMillionTokens: 2000001 } },
+    ];
+    const changedInputs: ModelInput[] = [
+      { ...takeover(), evidence: changedEvidence, evidenceDigest: canonicalDigest(changedEvidence) },
+      ...policies.map(policy => ({ ...takeover(), policy, policyDigest: canonicalDigest(policy), route: policy.route, prices: policy.prices, pricingVersion: policy.pricingVersion })),
+    ];
+    for (const changed of changedInputs) {
+      await expect(coordinator.investigate(changed, budget)).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+      await expect(coordinator.recoverReserved(changed, budget)).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    }
+    expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

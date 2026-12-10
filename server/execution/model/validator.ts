@@ -124,6 +124,17 @@ export function validateModelInput(value: unknown): ModelInput {
   return detached(i as unknown as ModelInput);
 }
 
+/** A reservation binds semantic work, not the worker/lease that may recover an undispatched hold.
+ * Validate before destructuring so neither hidden fields nor caller accessors can be discarded.
+ * Revision, deadline, evidence, policy, route, prices and all version pins remain semantic identity.
+ * Full canonicalDigest(input) remains the current-context and dispatch/receipt identity.
+ */
+export function modelRequestDigest(value: unknown): string {
+  const { attempt: _attempt, fence: _fence,
+    leaseOwner: _leaseOwner, leaseId: _leaseId, leaseUntil: _leaseUntil, ...semantic } = validateModelInput(value);
+  return canonicalDigest(semantic);
+}
+
 /** BigInt fixed-point arithmetic; one ceiling on the combined charge, never per-token rounding. */
 export function priceUsage(schedule: unknown, inputTokens: unknown, outputTokens: unknown): number {
   plain(schedule, "INVALID_PROVIDER_RECEIPT");
@@ -134,7 +145,7 @@ export function priceUsage(schedule: unknown, inputTokens: unknown, outputTokens
   const cost = (numerator + 999999n) / 1000000n;
   if (cost > BigInt(Number.MAX_SAFE_INTEGER)) fail("USAGE_OVERFLOW");
   return Number(cost);
-  }
+}
 
 /** Deliberately never traverses raw output. Malformed output must not erase measured charges. */
 export function validateProviderUsage(value: unknown, input: ModelInput): ProviderUsage {

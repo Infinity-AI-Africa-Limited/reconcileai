@@ -48,12 +48,11 @@ describe("test-only memory model budget store", () => {
     });
     await store.provisionRun({
       organizationId: 201,
-      periodId: "period-1",
       runId: "run-1",
       limits: limits(),
     });
   });
-  it("when provisioning is repeated should preserve counters and reject replacement limits or periods", async () => {
+  it("when provisioning is repeated should preserve counters and reject replacement limits", async () => {
     await store.reserve(request());
     const input = {
       organizationId: 201,
@@ -69,7 +68,6 @@ describe("test-only memory model budget store", () => {
     await expect(
       store.provisionRun({
         organizationId: 201,
-        periodId: "period-1",
         runId: "run-1",
         limits: limits(101),
       })
@@ -97,7 +95,6 @@ describe("test-only memory model budget store", () => {
       for (let index = 0; index < 20; index++)
         await store.provisionRun({
           organizationId: 201,
-          periodId,
           runId: `${dimension}-${index}`,
           limits: limits(),
         });
@@ -137,7 +134,6 @@ describe("test-only memory model budget store", () => {
       const runId = `run-${dimension}`;
       await store.provisionRun({
         organizationId: 201,
-        periodId: "period-1",
         runId,
         limits: { ...limits(), [dimension]: dimension === "calls" ? 1 : 10 },
       });
@@ -165,7 +161,6 @@ describe("test-only memory model budget store", () => {
     );
     await store.provisionRun({
       organizationId: 201,
-      periodId: "period-1",
       runId: "run-2",
       limits: limits(),
     });
@@ -283,7 +278,6 @@ describe("test-only memory model budget store", () => {
     });
     await store.provisionRun({
       organizationId: 201,
-      periodId: "period-2",
       runId: "run-2",
       limits: limits(),
     });
@@ -300,6 +294,376 @@ describe("test-only memory model budget store", () => {
         request("call-1", "run-2", { periodId: "period-2", now: 2100 })
       )
     ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+  });
+  it("when a run survives period rollover should preserve its lifetime limits held and consumed counters on reprovision", async () => {
+    await store.reserve(request());
+    await store.dispatch(key);
+    await store.settle(settlement);
+    await store.reserve(request("still-held"));
+    const before = await store.getRun(201, "run-1");
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-2",
+      startsAt: 2000,
+      endsAt: 3000,
+      limits: limits(),
+    });
+    expect(
+      await store.provisionRun({
+        organizationId: 201,
+        runId: "run-1",
+        limits: limits(),
+      })
+    ).toEqual(before);
+    expect(before).not.toHaveProperty("periodId");
+    await expect(
+      store.provisionRun({
+        organizationId: 201,
+        runId: "run-1",
+        limits: limits(101),
+      })
+    ).rejects.toMatchObject({ code: "PROVISION_CONFLICT" });
+    await store.reserve(
+      request("new-period", "run-1", { periodId: "period-2", now: 2100 })
+    );
+    expect((await store.getRun(201, "run-1"))!.held.costMicros).toBe(20);
+    expect((await store.getRun(201, "run-1"))!.consumed).toEqual(
+      settlement.actual
+    );
+    expect((await store.getTenant(201, "period-1"))!.held.costMicros).toBe(10);
+    expect((await store.getTenant(201, "period-2"))!.held.costMicros).toBe(10);
+  });
+  it("when old consumption and holds leave only one lifetime slot should admit at most one raced new-period call without resetting the cap", async () => {
+    await store.provisionRun({
+      organizationId: 201,
+      runId: "bounded-run",
+      limits: { ...limits(), costMicros: 30, calls: 3 },
+    });
+    await store.reserve(request("measured", "bounded-run"));
+    await store.dispatch({ ...key, invocationKey: "measured" });
+    await store.settle({ ...settlement, invocationKey: "measured" });
+    await store.reserve(request("old-held", "bounded-run"));
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-2",
+      startsAt: 2000,
+      endsAt: 3000,
+      limits: limits(),
+    });
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, index) =>
+        store.reserve(
+          request(`new-${index}`, "bounded-run", {
+            periodId: "period-2",
+            now: 2100,
+          })
+        )
+      )
+    );
+    expect(
+      results.filter(result => result.status === "fulfilled")
+    ).toHaveLength(1);
+    expect(
+      results.filter(
+        result =>
+          result.status === "rejected" &&
+          result.reason.code === "BUDGET_EXCEEDED"
+      )
+    ).toHaveLength(19);
+    const run = await store.getRun(201, "bounded-run");
+    expect(run!.consumed).toEqual(settlement.actual);
+    expect(run!.held.costMicros).toBe(20);
+    expect(run!.held.calls + run!.consumed.calls).toBe(3);
+    expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+      request().requested
+    );
+  });
+  it("when calls in distinct tenant periods compete for one lifetime run slot should serialize admission across periods", async () => {
+    await store.provisionRun({
+      organizationId: 201,
+      runId: "one-slot",
+      limits: request().requested,
+    });
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-2",
+      startsAt: 2000,
+      endsAt: 3000,
+      limits: limits(),
+    });
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, index) =>
+        store.reserve(
+          request(
+            `competing-${index}`,
+            "one-slot",
+            index % 2 ? { periodId: "period-2", now: 2100 } : {}
+          )
+        )
+      )
+    );
+    expect(
+      results.filter(result => result.status === "fulfilled")
+    ).toHaveLength(1);
+    expect(
+      results.filter(
+        result =>
+          result.status === "rejected" &&
+          result.reason.code === "BUDGET_EXCEEDED"
+      )
+    ).toHaveLength(19);
+    expect((await store.getRun(201, "one-slot"))!.held).toEqual(
+      request().requested
+    );
+    expect(
+      (await store.getTenant(201, "period-1"))!.held.costMicros +
+        (await store.getTenant(201, "period-2"))!.held.costMicros
+    ).toBe(10);
+  });
+  it.each(["held", "consumed"] as const)(
+    "when prior-period %s exhausts a lifetime run dimension should reject raced admissions in the fresh tenant period without partial holds",
+    async counter => {
+      for (const dimension of [
+        "costMicros",
+        "inputTokens",
+        "outputTokens",
+        "calls",
+      ] as const) {
+        const runId = `${counter}-${dimension}`;
+        const invocationKey = `${runId}-old`;
+        await store.provisionRun({
+          organizationId: 201,
+          runId,
+          limits: { ...limits(), [dimension]: request().requested[dimension] },
+        });
+        await store.reserve(request(invocationKey, runId));
+        if (counter === "consumed") {
+          await store.dispatch({ ...key, invocationKey });
+          await store.settle({
+            ...settlement,
+            invocationKey,
+            actual: request().requested,
+          });
+        }
+        const periodId = `next-${runId}`;
+        await store.provisionTenant({
+          organizationId: 201,
+          periodId,
+          startsAt: 2000,
+          endsAt: 3000,
+          limits: limits(),
+        });
+        const attempts = await Promise.allSettled(
+          Array.from({ length: 10 }, (_, index) =>
+            store.reserve(
+              request(`${runId}-${index}`, runId, { periodId, now: 2100 })
+            )
+          )
+        );
+        expect(
+          attempts.every(
+            result =>
+              result.status === "rejected" &&
+              result.reason.code === "BUDGET_EXCEEDED"
+          )
+        ).toBe(true);
+        expect((await store.getTenant(201, periodId))!.held).toEqual(
+          zeroBudget()
+        );
+        expect((await store.getRun(201, runId))![counter]).toEqual(
+          request().requested
+        );
+      }
+    }
+  );
+  it.each([
+    "reserved",
+    "dispatched",
+    "unknown",
+    "settled",
+    "released",
+  ] as const)(
+    "when a %s reservation is replayed with the current period should return original admission scope without moving counters",
+    async state => {
+      await store.reserve(request());
+      if (state === "released") await store.release(key);
+      else if (state !== "reserved") {
+        await store.dispatch({ ...key, dispatchDigest: "d".repeat(64) });
+        if (state === "unknown") await store.markUnknown(key);
+        if (state === "settled") await store.settle(settlement);
+      }
+      await store.provisionTenant({
+        organizationId: 201,
+        periodId: "period-2",
+        startsAt: 2000,
+        endsAt: 3000,
+        limits: zeroBudget(),
+      });
+      const original = await store.get(201, key.invocationKey);
+      const before = await store.getRun(201, "run-1");
+      const replays = await Promise.all(
+        Array.from({ length: 20 }, () =>
+          store.reserve(
+            request("call-1", "run-1", { periodId: "period-2", now: 2100 })
+          )
+        )
+      );
+      expect(
+        replays.every(
+          replay => JSON.stringify(replay) === JSON.stringify(original)
+        )
+      ).toBe(true);
+      expect(replays[0].periodId).toBe("period-1");
+      expect(replays[0].state).toBe(state);
+      expect(await store.getRun(201, "run-1")).toEqual(before);
+      expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+        zeroBudget()
+      );
+      await expect(
+        store.reserve(
+          request("call-1", "missing-run", { periodId: "period-2", now: 2100 })
+        )
+      ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    }
+  );
+  it("when old-period release and delayed settlement race new-period admission should charge only original tenants and the same lifetime run", async () => {
+    await store.reserve(request("old-release"));
+    await store.reserve(request());
+    await store.dispatch({ ...key, dispatchDigest: "d".repeat(64) });
+    await store.markUnknown(key);
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-2",
+      startsAt: 2000,
+      endsAt: 3000,
+      limits: limits(),
+    });
+    await Promise.all([
+      store.release({ ...key, invocationKey: "old-release" }),
+      store.settle(settlement),
+      store.reserve(
+        request("new-period", "run-1", { periodId: "period-2", now: 2100 })
+      ),
+    ]);
+    expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+      zeroBudget()
+    );
+    expect((await store.getTenant(201, "period-1"))!.consumed).toEqual(
+      settlement.actual
+    );
+    expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+      request().requested
+    );
+    expect((await store.getTenant(201, "period-2"))!.consumed).toEqual(
+      zeroBudget()
+    );
+    expect((await store.getRun(201, "run-1"))!.held).toEqual(
+      request().requested
+    );
+    expect((await store.getRun(201, "run-1"))!.consumed).toEqual(
+      settlement.actual
+    );
+    expect((await store.get(201, "call-1"))!.dispatchDigest).toBe(
+      "d".repeat(64)
+    );
+  });
+  it("when different-period admissions race for the same logical identity should reserve once in the first admission period", async () => {
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-2",
+      startsAt: 2000,
+      endsAt: 3000,
+      limits: limits(),
+    });
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, index) =>
+        store.reserve(
+          request(
+            "call-1",
+            "run-1",
+            index % 2 ? { periodId: "period-2", now: 2100 } : {}
+          )
+        )
+      )
+    );
+    expect(results.every(result => result.periodId === "period-1")).toBe(true);
+    expect((await store.getRun(201, "run-1"))!.held).toEqual(
+      request().requested
+    );
+    expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+      request().requested
+    );
+    expect((await store.getTenant(201, "period-2"))!.held).toEqual(
+      zeroBudget()
+    );
+  });
+  it("when a reserved call is marked unknown should refuse without changing its state provenance or holds", async () => {
+    await store.reserve(request());
+    await expect(store.markUnknown(key)).rejects.toMatchObject({
+      code: "INVALID_STATE",
+    });
+    expect(await store.get(201, "call-1")).toMatchObject({
+      state: "reserved",
+      dispatchDigest: null,
+    });
+    expect((await store.getRun(201, "run-1"))!.held).toEqual(
+      request().requested
+    );
+    expect((await store.getTenant(201, "period-1"))!.held).toEqual(
+      request().requested
+    );
+  });
+  it("when dispatches race with conflicting full-input digests should retain the first digest and reject every conflicting replay", async () => {
+    await store.reserve(request());
+    const first = "d".repeat(64);
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, (_, index) =>
+        store.dispatch({
+          ...key,
+          dispatchDigest: index % 2 ? "e".repeat(64) : first,
+        })
+      )
+    );
+    expect(
+      results.filter(
+        result => result.status === "fulfilled" && result.value.dispatchGranted
+      )
+    ).toHaveLength(1);
+    expect(
+      results.filter(
+        result =>
+          result.status === "rejected" &&
+          result.reason.code === "REQUEST_CONFLICT"
+      )
+    ).toHaveLength(10);
+    expect((await store.get(201, "call-1"))!.dispatchDigest).toBe(first);
+    for (const transition of [
+      async () => undefined,
+      () => store.markUnknown(key),
+      () => store.settle(settlement),
+    ]) {
+      await transition();
+      expect(
+        (await store.dispatch({ ...key, dispatchDigest: first }))
+          .dispatchGranted
+      ).toBe(false);
+      expect((await store.dispatch(key)).reservation.dispatchDigest).toBe(
+        first
+      );
+      await expect(
+        store.dispatch({ ...key, dispatchDigest: "e".repeat(64) })
+      ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+      expect((await store.get(201, "call-1"))!.dispatchDigest).toBe(first);
+    }
+  });
+  it("when generic dispatch omits provenance should keep null and refuse later supplied digests without retroactive binding", async () => {
+    await store.reserve(request());
+    expect((await store.dispatch(key)).reservation.dispatchDigest).toBeNull();
+    await expect(
+      store.dispatch({ ...key, dispatchDigest: "d".repeat(64) })
+    ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect((await store.dispatch(key)).dispatchGranted).toBe(false);
+    expect((await store.get(201, "call-1"))!.dispatchDigest).toBeNull();
   });
   it("when tenants share synthetic identities should remain independent and never expose neighboring rows", async () => {
     await store.reserve(request());
@@ -318,7 +682,6 @@ describe("test-only memory model budget store", () => {
     });
     await store.provisionRun({
       organizationId: 202,
-      periodId: "period-1",
       runId: "run-1",
       limits: limits(),
     });
@@ -382,7 +745,6 @@ describe("public budget store descriptor hardening", () => {
     });
     await store.provisionRun({
       organizationId: 201,
-      periodId: "period-1",
       runId: "run-1",
       limits: zeroBudget(),
     });
@@ -431,7 +793,6 @@ describe("public budget store descriptor hardening", () => {
     const run = await store.provisionRun(
       proxy({
         organizationId: 201,
-        periodId: "period-1",
         runId: "run-1",
         limits: proxy(limits()),
       })
@@ -496,13 +857,11 @@ describe("public budget store descriptor hardening", () => {
     expect((await provisionTenant).limits).toEqual(limits());
     const run = {
       organizationId: 201,
-      periodId: "period-1",
       runId: "run-1",
       limits: limits(),
     };
     const provisionRun = store.provisionRun(run);
     run.organizationId = 202;
-    run.periodId = "changed";
     run.runId = "changed";
     run.limits.calls = 0;
     expect((await provisionRun).limits).toEqual(limits());
@@ -556,6 +915,79 @@ describe("public budget store descriptor hardening", () => {
     expect((await store.getRun(201, "run-1"))!.held).toEqual(zeroBudget());
     expect(await store.getTenant(202, "changed")).toBeNull();
   });
+  it("when a dispatch Proxy or caller mutation changes its apparent digest should atomically capture only the first detached descriptor value", async () => {
+    const store = createMemoryBudgetStore();
+    await store.provisionTenant({
+      organizationId: 201,
+      periodId: "period-1",
+      startsAt: 1000,
+      endsAt: 2000,
+      limits: limits(),
+    });
+    await store.provisionRun({
+      organizationId: 201,
+      runId: "run-1",
+      limits: limits(),
+    });
+    await store.reserve(request());
+    let reads = 0;
+    const source = { ...key, dispatchDigest: "d".repeat(64) };
+    const pending = store.dispatch(
+      new Proxy(source, {
+        get() {
+          reads++;
+          throw new Error("private read");
+        },
+      })
+    );
+    source.dispatchDigest = "e".repeat(64);
+    expect((await pending).reservation.dispatchDigest).toBe("d".repeat(64));
+    expect((await store.get(201, "call-1"))!.dispatchDigest).toBe(
+      "d".repeat(64)
+    );
+    expect(reads).toBe(0);
+  });
+  it.each(["memory", "sql"] as const)(
+    "when %s receives malformed supplied dispatch provenance should reject before any I/O or accessor read",
+    async backend => {
+      const getConnection = vi.fn(async () => {
+        throw new Error("unexpected SQL I/O");
+      });
+      const store =
+        backend === "memory"
+          ? createMemoryBudgetStore()
+          : createSqlBudgetStore({ getConnection } as unknown as Pool);
+      for (const dispatchDigest of [
+        null,
+        "",
+        "d".repeat(63),
+        "d".repeat(65),
+        "g".repeat(64),
+        "D".repeat(64),
+        1,
+        {},
+        [],
+      ])
+        await expect(
+          store.dispatch({ ...key, dispatchDigest } as unknown as Parameters<
+            BudgetStore["dispatch"]
+          >[0])
+        ).rejects.toMatchObject({ code: "INVALID_BUDGET" });
+      let reads = 0;
+      const accessor = Object.defineProperty({ ...key }, "dispatchDigest", {
+        enumerable: true,
+        get() {
+          reads++;
+          throw new Error("private accessor");
+        },
+      });
+      await expect(store.dispatch(accessor)).rejects.toMatchObject({
+        code: "INVALID_BUDGET",
+      });
+      expect(reads).toBe(0);
+      expect(getConnection).not.toHaveBeenCalled();
+    }
+  );
   it.each(["memory", "sql"] as const)(
     "when %s captures invalid descriptors should validate each captured operation before any I/O",
     async backend => {
@@ -590,7 +1022,6 @@ describe("public budget store descriptor hardening", () => {
           store.provisionRun(
             misleading({
               organizationId: 201,
-              periodId: "period-1",
               runId: "run-1",
               limits: misleading({ ...limits(), calls: -1 }),
             })
@@ -649,12 +1080,11 @@ describe("public budget store descriptor hardening", () => {
     };
     const run = {
       organizationId: 201,
-      periodId: "period-1",
       runId: "run-1",
       limits: limits(),
     };
     const hostileTenant = getter(tenant, "organizationId") as typeof tenant;
-    const hostileRun = getter(run, "periodId") as typeof run;
+    const hostileRun = getter(run, "runId") as typeof run;
     const hostileReserve = getter(request(), "now") as ReserveBudget;
     const hostileKey = getter(key, "invocationKey") as typeof key;
     const hostileSettlement = getter(
@@ -715,6 +1145,7 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
     run_id: "run-1",
     invocation_key: "call-1",
     request_digest: "a".repeat(64),
+    dispatch_digest: null,
     requested_cost_micros: 10,
     requested_input_tokens: 10,
     requested_output_tokens: 10,
@@ -730,7 +1161,7 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
   function mock() {
     const connection = {
       beginTransaction: vi.fn(async () => undefined),
-      execute: vi.fn(async (sql: string) => {
+      execute: vi.fn(async (sql: string): Promise<[unknown, unknown[]]> => {
         if (sql.startsWith("SELECT"))
           return [
             [
@@ -756,6 +1187,240 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       store: createSqlBudgetStore({ getConnection } as unknown as Pool),
     };
   }
+  it.each(["dispatch", "markUnknown", "release", "settle", "reserve"] as const)(
+    "when SQL %s locates an original-period reservation should lock tenant then lifetime run then reservation after a plain locator",
+    async operation => {
+      const { connection, store } = mock();
+      if (operation === "settle" || operation === "markUnknown")
+        connection.execute.mockImplementation(async (sql: string) => {
+          if (sql.startsWith("SELECT"))
+            return [
+              [
+                sql.includes("model_budget_tenants")
+                  ? tenant
+                  : sql.includes("model_budget_runs")
+                    ? { ...tenant, run_id: "run-1" }
+                    : {
+                        ...reserved,
+                        state: "dispatched",
+                        dispatch_digest: "d".repeat(64),
+                      },
+              ],
+              [],
+            ];
+          return [{ affectedRows: 1 }, []];
+        });
+      if (operation === "settle") await store.settle(settlement);
+      else if (operation === "reserve")
+        expect(
+          (
+            await store.reserve(
+              request("call-1", "run-1", { periodId: "period-2", now: 2100 })
+            )
+          ).periodId
+        ).toBe("period-1");
+      else await store[operation](key);
+      const calls = connection.execute.mock.calls as unknown as [
+        string,
+        unknown[],
+      ][];
+      expect(calls[0]).toEqual([
+        "SELECT * FROM model_budget_reservations WHERE organization_id=? AND invocation_key=?",
+        [201, "call-1"],
+      ]);
+      expect(calls[1]).toEqual([
+        "SELECT * FROM model_budget_tenants WHERE organization_id=? AND period_id=? FOR UPDATE",
+        [201, "period-1"],
+      ]);
+      expect(calls[2]).toEqual([
+        "SELECT * FROM model_budget_runs WHERE organization_id=? AND run_id=? FOR UPDATE",
+        [201, "run-1"],
+      ]);
+      expect(calls[3]).toEqual([
+        "SELECT * FROM model_budget_reservations WHERE organization_id=? AND invocation_key=? FOR UPDATE",
+        [201, "call-1"],
+      ]);
+      for (const [sql, values] of calls.filter(([sql]) =>
+        sql.startsWith("UPDATE model_budget_runs")
+      )) {
+        expect(sql).not.toContain("period_id");
+        expect(values.slice(-2)).toEqual([201, "run-1"]);
+      }
+      for (const [, values] of calls.filter(([sql]) =>
+        sql.startsWith("UPDATE model_budget_tenants")
+      ))
+        expect(values.slice(-2)).toEqual([201, "period-1"]);
+      for (const [, values] of calls.filter(([sql]) =>
+        sql.startsWith("UPDATE model_budget_reservations")
+      ))
+        expect(values.slice(-4)).toEqual([201, "period-1", "run-1", "call-1"]);
+    }
+  );
+  it("when SQL markUnknown encounters a reserved call should refuse after ordered locks without any state or accounting write", async () => {
+    const { connection, store } = mock();
+    await expect(store.markUnknown(key)).rejects.toMatchObject({
+      code: "INVALID_STATE",
+    });
+    const calls = connection.execute.mock.calls as unknown as [
+      string,
+      unknown[],
+    ][];
+    expect(calls).toHaveLength(4);
+    expect(calls.every(([sql]) => sql.startsWith("SELECT"))).toBe(true);
+    expect(connection.rollback).toHaveBeenCalledOnce();
+    expect(connection.commit).not.toHaveBeenCalled();
+  });
+  it("when SQL admission observes a stale empty locator should lock the lifetime run before detecting and returning the other-period admission", async () => {
+    const { connection, store } = mock();
+    connection.execute.mockResolvedValueOnce([[], []]);
+    connection.execute.mockResolvedValueOnce([
+      [{ ...tenant, period_id: "period-2", starts_at: 2000, ends_at: 3000 }],
+      [],
+    ]);
+    const result = await store.reserve(
+      request("call-1", "run-1", { periodId: "period-2", now: 2100 })
+    );
+    expect(result.periodId).toBe("period-1");
+    const calls = connection.execute.mock.calls as unknown as [
+      string,
+      unknown[],
+    ][];
+    expect(calls.map(([sql]) => sql)).toEqual([
+      "SELECT * FROM model_budget_reservations WHERE organization_id=? AND invocation_key=?",
+      "SELECT * FROM model_budget_tenants WHERE organization_id=? AND period_id=? FOR UPDATE",
+      "SELECT * FROM model_budget_runs WHERE organization_id=? AND run_id=? FOR UPDATE",
+      "SELECT * FROM model_budget_reservations WHERE organization_id=? AND invocation_key=? FOR UPDATE",
+    ]);
+    expect(calls[1][1]).toEqual([201, "period-2"]);
+    expect(connection.commit).toHaveBeenCalledOnce();
+  });
+  it("when SQL provisions a lifetime run without a tenant period should never reset counters or query period-scoped run rows", async () => {
+    const { connection, store } = mock();
+    const result = await store.provisionRun({
+      organizationId: 201,
+      runId: "run-1",
+      limits: limits(),
+    });
+    expect(result.held).toEqual(request().requested);
+    expect(result).not.toHaveProperty("periodId");
+    const calls = connection.execute.mock.calls as unknown as [
+      string,
+      unknown[],
+    ][];
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0]).toContain(
+      "INSERT INTO model_budget_runs (organization_id,run_id,"
+    );
+    expect(calls[0][0]).not.toContain("period_id");
+    expect(calls[0][1]).toHaveLength(14);
+    expect(calls[0][0].match(/\?/g) ?? []).toHaveLength(14);
+    expect(calls[1]).toEqual([
+      "SELECT * FROM model_budget_runs WHERE organization_id=? AND run_id=? FOR UPDATE",
+      [201, "run-1"],
+    ]);
+  });
+  it("when SQL admits a new call should persist null dispatch provenance and original period with lifetime run holds", async () => {
+    const { connection, store } = mock();
+    connection.execute.mockResolvedValueOnce([[], []]);
+    connection.execute.mockResolvedValueOnce([
+      [
+        {
+          ...tenant,
+          held_cost_micros: 0,
+          held_input_tokens: 0,
+          held_output_tokens: 0,
+          held_calls: 0,
+        },
+      ],
+      [],
+    ]);
+    connection.execute.mockResolvedValueOnce([
+      [
+        {
+          ...tenant,
+          run_id: "run-1",
+          held_cost_micros: 0,
+          held_input_tokens: 0,
+          held_output_tokens: 0,
+          held_calls: 0,
+        },
+      ],
+      [],
+    ]);
+    connection.execute.mockResolvedValueOnce([[], []]);
+    const result = await store.reserve(request());
+    expect(result).toMatchObject({
+      periodId: "period-1",
+      dispatchDigest: null,
+    });
+    const calls = connection.execute.mock.calls as unknown as [
+      string,
+      unknown[],
+    ][];
+    expect(calls[5][0]).toContain("WHERE organization_id=? AND run_id=?");
+    expect(calls[5][0]).not.toContain("period_id");
+    expect(calls[6][0]).toContain("dispatch_digest");
+    expect(calls[6][1]).toHaveLength(17);
+    expect(calls[6][0].match(/\?/g) ?? []).toHaveLength(17);
+    expect(calls[6][1][10]).toBeNull();
+  });
+  it("when SQL dispatch captures provenance should write digest and state together before commit and refuse a contradictory durable replay", async () => {
+    const { connection, store } = mock();
+    const dispatchDigest = "d".repeat(64);
+    expect(
+      (await store.dispatch({ ...key, dispatchDigest })).reservation
+        .dispatchDigest
+    ).toBe(dispatchDigest);
+    const calls = connection.execute.mock.calls as unknown as [
+      string,
+      unknown[],
+    ][];
+    expect(calls[4][0]).toContain("state=?,dispatch_digest=?");
+    expect(calls[4][1].slice(4, 6)).toEqual(["dispatched", dispatchDigest]);
+    const writes = calls.filter(([sql]) => sql.startsWith("UPDATE")).length;
+    connection.execute.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SELECT"))
+        return [
+          [
+            sql.includes("model_budget_tenants")
+              ? tenant
+              : sql.includes("model_budget_runs")
+                ? { ...tenant, run_id: "run-1" }
+                : {
+                    ...reserved,
+                    state: "dispatched",
+                    dispatch_digest: dispatchDigest,
+                  },
+          ],
+          [],
+        ];
+      return [{ affectedRows: 1 }, []];
+    });
+    expect(
+      (await store.dispatch({ ...key, dispatchDigest })).dispatchGranted
+    ).toBe(false);
+    await expect(
+      store.dispatch({ ...key, dispatchDigest: "e".repeat(64) })
+    ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
+    expect(
+      (
+        connection.execute.mock.calls as unknown as [string, unknown[]][]
+      ).filter(([sql]) => sql.startsWith("UPDATE"))
+    ).toHaveLength(writes);
+  });
+  it("when SQL decodes malformed provenance or reserved provenance should reject corrupt rows rather than normalize them", async () => {
+    for (const row of [
+      { ...reserved, dispatch_digest: "d".repeat(63) },
+      { ...reserved, dispatch_digest: "d".repeat(64) },
+      { ...reserved, state: "dispatched", dispatch_digest: undefined },
+    ]) {
+      const { connection, store } = mock();
+      connection.execute.mockResolvedValueOnce([[row], []]);
+      await expect(store.get(201, "call-1")).rejects.toMatchObject({
+        code: "INVALID_BUDGET",
+      });
+    }
+  });
   it("when dispatch commits successfully should release once and grant only after commit", async () => {
     const { connection, getConnection, store } = mock();
     let finish!: () => void;
