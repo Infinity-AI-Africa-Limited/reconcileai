@@ -3,20 +3,32 @@
  * see these stores, so inspect every mysql2 call, including the budget store's
  * local `one(sql, values)` forwarding helper. Unresolved SQL fails closed.
  */
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-const SOURCES = [
-  [
-    "execution store",
-    readFileSync(new URL("./store.ts", import.meta.url), "utf8"),
-  ],
-  [
-    "model budget store",
-    readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8"),
-  ],
-] as const;
+/** New stores join the gate automatically; tests are consumers, not SQL authority. */
+function sqlSources(root: string): [string, string][] {
+  const sources: [string, string][] = [];
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) visit(path);
+      else if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name) &&
+               !/\.(?:test|spec|d)\.[cm]?[jt]sx?$/.test(entry.name)) {
+        const source = readFileSync(path, "utf8");
+        if (nodesIn(source).nodes.some(databaseCall))
+          sources.push([relative(root, path), source]);
+      }
+    }
+  };
+  visit(root);
+  return sources.sort(([a], [b]) => a.localeCompare(b));
+}
+const SOURCES = sqlSources(fileURLToPath(new URL(".", import.meta.url)));
 
 /** Deliberate cross-tenant statements, with a reason for each exact prefix. */
 const CROSS_TENANT: Record<string, string> = {
@@ -45,10 +57,11 @@ function nodesIn(source: string): { file: ts.SourceFile; nodes: ts.Node[] } {
   return { file, nodes };
 }
 
-const databaseCall = (node: ts.Node): node is ts.CallExpression =>
-  ts.isCallExpression(node) &&
-  ts.isPropertyAccessExpression(node.expression) &&
-  ["execute", "query"].includes(node.expression.name.text);
+function databaseCall(node: ts.Node): node is ts.CallExpression {
+  return ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ["execute", "query"].includes(node.expression.name.text);
+}
 
 /** Preserve complete outer templates, even when SET contains nested backticks. */
 function sqlLiteral(
@@ -153,6 +166,10 @@ function tenantProblem(statement: string): string | null {
     : undefined;
   const shape = outer ? outer.head.text
     + outer.templateSpans.map(span => "${dynamic}" + span.literal.text).join("") : statement;
+  // Naming organization_id in the target columns/predicate does not scope a
+  // source read. INSERT SELECT and SELECT in SET/upsert/WHERE all fail closed.
+  if (/^(?:INSERT|UPDATE|DELETE)\b/i.test(statement) && /\bSELECT\b/i.test(statement))
+    return "reads through SELECT inside a write";
   if (/;|--|\/\*|\b(?:UNION|NOT|JOIN|EXISTS|HAVING)\b/i.test(shape)
     || (shape.match(/\bSELECT\b/gi)?.length ?? 0) > 1)
     return "uses unsupported compound or negated SQL";
@@ -204,7 +221,7 @@ for (const [name, source] of SOURCES) {
 
     it("should confine every statement to one tenant except those listed with a reason", () => {
       const offenders = statementsIn(source)
-        .filter(statement => !listedAs(statement))
+        .filter(statement => name !== "store.ts" || !listedAs(statement))
         .map(statement => ({ statement, problem: tenantProblem(statement) }))
         .filter(entry => entry.problem !== null);
       expect(
@@ -217,7 +234,7 @@ for (const [name, source] of SOURCES) {
 
 describe("when the tenancy check reads its cross-tenant exceptions", () => {
   it("should list only statements that still exist in the execution store", () => {
-    const statements = statementsIn(SOURCES[0][1]);
+    const statements = statementsIn(readFileSync(new URL("./store.ts", import.meta.url), "utf8"));
     const stale = Object.keys(CROSS_TENANT).filter(
       prefix => !statements.some(statement => statement.startsWith(prefix))
     );
@@ -232,7 +249,28 @@ describe("when the tenancy check reads its cross-tenant exceptions", () => {
   });
 
   it("should give the budget store no cross-tenant exceptions", () => {
-    expect(statementsIn(SOURCES[1][1]).filter(listedAs)).toEqual([]);
+    expect(statementsIn(readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8")).filter(listedAs)).toEqual([]);
+  });
+});
+
+describe("when a new execution file sends SQL", () => {
+  it("should discover and reject an unlisted nested file, not just the existing stores", () => {
+    const root = mkdtempSync(join(tmpdir(), "execution-sql-ratchet-"));
+    try {
+      mkdirSync(join(root, "next"));
+      writeFileSync(join(root, "next", "unlistedStore.ts"),
+        'connection.execute("INSERT INTO model_budget_runs (organization_id,run_id) SELECT organization_id,run_id FROM model_budget_runs WHERE run_id=?", [runId]);\n');
+      writeFileSync(join(root, "next", "unlistedStore.test.ts"),
+        'mock.execute("uninspected test fixture");\n');
+      const found = sqlSources(root);
+      expect(found.map(([name]) => name)).toEqual(["next/unlistedStore.ts"]);
+      expect(found.flatMap(([, source]) => statementsIn(source).map(tenantProblem)))
+        .toEqual(["reads through SELECT inside a write"]);
+      writeFileSync(join(root, "next", "unlistedStore.ts"), 'connection.query(sqlFromCaller);\n');
+      expect(() => sqlSources(root).flatMap(([, source]) => statementsIn(source))).toThrow("Unresolved SQL");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -273,6 +311,12 @@ describe("when the check reads a statement", () => {
     ["SELECT * FROM execution_runs WHERE organization_id=? /* OR 1=1 */", "uses unsupported compound or negated SQL"],
     ["SELECT * FROM execution_runs WHERE organization_id=? AND EXISTS (SELECT * FROM execution_runs)", "uses unsupported compound or negated SQL"],
     ["SELECT * FROM execution_runs WHERE (organization_id=?) = FALSE", "uses an unsupported WHERE predicate"],
+    ["INSERT INTO model_budget_runs (organization_id,run_id) SELECT organization_id,run_id FROM model_budget_runs WHERE run_id=?", "reads through SELECT inside a write"],
+    ["INSERT INTO model_budget_runs (organization_id,run_id) VALUES (?,?) ON DUPLICATE KEY UPDATE run_id=(SELECT run_id FROM model_budget_runs WHERE run_id=?)", "reads through SELECT inside a write"],
+    ["INSERT INTO model_budget_runs SET organization_id=?,run_id=(SELECT run_id FROM model_budget_runs)", "reads through SELECT inside a write"],
+    ["UPDATE model_budget_runs SET run_id=(SELECT run_id FROM model_budget_runs WHERE run_id=?) WHERE organization_id=? AND run_id=?", "reads through SELECT inside a write"],
+    ["DELETE FROM model_budget_runs WHERE organization_id=? AND run_id=(SELECT run_id FROM model_budget_runs)", "reads through SELECT inside a write"],
+    ['UPDATE model_budget_runs SET ${"(SELECT run_id FROM model_budget_runs)"} WHERE organization_id=? AND run_id=?', "reads through SELECT inside a write"],
   ])("should refuse %s", (statement, problem) => {
     expect(tenantProblem(statement)).toBe(problem);
   });

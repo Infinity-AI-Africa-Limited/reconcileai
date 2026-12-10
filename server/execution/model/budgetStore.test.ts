@@ -28,7 +28,7 @@ const request = (
   now: 1000,
   ...overrides,
 });
-const key = { organizationId: 201, invocationKey: "call-1" };
+const key = { organizationId: 201, invocationKey: "call-1", dispatchDigest: "d".repeat(64) };
 const settlement = {
   ...key,
   actual: { costMicros: 7, inputTokens: 6, outputTokens: 5, calls: 1 },
@@ -656,14 +656,13 @@ describe("test-only memory model budget store", () => {
       expect((await store.get(201, "call-1"))!.dispatchDigest).toBe(first);
     }
   });
-  it("when generic dispatch omits provenance should keep null and refuse later supplied digests without retroactive binding", async () => {
+  it("when dispatch omits provenance should refuse before changing a reserved hold", async () => {
     await store.reserve(request());
-    expect((await store.dispatch(key)).reservation.dispatchDigest).toBeNull();
-    await expect(
-      store.dispatch({ ...key, dispatchDigest: "d".repeat(64) })
-    ).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
-    expect((await store.dispatch(key)).dispatchGranted).toBe(false);
-    expect((await store.get(201, "call-1"))!.dispatchDigest).toBeNull();
+    await expect(store.dispatch({ organizationId: 201, invocationKey: "call-1" } as Parameters<BudgetStore["dispatch"]>[0]))
+      .rejects.toMatchObject({ code: "INVALID_BUDGET" });
+    expect(await store.get(201, "call-1")).toMatchObject({ state: "reserved", dispatchDigest: null });
+    expect((await store.getRun(201, "run-1"))!.held).toEqual(request().requested);
+    expect((await store.dispatch(key)).dispatchGranted).toBe(true);
   });
   it("when tenants share synthetic identities should remain independent and never expose neighboring rows", async () => {
     await store.reserve(request());
@@ -958,6 +957,7 @@ describe("public budget store descriptor hardening", () => {
           ? createMemoryBudgetStore()
           : createSqlBudgetStore({ getConnection } as unknown as Pool);
       for (const dispatchDigest of [
+        undefined,
         null,
         "",
         "d".repeat(63),
@@ -1187,6 +1187,32 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       store: createSqlBudgetStore({ getConnection } as unknown as Pool),
     };
   }
+  it("when the shared pool source changes should look it up lazily for both reads and writes without opening a pool", async () => {
+    const first = mock();
+    const second = mock();
+    let current = { getConnection: first.getConnection } as unknown as Pool;
+    const source = vi.fn(async () => current);
+    const store = createSqlBudgetStore(source);
+    expect(source).not.toHaveBeenCalled();
+    expect((await store.get(201, "call-1"))!.state).toBe("reserved");
+    current = { getConnection: second.getConnection } as unknown as Pool;
+    expect((await store.dispatch(key)).dispatchGranted).toBe(true);
+    expect(source).toHaveBeenCalledTimes(2);
+    expect(first.getConnection).toHaveBeenCalledOnce();
+    expect(second.getConnection).toHaveBeenCalledOnce();
+    expect(first.connection.beginTransaction).not.toHaveBeenCalled();
+    expect(second.connection.beginTransaction).toHaveBeenCalledOnce();
+    expect(second.connection.commit).toHaveBeenCalledOnce();
+  });
+  it("when shared pool lookup fails should sanitize once and validate malformed dispatch before lookup", async () => {
+    const source = vi.fn(async (): Promise<Pool> => { throw new Error("private source payload"); });
+    const store = createSqlBudgetStore(source);
+    await expect(store.dispatch({ organizationId: 201, invocationKey: "call-1" } as Parameters<BudgetStore["dispatch"]>[0]))
+      .rejects.toMatchObject({ code: "INVALID_BUDGET" });
+    expect(source).not.toHaveBeenCalled();
+    await expect(store.get(201, "call-1")).rejects.toMatchObject({ code: "STORE_UNAVAILABLE", message: "STORE_UNAVAILABLE" });
+    expect(source).toHaveBeenCalledOnce();
+  });
   it.each(["dispatch", "markUnknown", "release", "settle", "reserve"] as const)(
     "when SQL %s locates an original-period reservation should lock tenant then lifetime run then reservation after a plain locator",
     async operation => {
@@ -1413,6 +1439,7 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       { ...reserved, dispatch_digest: "d".repeat(63) },
       { ...reserved, dispatch_digest: "d".repeat(64) },
       { ...reserved, state: "dispatched", dispatch_digest: undefined },
+      ...["dispatched", "unknown", "settled"].map(state => ({ ...reserved, state, dispatch_digest: null })),
     ]) {
       const { connection, store } = mock();
       connection.execute.mockResolvedValueOnce([[row], []]);

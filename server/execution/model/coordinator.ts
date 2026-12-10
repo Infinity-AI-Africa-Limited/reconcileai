@@ -160,8 +160,9 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     try {
       const current = await observe(input, stop);
       if (stop.code() || !checkCurrent(input, current).ok) {
-        // A stale/failed observation is NOT authority to destroy another owner's recoverable hold.
-        // Key-only store.release cannot atomically fence ownership, so no automatic release occurs.
+        // A stale/failed observation is not an authoritative core closure.
+        // attemptClosure may release only after finishedAt is durable; never
+        // infer closure from a timed-out authority read.
         throw new ModelCoordinatorError("NOT_CURRENT");
       }
       const dispatchDigest = canonicalDigest(input);
@@ -195,7 +196,8 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
   /** Explicit single-hold recovery: no admission, scan, age release, route, or sweeper registration.
    * Only an authoritative matching current observation can attempt the store's reserved->dispatched CAS.
    * Dispatched/unknown/settled holds are replayed, never redispatched or released.
-   * A changed semantic revision requires a new invocation or a separately ownership-fenced release API.
+   * This retries the same attempt's checkpoint, not a core takeover. A new attempt
+   * has its own invocation key; attemptClosure reconciles the old closed hold.
    */
   async function recoverReserved(value: ModelInput, source: InvestigationBudget, signal?: AbortSignal): Promise<InvestigationResult> {
     return begin(value, source, signal, true);

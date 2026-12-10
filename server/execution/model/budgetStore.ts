@@ -1,4 +1,5 @@
-import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { ExecutionPoolSource } from "../store";
 import {
   BUDGET_DIMENSIONS,
   BudgetError,
@@ -233,16 +234,13 @@ function makeStore(backend: Backend): BudgetStore {
         "dispatchDigest",
       ]);
       validateBudgetKey(key);
-      if (key.dispatchDigest !== undefined) budgetDigest(key.dispatchDigest);
+      budgetDigest(key.dispatchDigest);
       return backend.transaction(async access => {
         const { reservation } = await lockedReservation(access, key);
         if (reservation.state !== "reserved") {
           if (reservation.state === "released")
             throw new BudgetError("INVALID_STATE");
-          if (
-            key.dispatchDigest !== undefined &&
-            key.dispatchDigest !== reservation.dispatchDigest
-          )
+          if (key.dispatchDigest !== reservation.dispatchDigest)
             throw new BudgetError("REQUEST_CONFLICT");
           return {
             reservation: budgetClone(reservation),
@@ -250,7 +248,7 @@ function makeStore(backend: Backend): BudgetStore {
           };
         }
         reservation.state = "dispatched";
-        reservation.dispatchDigest = key.dispatchDigest ?? null;
+        reservation.dispatchDigest = key.dispatchDigest;
         await access.saveReservation(reservation);
         // Returned only after backend.transaction has committed, never while locks are held.
         return { reservation: budgetClone(reservation), dispatchGranted: true };
@@ -421,6 +419,8 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
   if (dispatchDigest !== null) budgetDigest(dispatchDigest);
   if ((state === "reserved" || state === "released") && dispatchDigest !== null)
     throw new BudgetError("INVALID_BUDGET");
+  if (state !== "reserved" && state !== "released" && dispatchDigest === null)
+    throw new BudgetError("INVALID_BUDGET");
   const requested = decodeVector(row, "requested");
   validateBudgetVector(requested, true);
   const actual = row.actual_calls === null ? null : decodeVector(row, "actual");
@@ -577,7 +577,7 @@ function sanitized(error: unknown): BudgetError {
     : new BudgetError("STORE_UNAVAILABLE");
 }
 /** No environment/config defaults, client construction, retries, bootstrap or external provider I/O. */
-export function createSqlBudgetStore(pool: Pool): BudgetStore {
+export function createSqlBudgetStore(source: ExecutionPoolSource): BudgetStore {
   async function withConnection<T>(
     operation: (access: Access) => Promise<T>,
     transaction: boolean
@@ -586,6 +586,7 @@ export function createSqlBudgetStore(pool: Pool): BudgetStore {
     let commitAttempted = false;
     let discard = false;
     try {
+      const pool = typeof source === "function" ? await source() : source;
       connection = await pool.getConnection();
       if (transaction) await connection.beginTransaction();
       const result = await operation(sqlAccess(connection));

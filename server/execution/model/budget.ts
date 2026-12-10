@@ -42,10 +42,11 @@ export interface BudgetReservation {
   /** Immutable original tenant admission period, including cross-period replay. */
   periodId: string;
   runId: string;
+  /** The authoritative core attempt's invocationKey; never reused by a retry. */
   invocationKey: string;
   /** Caller binds all immutable input/model/price identities into this digest. */
   requestDigest: string;
-  /** First dispatch's full-input identity; null for generic callers that omit it. */
+  /** First dispatch's full-input identity; null only before dispatch or after release. */
   dispatchDigest: string | null;
   requested: BudgetVector;
   state: ReservationState;
@@ -82,7 +83,7 @@ export interface ReservationKey {
 }
 export interface DispatchBudget extends ReservationKey {
   /** Captured atomically with reserved -> dispatched and never overwritten. */
-  dispatchDigest?: string;
+  dispatchDigest: string;
 }
 export interface SettleBudget extends ReservationKey {
   actual: BudgetVector;

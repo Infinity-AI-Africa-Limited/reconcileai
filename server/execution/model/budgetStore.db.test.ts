@@ -12,6 +12,12 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { createAppPool } from "../../dbSession";
 import { classifyDatabaseTarget } from "../../dbTarget";
 import { createSqlBudgetStore } from "./budgetStore";
+import { createSqlExecutionStore } from "../store";
+import { executeActivity } from "../activities";
+import { admitRun, applyCommand, blockRun, claimRun, completeAttempt, dispatchAttempt,
+  failAttempt, prepareAttempt, recoverExpiredRun } from "../core";
+import type { ExecutionRun } from "../../../shared/durableExecution";
+import { createAttemptBudgetReconciler } from "./attemptClosure";
 import {
   zeroBudget,
   type BudgetStore,
@@ -51,7 +57,7 @@ const request = (
   now: 1000,
   ...overrides,
 });
-const key = { organizationId: 201, invocationKey: "call-1" };
+const key = { organizationId: 201, invocationKey: "call-1", dispatchDigest: "d".repeat(64) };
 const settlement = {
   ...key,
   actual: { costMicros: 7, inputTokens: 6, outputTokens: 5, calls: 1 },
@@ -198,7 +204,8 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
           ),
           "utf8"
         )
-      )
+      ) + "\n" + await readFile(new URL("../../../docs/execution/SCHEMA_REVIEW.sql", import.meta.url), "utf8");
+      const statements = ddl
         .split("\n")
         .filter(line => !line.trimStart().startsWith("--"))
         .join("\n")
@@ -206,7 +213,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         .map(statement => statement.trim())
         .filter(Boolean);
       for (let pass = 0; pass < 2; pass++)
-        for (const statement of ddl) await admin.query(statement);
+        for (const statement of statements) await admin.query(statement);
       pool = fixturePool(true);
       peerPool = fixturePool(true);
       store = createSqlBudgetStore(pool);
@@ -217,6 +224,8 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         "model_budget_reservations",
         "model_budget_runs",
         "model_budget_tenants",
+        "execution_outbox", "execution_events", "execution_evidence",
+        "execution_attempts", "execution_steps", "execution_runs",
       ])
         await admin!.query(`DELETE FROM ${table}`);
       await store.provisionTenant({
@@ -256,6 +265,210 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
       }
     });
     const competingStore = (index: number) => (index % 2 === 0 ? store : peer);
+
+    const closureHold = { costMicros: 10, inputTokens: 10, outputTokens: 10, calls: 1 };
+    const coreWorker = (run: ExecutionRun) => ({ workerId: run.leaseOwner!, fence: run.fence,
+      attemptId: run.attempts.at(-1)!.id, now: run.updatedAt + 1 });
+    const coreCommand = (run: ExecutionRun, command: "pause" | "cancel", now = run.updatedAt + 1) =>
+      applyCommand(run, { command, requestKey: command, actorId: 3,
+        expectedRevision: run.revision, expectedSnapshotDigest: run.snapshotDigest, now });
+    async function coreReservation(dispatched = true) {
+      const executions = createSqlExecutionStore(async () => pool!);
+      let run = await executions.create(admitRun({ id: "core-closure-run", organizationId: 201,
+        requestKey: "core-admission", actorId: 3, now: 1000, deadlineAt: 100000,
+        snapshot: { schemaVersion: 1, kind: "completed_job", organizationId: 201, jobId: 7,
+          sourceRevision: "rev-1", engineVersion: "synthetic/v1", currency: "NGN",
+          sourceCount: 10, targetCount: 9, matchedCount: 8, exceptionCount: 2, exceptionIds: [41, 42] },
+      }));
+      const change = async (mutate: (run: ExecutionRun) => ExecutionRun) => {
+        run = await executions.transact(201, run.id, mutate);
+        return run;
+      };
+      await change(current => claimRun(current, { workerId: "worker-1", leaseMs: 1000,
+        now: current.updatedAt + 1, expectedVersion: current.revision }));
+      await change(current => prepareAttempt(current, { workerId: current.leaseOwner!, fence: current.fence,
+        now: current.updatedAt + 1, attemptId: "attempt-1" }));
+      if (dispatched) await change(current => dispatchAttempt(current, coreWorker(current)));
+      await store.provisionTenant({ organizationId: 201, periodId: "core-period", startsAt: 1000,
+        endsAt: 10000, limits: closureHold });
+      await store.provisionRun({ organizationId: 201, runId: run.id, limits: closureHold });
+      const reserve = (current: ExecutionRun) => store.reserve({ organizationId: 201,
+        periodId: "core-period", runId: current.id, invocationKey: current.attempts.at(-1)!.invocationKey,
+        requestDigest: "a".repeat(64), requested: closureHold, now: current.updatedAt });
+      await reserve(run);
+      return { executions, change, reserve, run: () => run,
+        key: { organizationId: 201, invocationKey: run.attempts[0].invocationKey, dispatchDigest: "d".repeat(64) },
+        reconcile: createAttemptBudgetReconciler(executions, store) };
+    }
+
+    it.each([false, true])("when actual core dispatched=%s recovers and prepares a new attempt should release the old SQL hold and admit the new key", async dispatched => {
+      const f = await coreReservation(dispatched);
+      const old = f.run();
+      await f.change(run => recoverExpiredRun(run, { now: run.leaseUntil! }));
+      await f.change(run => claimRun(run, { workerId: "worker-2", now: run.updatedAt + 1,
+        leaseMs: 1000, expectedVersion: run.revision }));
+      const next = await f.change(run => prepareAttempt(run, { workerId: run.leaseOwner!, fence: run.fence,
+        attemptId: "attempt-2", now: run.updatedAt + 1 }));
+      expect(next.revision).toBe(old.revision + 3);
+      expect(next.fence).toBe(old.fence + 2);
+      expect(next.attempts[0].finishedAt).not.toBeNull();
+      expect(next.attempts[1].invocationKey).not.toBe(f.key.invocationKey);
+      await expect(f.reserve(next)).rejects.toMatchObject({ code: "BUDGET_EXCEEDED" });
+      // Simulate process loss between the core commit and release: all following
+      // work reconstructs both stores from the durable SQL rows, not old objects.
+      const resumed = createAttemptBudgetReconciler(createSqlExecutionStore(async () => peerPool!), peer);
+      expect((await resumed(201, next.id)).released).toBe(1);
+      await f.reserve(next);
+      expect((await resumed(201, next.id)).released).toBe(0);
+      expect((await peer.get(201, f.key.invocationKey))!.state).toBe("released");
+      expect((await peer.get(201, next.attempts[1].invocationKey))!.state).toBe("reserved");
+      expect((await peer.getRun(201, next.id))!.held).toEqual(closureHold);
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(closureHold);
+      const dispatchedNext = await f.change(run => dispatchAttempt(run, coreWorker(run)));
+      const newKey = { organizationId: 201, invocationKey: dispatchedNext.attempts[1].invocationKey,
+        dispatchDigest: "e".repeat(64) };
+      expect((await peer.dispatch(newKey)).dispatchGranted).toBe(true);
+      await peer.settle({ ...newKey, actual: closureHold, receiptDigest: "b".repeat(64) });
+      expect((await peer.getRun(201, next.id))!.held).toEqual(zeroBudget());
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(zeroBudget());
+      expect((await peer.getRun(201, next.id))!.consumed).toEqual(closureHold);
+    });
+
+    const closures: [string, boolean, (run: ExecutionRun) => ExecutionRun][] = [
+      ["complete", true, run => completeAttempt(run, { ...coreWorker(run), output: executeActivity(run.snapshot, run.attempts[0].stepKey) })],
+      ["fail prepared", false, run => failAttempt(run, { ...coreWorker(run), errorCode: "ACTIVITY_FAILED" })],
+      ["fail dispatched", true, run => failAttempt(run, { ...coreWorker(run), errorCode: "ACTIVITY_FAILED" })],
+      ["recover prepared", false, run => recoverExpiredRun(run, { now: run.leaseUntil! })],
+      ["recover dispatched", true, run => recoverExpiredRun(run, { now: run.leaseUntil! })],
+      ["block prepared", false, run => blockRun(run, { now: run.updatedAt + 1, reasonCode: "ACCESS_REVOKED" })],
+      ["block dispatched", true, run => blockRun(run, { now: run.updatedAt + 1, reasonCode: "CAPACITY_EXCEEDED" })],
+      ["pause prepared while leased", false, run => coreCommand(run, "pause")],
+      ["pause dispatched after lease", true, run => coreCommand(run, "pause", run.leaseUntil!)],
+      ["cancel prepared", false, run => coreCommand(run, "cancel")],
+      ["cancel dispatched", true, run => coreCommand(run, "cancel")],
+    ];
+    it.each(closures)("when actual core %s commits should release a reserved SQL hold exactly once", async (_name, dispatched, close) => {
+      const f = await coreReservation(dispatched);
+      const closed = await f.change(close);
+      expect(closed.attempts[0].finishedAt).not.toBeNull();
+      expect((await f.reconcile(201, closed.id)).released).toBe(1);
+      expect((await f.reconcile(201, closed.id)).released).toBe(0);
+      expect((await peer.getRun(201, closed.id))!.held).toEqual(zeroBudget());
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(zeroBudget());
+      expect(await createSqlExecutionStore(peerPool!).get(201, closed.id)).toEqual(closed);
+    });
+
+    it("when release SQL fails after the authoritative core commit should roll back the hold and retry durable closure on another connection", async () => {
+      const f = await coreReservation();
+      const closed = await f.change(run => recoverExpiredRun(run, { now: run.leaseUntil! }));
+      await admin!.query("CREATE TRIGGER synthetic_budget_reject_update BEFORE UPDATE ON model_budget_reservations FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='synthetic release failure'");
+      await expect(f.reconcile(201, closed.id)).rejects.toMatchObject({ code: "STORE_UNAVAILABLE" });
+      expect((await peer.get(201, f.key.invocationKey))!.state).toBe("reserved");
+      expect((await peer.getRun(201, closed.id))!.held).toEqual(closureHold);
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(closureHold);
+      await admin!.query("DROP TRIGGER synthetic_budget_reject_update");
+      const recovered = createAttemptBudgetReconciler(createSqlExecutionStore(peerPool!), peer);
+      expect((await recovered(201, closed.id)).released).toBe(1);
+      expect((await recovered(201, closed.id)).released).toBe(0);
+      expect(await createSqlExecutionStore(peerPool!).get(201, closed.id)).toEqual(closed);
+      expect((await peer.getRun(201, closed.id))!.held).toEqual(zeroBudget());
+    });
+
+    it("when release commits but acknowledgement is lost should rediscover closure and preserve zero counters on retry", async () => {
+      const f = await coreReservation();
+      const closed = await f.change(run => coreCommand(run, "cancel"));
+      const ambiguousPool = new Proxy(pool!, {
+        get(target, field) {
+          if (field === "getConnection") return async () => {
+            const connection = await target.getConnection();
+            return new Proxy(connection, {
+              get(session, method) {
+                if (method === "commit") return async () => {
+                  await session.commit();
+                  throw new Error("synthetic lost commit acknowledgement");
+                };
+                const value = Reflect.get(session, method);
+                return typeof value === "function" ? value.bind(session) : value;
+              },
+            });
+          };
+          const value = Reflect.get(target, field);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const uncertain = createAttemptBudgetReconciler(f.executions, createSqlBudgetStore(ambiguousPool));
+      await expect(uncertain(201, closed.id)).rejects.toMatchObject({ code: "STORE_UNAVAILABLE" });
+      expect((await peer.get(201, f.key.invocationKey))!.state).toBe("released");
+      expect((await f.reconcile(201, closed.id)).released).toBe(0);
+      expect((await peer.getRun(201, closed.id))!.held).toEqual(zeroBudget());
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(zeroBudget());
+    });
+
+    it.each(["dispatched", "unknown"] as const)("when a model hold is %s should retain its SQL counters after core cancellation", async state => {
+      const f = await coreReservation();
+      await store.dispatch(f.key);
+      if (state === "unknown") await peer.markUnknown(f.key);
+      const closed = await f.change(run => coreCommand(run, "cancel"));
+      expect(await f.reconcile(201, closed.id)).toEqual({ closedAttempts: 1, released: 0, retained: 1 });
+      expect((await peer.get(201, f.key.invocationKey))!.state).toBe(state);
+      expect((await peer.getRun(201, closed.id))!.held).toEqual(closureHold);
+      expect((await peer.getTenant(201, "core-period"))!.held).toEqual(closureHold);
+    });
+
+    it.each(["release", "dispatch"] as const)("when %s gets the SQL locks first should have one winner against the other operation after core closure", async winner => {
+      const f = await coreReservation();
+      const closed = await f.change(run => coreCommand(run, "cancel"));
+      const winnerReady = gate();
+      const commitWinner = gate();
+      const loserAtLock = gate();
+      const winnerStore = createSqlBudgetStore(gatedPool(pool!, {
+        async beforeCommit() { winnerReady.open(); await bounded(commitWinner.promise, "winner commit"); },
+      }));
+      const loserStore = createSqlBudgetStore(gatedPool(peerPool!, {
+        beforeExecute(sql) {
+          if (sql.startsWith("SELECT * FROM model_budget_tenants") && sql.endsWith("FOR UPDATE")) loserAtLock.open();
+        },
+      }));
+      const reconcileWinner = createAttemptBudgetReconciler(f.executions, winnerStore);
+      const reconcileLoser = createAttemptBudgetReconciler(f.executions, loserStore);
+      let loserFinished = false;
+      let providerCalls = 0;
+      const dispatch = async (budgetStore: BudgetStore) => {
+        const result = await budgetStore.dispatch(f.key);
+        if (result.dispatchGranted) providerCalls++;
+        return result;
+      };
+      const pending: Promise<unknown>[] = [];
+      try {
+        const first: Promise<unknown> = winner === "release" ? reconcileWinner(201, closed.id) : dispatch(winnerStore);
+        pending.push(first);
+        void first.catch(() => undefined);
+        await bounded(winnerReady.promise, "winner holds row locks before commit");
+        const second = (winner === "release" ? dispatch(loserStore) : reconcileLoser(201, closed.id))
+          .then(value => { loserFinished = true; return { value }; }, error => { loserFinished = true; return { error }; });
+        pending.push(second);
+        await bounded(loserAtLock.promise, "loser reaches ordered tenant lock");
+        expect(loserFinished).toBe(false);
+        commitWinner.open();
+        await bounded(first, "winner durable commit");
+        const outcome = await bounded(second, "loser sees current reservation");
+        if (winner === "release") {
+          expect(outcome).toMatchObject({ error: { code: "INVALID_STATE" } });
+          expect(providerCalls).toBe(0);
+          expect((await peer.getRun(201, closed.id))!.held).toEqual(zeroBudget());
+          expect((await peer.getTenant(201, "core-period"))!.held).toEqual(zeroBudget());
+        } else {
+          expect(outcome).toMatchObject({ value: { released: 0, retained: 1 } });
+          expect(providerCalls).toBe(1);
+          expect((await peer.getRun(201, closed.id))!.held).toEqual(closureHold);
+          expect((await peer.getTenant(201, "core-period"))!.held).toEqual(closureHold);
+        }
+        expect((await peer.get(201, f.key.invocationKey))!.state).toBe(winner === "release" ? "released" : "dispatched");
+      } finally {
+        commitWinner.open();
+        await Promise.allSettled(pending);
+      }
+    });
 
     it("when the SQL candidate is applied twice should retain period-independent runs and nullable reservation dispatch digests", async () => {
       const [runColumns] = await admin!.query<RowDataPacket[]>(
@@ -559,7 +772,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         expect(reads).toBe(0);
         expect(await candidate.get(201, invocationKey)).toBeNull();
         await expect(
-          candidate.dispatch({ organizationId: 201, invocationKey })
+          candidate.dispatch({ organizationId: 201, invocationKey, dispatchDigest: "d".repeat(64) })
         ).rejects.toMatchObject({ code: "RESERVATION_NOT_FOUND" });
         expect((await candidate.getTenant(201, periodId))!.held).toEqual(
           zeroBudget()
@@ -608,7 +821,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         expect(admitted.requested).toEqual(request().requested);
         expect(admitted.requested.calls).toBe(1);
         expect(
-          (await candidate.dispatch(proxy({ ...localKey }))).dispatchGranted
+          (await candidate.dispatch(proxy({ ...localKey, dispatchDigest: "d".repeat(64) }))).dispatchGranted
         ).toBe(true);
         expect(
           (await candidate.markUnknown(proxy({ ...localKey }))).state
@@ -686,7 +899,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         admission.requested.calls = 0;
         expect((await reserve).requested).toEqual(request().requested);
         const localKey = { organizationId, invocationKey: "call-1" };
-        const dispatchKey = { ...localKey };
+        const dispatchKey = { ...localKey, dispatchDigest: "d".repeat(64) };
         const dispatch = candidate.dispatch(dispatchKey);
         dispatchKey.organizationId = 999;
         dispatchKey.invocationKey = "changed";
