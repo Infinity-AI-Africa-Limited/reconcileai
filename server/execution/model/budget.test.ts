@@ -3,6 +3,7 @@ import {
   BudgetError,
   addBudget,
   assertBudgetCapacity,
+  assertSameReservation,
   budgetInputSnapshot,
   normalizedBudgetReceipt,
   settleBudgetReservation,
@@ -23,6 +24,7 @@ const reservation = (): BudgetReservation => ({
   runId: "run-1",
   invocationKey: "call-1",
   requestDigest: "a".repeat(64),
+  dispatchDigest: null,
   requested: vector(),
   state: "dispatched",
   actual: null,
@@ -30,6 +32,30 @@ const reservation = (): BudgetReservation => ({
   receipt: null,
 });
 describe("model budget arithmetic and bounded receipts", () => {
+  it("when a logical reservation is replayed in another period should ignore only period and time while preserving immutable request identity", () => {
+    const existing = reservation();
+    const replay = {
+      organizationId: existing.organizationId,
+      periodId: "period-2",
+      runId: existing.runId,
+      invocationKey: existing.invocationKey,
+      requestDigest: existing.requestDigest,
+      requested: existing.requested,
+      now: 5000,
+    };
+    expect(() => assertSameReservation(existing, replay)).not.toThrow();
+    for (const change of [
+      { organizationId: 202 },
+      { runId: "run-2" },
+      { invocationKey: "call-2" },
+      { requestDigest: "b".repeat(64) },
+      { requested: vector(11) },
+    ])
+      expect(() =>
+        assertSameReservation(existing, { ...replay, ...change })
+      ).toThrowError("REQUEST_CONFLICT");
+    expect(existing.periodId).toBe("period-1");
+  });
   it("when each vector dimension is malformed should reject unsafe fractional negative or extra counters", () => {
     for (const dimension of [
       "costMicros",
@@ -119,6 +145,28 @@ describe("model budget arithmetic and bounded receipts", () => {
     expect(() =>
       settleBudgetReservation({ ...reservation(), state: "reserved" }, input)
     ).toThrowError("INVALID_STATE");
+  });
+  it("when delayed settlement finalizes a dispatched reservation should retain original period and dispatch provenance on every replay", () => {
+    const dispatchDigest = "d".repeat(64);
+    const original = {
+      ...reservation(),
+      dispatchDigest,
+      state: "unknown" as const,
+    };
+    const input = {
+      organizationId: 201,
+      invocationKey: "call-1",
+      actual: vector(7),
+      receiptDigest: "b".repeat(64),
+    };
+    const settled = settleBudgetReservation(original, input);
+    expect(settled).toMatchObject({
+      state: "settled",
+      periodId: "period-1",
+      dispatchDigest,
+    });
+    expect(settleBudgetReservation(settled, input)).toEqual(settled);
+    expect(original.state).toBe("unknown");
   });
   it("when a receipt is non-plain cyclic deep excessive or has accessors should reject without reading an accessor", () => {
     const cyclic: Record<string, unknown> = {};

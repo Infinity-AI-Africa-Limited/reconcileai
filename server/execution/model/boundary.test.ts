@@ -31,7 +31,7 @@ describe("model component activation boundary", () => {
     const activities = readFileSync(resolve(root, "server/execution/activities.ts"), "utf8");
     const core = readFileSync(resolve(root, "server/execution/core.ts"), "utf8");
     expect(shared).toContain('"completed-job-review/v1"');
-    expect(shared).toContain('["verify_snapshot", "validate_results", "prepare_review_pack"]');
+    expect(shared).toContain('["verify_snapshot", "record_results", "prepare_review_pack"]');
     expect(activities).not.toMatch(/model\/|diagnose_exception|draft_investigation|invokeLLM/);
     expect(core).toContain("canonicalDigest(executeActivity(run.snapshot, attempt.stepKey))");
   });

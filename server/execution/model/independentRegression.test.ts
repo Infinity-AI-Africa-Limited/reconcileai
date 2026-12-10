@@ -3,6 +3,7 @@ import { canonicalDigest } from "../activities";
 import { createMemoryBudgetStore, createSqlBudgetStore } from "./budgetStore";
 import { createModelCoordinator } from "./coordinator";
 import { MODEL_CONTRACT_VERSION, type CurrentModelContext, type ModelInput, type ModelOutput, type ModelProvider, type ProviderReceipt } from "./contracts";
+import { modelRequestDigest } from "./validator";
 import type { ReserveBudget } from "./budget";
 import type { Pool } from "mysql2/promise";
 
@@ -33,14 +34,14 @@ function deferred<T>() {
 async function setup(provider: ModelProvider, context: (i: ModelInput) => Promise<CurrentModelContext> = async i => current(i), timeoutMs = 1000) {
   const store = createMemoryBudgetStore();
   await store.provisionTenant({ organizationId: 201, periodId: budget.periodId, startsAt: 0, endsAt: 200000, limits });
-  await store.provisionRun({ organizationId: 201, periodId: budget.periodId, runId: "run-1", limits });
+  await store.provisionRun({ organizationId: 201, runId: "run-1", limits });
   const coordinator = createModelCoordinator({ enabled: true, store, provider, current: context, now: () => 1000, timeoutMs });
   return { store, coordinator };
 }
 async function dispatch(store: ReturnType<typeof createMemoryBudgetStore>) {
   const i = input();
-  await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: "run-1", invocationKey: "invoke-1", requestDigest: canonicalDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
-  await store.dispatch({ organizationId: 201, invocationKey: "invoke-1" });
+  await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: "run-1", invocationKey: "invoke-1", requestDigest: modelRequestDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
+  await store.dispatch({ organizationId: 201, invocationKey: "invoke-1", dispatchDigest: canonicalDigest(i) });
 }
 
 describe("independent read-only review regressions", () => {
@@ -48,7 +49,7 @@ describe("independent read-only review regressions", () => {
     const store = createMemoryBudgetStore();
     const zero = { costMicros: 0, inputTokens: 0, outputTokens: 0, calls: 0 };
     await store.provisionTenant({ organizationId: 201, periodId: "period-1", startsAt: 0, endsAt: 2000, limits: zero });
-    await store.provisionRun({ organizationId: 201, periodId: "period-1", runId: "run-1", limits: zero });
+    await store.provisionRun({ organizationId: 201, runId: "run-1", limits: zero });
     const base: ReserveBudget = { organizationId: 201, periodId: "period-1", runId: "run-1", invocationKey: "call-1", requestDigest: "a".repeat(64), requested: { ...zero, calls: 1 }, now: 1000 };
     let reads = 0;
     const proxy = new Proxy(base, { get(target, key, receiver) { if (key === "requested") return ++reads === 1 ? target.requested : zero; return Reflect.get(target, key, receiver); } });

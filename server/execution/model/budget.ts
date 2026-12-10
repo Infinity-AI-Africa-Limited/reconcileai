@@ -31,19 +31,22 @@ export interface TenantBudget {
 }
 export interface RunBudget {
   organizationId: number;
-  periodId: string;
   runId: string;
+  /** Limits, holds and consumption span every tenant period for this run. */
   limits: BudgetVector;
   held: BudgetVector;
   consumed: BudgetVector;
 }
 export interface BudgetReservation {
   organizationId: number;
+  /** Immutable original tenant admission period, including cross-period replay. */
   periodId: string;
   runId: string;
   invocationKey: string;
   /** Caller binds all immutable input/model/price identities into this digest. */
   requestDigest: string;
+  /** First dispatch's full-input identity; null for generic callers that omit it. */
+  dispatchDigest: string | null;
   requested: BudgetVector;
   state: ReservationState;
   actual: BudgetVector | null;
@@ -60,12 +63,12 @@ export interface ProvisionTenant {
 }
 export interface ProvisionRun {
   organizationId: number;
-  periodId: string;
   runId: string;
   limits: BudgetVector;
 }
 export interface ReserveBudget {
   organizationId: number;
+  /** Current tenant period for new calls; existing identities retain their own period. */
   periodId: string;
   runId: string;
   invocationKey: string;
@@ -76,6 +79,10 @@ export interface ReserveBudget {
 export interface ReservationKey {
   organizationId: number;
   invocationKey: string;
+}
+export interface DispatchBudget extends ReservationKey {
+  /** Captured atomically with reserved -> dispatched and never overwritten. */
+  dispatchDigest?: string;
 }
 export interface SettleBudget extends ReservationKey {
   actual: BudgetVector;
@@ -88,7 +95,7 @@ export interface BudgetStore {
   provisionRun(input: ProvisionRun): Promise<RunBudget>;
   reserve(input: ReserveBudget): Promise<BudgetReservation>;
   dispatch(
-    key: ReservationKey
+    key: DispatchBudget
   ): Promise<{ reservation: BudgetReservation; dispatchGranted: boolean }>;
   markUnknown(key: ReservationKey): Promise<BudgetReservation>;
   release(key: ReservationKey): Promise<BudgetReservation>;
@@ -288,7 +295,6 @@ export function validateProvisionRun(input: ProvisionRun): void {
     organizationId: input.organizationId,
     invocationKey: input.runId,
   });
-  budgetIdentifier(input.periodId);
   validateBudgetVector(input.limits);
 }
 export function validateReserveBudget(input: ReserveBudget): void {
@@ -368,8 +374,8 @@ export function assertSameReservation(
 ): void {
   if (
     existing.organizationId !== input.organizationId ||
-    existing.periodId !== input.periodId ||
     existing.runId !== input.runId ||
+    existing.invocationKey !== input.invocationKey ||
     existing.requestDigest !== input.requestDigest ||
     !sameBudget(existing.requested, input.requested)
   )
