@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { checkRecoveryEvidence, checkRuntimeEvidence, type ShopifyGateCandidate } from "../tools/shopifyGateEvidence";
 
 function readScreenedJson(path: string): unknown {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 128_000) throw new Error("unsafe_input");
