@@ -73,6 +73,7 @@ export type ShopifyPrivacyFailureCode =
   | "merchant_admin_unavailable"
   | "request_state_unavailable"
   | "selector_integrity_failed"
+  | "selector_coverage_manual_review"
   | "worker_failed";
 
 export interface PrivacyArtifactOrderEvidence {
@@ -918,6 +919,12 @@ export async function handleShopifyPrivacyJob(
     }
     if (new Set(gids).size !== gids.length) {
       await setNonTerminalState(db, job, "manual_review", "selector_integrity_failed");
+      return;
+    }
+    // No customer/email-to-order index exists in this source. An empty exact
+    // order list is unknown coverage, not proof that this customer has no data.
+    if (gids.length === 0) {
+      await setNonTerminalState(db, job, "manual_review", "selector_coverage_manual_review");
       return;
     }
 

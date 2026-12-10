@@ -46,6 +46,7 @@ describe("when the privacy requests are counted", () => {
       "received", "processing", "failed_retryable", "awaiting_delivery",
       // Received before this, encoded by the column (UTC), not by the process's timezone.
       "2026-10-02 12:00:00.000",
+      "received", "processing", "failed_retryable", "awaiting_delivery", "shop/redact",
     ]);
   });
 
@@ -87,7 +88,11 @@ describe("when the owner's message is written", () => {
     expect(message?.title).toBe("Shopify privacy requests OVERDUE: 1 past Shopify's 30-day deadline");
     expect(message?.requests).toBe(5);
     expect(message?.content).toContain("- customers/redact · failed_terminal: 2 request(s); oldest received 2026-08-26, OVERDUE since 2026-09-25");
-    expect(message?.content).toContain("- shop/redact · manual_review: 3 request(s); oldest received 2026-09-30, due by 2026-10-30 (25 days left)");
+    expect(message?.content).toContain("- shop/redact · manual_review: 3 request(s); oldest received 2026-09-30; original uninstall deadline UNKNOWN");
+    expect(message?.content).not.toContain("due by 2026-10-30");
+    expect(message?.content).toContain("no timeliness PASS");
+    expect(message?.content).toContain("30 days of uninstall");
+    expect(message?.content).toContain("48-hour webhook delay or retry does not extend");
     expect(message?.content).toContain("Shop redaction completes through a guarded durable worker; jobs that cannot pass its safety checks need manual review.");
   });
 
