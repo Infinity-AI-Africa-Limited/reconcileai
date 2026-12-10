@@ -18,6 +18,7 @@
   },
   "include": [],
   "files": [
+    ".github/scripts/checkBuiltPages.test.ts",
     ".github/scripts/startTestMysql.test.ts",
     "scripts/bootstrapAdminGuard.test.ts",
     "scripts/closeDuplicateRetailExceptions.test.ts",
