@@ -2183,7 +2183,7 @@ Before merging any `manus/*` branch, verify:
 |---|---|
 | **TypeScript** | Run `npx tsc --noEmit` — must be 0 errors |
 | **Tests** | Run `pnpm test` — all must pass |
-| **No Manus-specific code** | Remove any `BUILT_IN_FORGE_*` references, Manus OAuth calls, or sandbox-only hacks |
+| **No Manus-specific code** | Remove any `BUILT_IN_FORGE_*` references, Manus OAuth calls, or sandbox-only hacks. Manus's editor tooling (`vite-plugin-manus-runtime`, `@builder.io/vite-plugin-jsx-loc`, anything under `client/public/__manus__`) runs on the dev server only (`apply: "serve"` in `vite.config.ts`). CI's built-pages check (`.github/scripts/check-built-pages.mjs`) fails a build that carries it |
 | **Demo/POC code isolation** | POC pages (`/salad-africa-poc`, `/lapo-poc`, `/woodcore-poc`) are intentionally public and demo-only — do not add auth gates unless instructed |
 | **LLM calls** | Confirm all `invokeLLM()` calls will work with `DIRECT_LLM_API_KEY` (Anthropic) in production |
 | **Database migrations** | If new tables/columns were added, confirm migration files exist in `drizzle/`. Generate them with `drizzle-kit generate` **against a dev database** — never `pnpm db:push` while `DATABASE_URL` points at production (see §12) |

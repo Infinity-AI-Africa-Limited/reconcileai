@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.tests.json",
+  "include": ["tools/shopifyGateEvidence.ts", "tools/shopifyGateEvidence.test.ts", "scripts/check-shopify-gate-evidence.ts", "scripts/check-shopify-gate-evidence.test.ts", "vitest.shopify-gates.config.ts"]
+}

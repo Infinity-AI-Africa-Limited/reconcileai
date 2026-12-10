@@ -64,6 +64,8 @@ jobs:
       # listed in tsconfig.tests.json must type-check; the list only grows.
       - name: Typecheck tests
         run: pnpm check:tests
+      - name: Typecheck Shopify gate CLI and targeted configuration
+        run: pnpm exec tsc -p tsconfig.shopify-gates.json
       # One rule: react-hooks/rules-of-hooks. It runs here rather than in Tests
       # because it needs no database and answers in seconds, and because the two
       # defects it exists for were both invisible to tsc — a hook below an early
@@ -74,6 +76,11 @@ jobs:
         run: pnpm lint
       - name: Build
         run: pnpm build
+      # Manus's editor tooling serves its development sandbox only, and
+      # vite.config.ts keeps it on the dev server. This reads what was actually
+      # built, so it cannot come back into the site by another route.
+      - name: Check the built pages carry no editor tooling
+        run: node .github/scripts/check-built-pages.mjs dist/public
 
   # BLOCKING. Runs the full suite against a throwaway MySQL service.
   #
