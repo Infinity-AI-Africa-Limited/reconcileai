@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "noEmit": true, "incremental": false },
+  "include": [],
+  "exclude": [],
+  "files": [
+    "shopifyLegal.vitest.config.ts",
+    "../server/connectors/shopify/legalRelease.test.ts",
+    "../server/connectors/shopify/legalAcceptance.test.ts",
+    "../server/connectors/shopify/legalSqlRepository.test.ts",
+    "../server/connectors/shopify/legalDpaRoute.test.ts",
+    "../server/connectors/shopify/legalSourceAuth.test.ts"
+  ]
+}
