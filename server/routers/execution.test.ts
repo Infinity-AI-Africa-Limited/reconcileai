@@ -11,7 +11,7 @@ import type { ExecutionActor, ExecutionEnrollment } from "../execution/access";
 import { ExecutionService } from "../execution/service";
 import type { ExecutionSource } from "../execution/source";
 import { MemoryExecutionStore } from "../execution/store";
-import { createExecutionRouter } from "./execution";
+import { createExecutionRouter, type ExecutionAuditWriter } from "./execution";
 
 // No mocked procedure builder, application source, database, environment or startup.
 const ORG = 11;
@@ -91,7 +91,9 @@ function fixture() {
     id: () => `synthetic-${++sequence}`,
   });
   const resolveService = vi.fn(() => service);
-  const execution = createExecutionRouter(resolveService);
+  // The real writer would file rows in CI's database; this records what it was asked.
+  const audit = vi.fn<ExecutionAuditWriter>(async () => undefined);
+  const execution = createExecutionRouter(resolveService, audit);
   const caller = (ctx = context()) => execution.createCaller(ctx);
   const command = (run: ExecutionRun) => ({
     runId: run.id,
@@ -100,7 +102,7 @@ function fixture() {
     expectedRevision: run.revision,
     expectedSnapshotDigest: run.snapshotDigest,
   });
-  return { state, store, source, service, resolveService, caller, command };
+  return { state, store, source, service, resolveService, audit, caller, command };
 }
 async function refusalOf(
   operation: () => Promise<unknown>
@@ -429,5 +431,55 @@ describe("execution router conflict and failure redaction", () => {
       message:
         "The investigation or source changed. Refresh before trying again.",
     });
+  });
+});
+
+describe("execution router audit trail", () => {
+  const filed = (f: ReturnType<typeof fixture>) =>
+    f.audit.mock.calls.map(([userId, action, entityType, entityId, details, , , organizationId]) => ({ userId, action, entityType, entityId, details, organizationId }));
+
+  it("when an operator starts a review and the same request is replayed should file one start, in the run's tenant", async () => {
+    const f = fixture();
+    const run = await f.caller().create({ jobId: JOB, requestKey: "admission-1" });
+    await expect(f.caller().create({ jobId: JOB, requestKey: "admission-1" })).resolves.toEqual(run);
+    expect(filed(f)).toEqual([
+      { userId: OWNER, action: "start_job_review", entityType: "reconciliation_job", entityId: JOB, details: { runId: run.id, revision: 1 }, organizationId: ORG },
+    ]);
+  });
+
+  it("when commands are applied should file each once with its reason; a replayed request key files nothing", async () => {
+    const f = fixture();
+    const run = await f.caller().create({ jobId: JOB, requestKey: "admission-1" });
+    const pause = { ...f.command(run), reason: "Waiting for the bank statement." };
+    const paused = await f.caller().command(pause);
+    await expect(f.caller().command(pause)).resolves.toEqual(paused);
+    const cancelled = await f.caller().command({ ...f.command(paused), command: "cancel", requestKey: "cancel-1" });
+    expect(cancelled.state).toBe("cancelled");
+    expect(filed(f).map(entry => [entry.action, entry.details])).toEqual([
+      ["start_job_review", { runId: run.id, revision: 1 }],
+      ["pause_job_review", { runId: run.id, revision: paused.revision, reason: "Waiting for the bank statement." }],
+      ["cancel_job_review", { runId: run.id, revision: cancelled.revision }],
+    ]);
+    expect(f.audit.mock.calls.every(call => call[7] === ORG && call[3] === JOB)).toBe(true);
+  });
+
+  it("when a command is refused should file nothing", async () => {
+    const f = fixture();
+    const run = await f.caller().create({ jobId: JOB, requestKey: "admission-1" });
+    f.audit.mockClear();
+    const refused = await refusalOf(() => f.caller().command({ ...f.command(run), expectedRevision: run.revision + 1 }));
+    expect(refused.code).toBe("CONFLICT");
+    const notReady = await refusalOf(() => f.caller().command({ ...f.command(run), command: "acknowledge", requestKey: "ack-1" }));
+    expect(notReady.code).toBe("PRECONDITION_FAILED");
+    expect(f.audit).not.toHaveBeenCalled();
+  });
+
+  it("when two identical commands race should file the one that changed the run", async () => {
+    const f = fixture();
+    const run = await f.caller().create({ jobId: JOB, requestKey: "admission-1" });
+    f.audit.mockClear();
+    const [first, second] = await Promise.all([f.caller().command(f.command(run)), f.caller().command(f.command(run))]);
+    expect(second).toEqual(first);
+    expect(f.audit).toHaveBeenCalledTimes(1);
   });
 });

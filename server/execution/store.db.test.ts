@@ -10,6 +10,7 @@ import {
 import { lstat, readFile, realpath } from "node:fs/promises";
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { createAppPool } from "../dbSession";
+import { classifyDatabaseTarget } from "../dbTarget";
 import {
   admitRun,
   claimRun,
@@ -26,13 +27,31 @@ import {
 } from "../../shared/durableExecution";
 import { createSqlExecutionStore, type ExecutionStore } from "./store";
 
-// Explicit opt-in only. Never consult DATABASE_URL, application config, or credentials.
+// Two ways in, each a throwaway server by construction:
+//  - EXECUTION_TEST_MYSQL_SOCKET: a private instance with TCP disabled, checked below;
+//  - a DATABASE_URL naming a loopback host: CI's own MySQL, by the rule every
+//    *.db.test.ts follows (server/dbTarget.ts). The local .env names production,
+//    and classifyDatabaseTarget refuses any host it cannot prove is local.
+// Either way the suite creates and drops only `reconcileai_execution_synthetic`,
+// never the database the URL names. Until #261 only the socket opted in, so CI
+// never ran these tests against a real database.
 const socketPath = process.env.EXECUTION_TEST_MYSQL_SOCKET;
+const databaseUrl = process.env.DATABASE_URL;
+const loopbackUrl =
+  !socketPath && databaseUrl && classifyDatabaseTarget(databaseUrl).local
+    ? databaseUrl
+    : null;
 const database = "reconcileai_execution_synthetic";
 const allowedSocket = "/tmp/rai-exec-mysql/mysql.sock";
 const digest = "a".repeat(64);
-const syntheticUri = (withDatabase: boolean) =>
-  `mysql://root@localhost/${withDatabase ? database : ""}?socketPath=${encodeURIComponent(allowedSocket)}&connectionLimit=8&multipleStatements=false`;
+function syntheticUri(withDatabase: boolean): string {
+  if (socketPath)
+    return `mysql://root@localhost/${withDatabase ? database : ""}?socketPath=${encodeURIComponent(allowedSocket)}&connectionLimit=8&multipleStatements=false`;
+  const url = new URL(loopbackUrl!);
+  url.pathname = withDatabase ? `/${database}` : "/";
+  url.search = "connectionLimit=8&multipleStatements=false";
+  return url.toString();
+}
 function fixture(id = "synthetic-run", organizationId = 201): ExecutionRun {
   return {
     id,
@@ -135,7 +154,7 @@ function claim(run: ExecutionRun): ExecutionRun {
 }
 
 // The missing gate skips the whole suite before any socket/database operation.
-describe.skipIf(!socketPath)(
+describe.skipIf(!socketPath && !loopbackUrl)(
   "SQL execution store on explicitly isolated synthetic MySQL",
   () => {
     let admin: PoolConnection | undefined;
@@ -145,26 +164,30 @@ describe.skipIf(!socketPath)(
     let authorized = false;
 
     beforeAll(async () => {
-      if (socketPath !== allowedSocket)
-        throw new Error(
-          "Synthetic MySQL requires the exact approved private Unix socket."
-        );
-      if (
-        (await realpath("/tmp/rai-exec-mysql")) !== "/tmp/rai-exec-mysql" ||
-        !(await lstat(socketPath)).isSocket() ||
-        (await lstat(socketPath)).isSymbolicLink()
-      ) {
-        throw new Error(
-          "Synthetic MySQL socket must be a real socket in the approved non-symlink directory."
-        );
+      if (socketPath) {
+        if (socketPath !== allowedSocket)
+          throw new Error(
+            "Synthetic MySQL requires the exact approved private Unix socket."
+          );
+        if (
+          (await realpath("/tmp/rai-exec-mysql")) !== "/tmp/rai-exec-mysql" ||
+          !(await lstat(socketPath)).isSocket() ||
+          (await lstat(socketPath)).isSymbolicLink()
+        ) {
+          throw new Error(
+            "Synthetic MySQL socket must be a real socket in the approved non-symlink directory."
+          );
+        }
       }
       adminPool = createAppPool(syntheticUri(false)).promise();
       admin = await adminPool.getConnection();
-      const [isolation] = await admin.execute<
-        (RowDataPacket & { disabled: number })[]
-      >("SELECT @@skip_networking AS disabled");
-      if (Number(isolation[0]?.disabled) !== 1)
-        throw new Error("Synthetic MySQL must have TCP networking disabled.");
+      if (socketPath) {
+        const [isolation] = await admin.execute<
+          (RowDataPacket & { disabled: number })[]
+        >("SELECT @@skip_networking AS disabled");
+        if (Number(isolation[0]?.disabled) !== 1)
+          throw new Error("Synthetic MySQL must have TCP networking disabled.");
+      }
       authorized = true;
       // This literal is the only database the suite may create or drop.
       await admin.query(

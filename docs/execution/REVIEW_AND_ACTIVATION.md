@@ -17,7 +17,10 @@ env -i PATH="$PATH" HOME=/tmp NODE_ENV=test \
   ./node_modules/.bin/vitest run --config vitest.execution.config.ts
 ```
 
-By default, SQL integration tests skip before connecting. Their only permitted opt-in is `EXECUTION_TEST_MYSQL_SOCKET=/tmp/rai-exec-mysql/mysql.sock`. The operator must first prepare a new private synthetic MySQL instance with no TCP listener. The suite checks the exact real socket, non-symlink parent and `@@skip_networking=1`. It creates and drops only `reconcileai_execution_synthetic`. Never redirect this test to a production connection or reuse an application database.
+By default, SQL integration tests skip before connecting. They have two opt-ins, and either way the store suite creates and drops only `reconcileai_execution_synthetic`, never the database a URL names. Never redirect these tests to a production connection.
+
+- `EXECUTION_TEST_MYSQL_SOCKET=/tmp/rai-exec-mysql/mysql.sock`: a new private synthetic MySQL instance with no TCP listener. The suite checks the exact real socket, non-symlink parent and `@@skip_networking=1`.
+- A `DATABASE_URL` that names a loopback host, by the rule every `*.db.test.ts` follows (`server/dbTarget.ts` refuses any host it cannot prove is local). This is how CI runs `store.db.test.ts` and `source.db.test.ts` against its own MySQL. Until #261 only the socket opted in, so CI never ran the SQL store against a real database.
 
 ```sh
 env -i PATH="$PATH" HOME=/tmp NODE_ENV=test \
