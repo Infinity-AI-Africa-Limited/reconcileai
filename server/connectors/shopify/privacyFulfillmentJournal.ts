@@ -70,10 +70,22 @@ export function createPrivacyFulfillmentRepository(deps: {
       const now = deps.now().getTime();
       if (!compatible(j, input.scope) || j.parentStatus !== input.expectedParentStatus ||
           !["received", "processing", "failed_retryable", "awaiting_delivery"].includes(j.childStatus) ||
-          j.attempts >= 6 || (j.nextAttemptAt !== null && Date.parse(j.nextAttemptAt) > now) ||
+          (j.nextAttemptAt !== null && Date.parse(j.nextAttemptAt) > now) ||
           (j.lease && Date.parse(j.lease.expiresAt) > now) ||
           (j.storeFenceRequestId !== null && j.storeFenceRequestId !== input.scope.requestId) ||
           (j.binding !== null && (j.binding.planDigest !== input.planDigest || j.binding.bindingDigest !== input.bindingDigest))) return null;
+      // A sixth worker may die without calling retry. Recover its expired claim
+      // under the same authoritative scope/binding/fence checks, never as success.
+      if (j.attempts >= 6) {
+        j.parentStatus = j.childStatus = "failed_terminal";
+        j.failureCode = "attempts_exhausted_after_lease_expiry";
+        j.completedAt = null;
+        j.nextAttemptAt = null;
+        j.generation += 1;
+        j.lease = null;
+        if (j.storeFenceRequestId === input.scope.requestId) j.storeFenceRequestId = null;
+        return null;
+      }
       j.binding = { planDigest: input.planDigest, bindingDigest: input.bindingDigest };
       j.attempts += 1;
       j.generation += 1;

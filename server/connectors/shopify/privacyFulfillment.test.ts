@@ -363,6 +363,39 @@ describe("resumable fulfillment using actual coordinator and journal domain logi
     expect(h.read().effects).toEqual([]);
   });
 
+  it("should terminalize six expired crashed claims without losing checkpoints or claiming completion", async () => {
+    const h = harness();
+    const input = { scope: h.plan.scope, planDigest: shopifyPrivacyPlanDigest(h.plan),
+      bindingDigest: syntheticDigest("crash-binding"), expectedParentStatus: "processing" as const };
+    for (let i = 0; i < 6; i += 1) {
+      const claim = await h.deps.repository.claim(input);
+      expect(claim).not.toBeNull();
+      if (i === 0) await h.deps.repository.intent(claim!, { ...input, operationKey: syntheticDigest("crash-operation"),
+        adapterRevision: syntheticDigest("adapter"), state: "intent", receipt: null });
+      h.advance(); h.restart(); // process loss: deliberately never call retry
+    }
+    const checkpoints = h.read().journal.checkpoints;
+    expect(await h.deps.repository.claim(input)).toBeNull();
+    expect(h.read().journal).toMatchObject({ attempts: 6, parentStatus: "failed_terminal", childStatus: "failed_terminal",
+      failureCode: "attempts_exhausted_after_lease_expiry", generation: 7, lease: null, storeFenceRequestId: null, completedAt: null, nextAttemptAt: null });
+    expect(h.read().journal.checkpoints).toEqual(checkpoints);
+    expect(h.read().effects).toEqual([]);
+    expect(await h.deps.repository.claim(input)).toBeNull(); // terminal replay is inert
+  });
+
+  it.each(["live_lease", "other_fence", "wrong_binding", "wrong_installation"])("should not recover exhausted claims with %s", async mode => {
+    const h = harness();
+    const input = { scope: h.plan.scope, planDigest: shopifyPrivacyPlanDigest(h.plan),
+      bindingDigest: syntheticDigest("crash-binding"), expectedParentStatus: "processing" as const };
+    await h.deps.repository.claim(input);
+    h.update(s => { s.journal.attempts = 6; if (mode === "other_fence") s.journal.storeFenceRequestId = input.scope.requestId + 1;
+      if (mode === "wrong_installation") s.journal.currentInstallationDigest = syntheticDigest("other-installation"); });
+    if (mode !== "live_lease") h.advance();
+    const before = h.read();
+    expect(await h.deps.repository.claim(mode === "wrong_binding" ? { ...input, bindingDigest: syntheticDigest("other-binding") } : input)).toBeNull();
+    expect(h.read()).toEqual(before);
+  });
+
   it("rejects a conflicting durable replay receipt without overwriting the settled checkpoint", async () => {
     const h = harness(); const settle = h.deps.repository.settle;
     h.deps.repository.settle = async (claim, checkpoint) => {
