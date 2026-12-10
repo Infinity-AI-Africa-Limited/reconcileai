@@ -28,7 +28,7 @@ vi.mock("react", () => ({
 }));
 vi.mock("./shopifyCaseReview", () => ({
   createShopifyCaseReview: () => {
-    const review = { refresh: vi.fn(async () => {}), dispose: vi.fn(), activate: vi.fn(), refuseAuthentication: vi.fn(), getSnapshot: () => ({ list: null, detail: null }), subscribe: () => () => {} };
+    const review = { refresh: vi.fn(async () => {}), dispose: vi.fn(), activate: vi.fn(), refuseAccess: vi.fn(), getSnapshot: () => ({ list: null, detail: null }), subscribe: () => () => {} };
     harness.reviews.push(review); return review;
   },
 }));

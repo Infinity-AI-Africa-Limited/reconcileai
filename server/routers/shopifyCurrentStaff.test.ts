@@ -61,8 +61,8 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); state.db = null; });
 
-describe("embedded current-staff entitlement boundary", () => {
-  it.each(operations)("blocks %s on missing current-user order permission, despite a privileged platform cookie", async operation => {
+describe("when an embedded request meets the current-staff boundary", () => {
+  it.each(operations)("should block %s on missing current-user order permission, despite a privileged platform cookie", async operation => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json(online("")));
     vi.stubGlobal("fetch", send);
@@ -70,14 +70,14 @@ describe("embedded current-staff entitlement boundary", () => {
     expect(state.sync).not.toHaveBeenCalled(); expect(state.evidence).not.toHaveBeenCalled();
     expect(cases.queries).toHaveLength(0); expect(send).toHaveBeenCalledTimes(1);
   });
-  it.each(operations)("blocks %s on a revoked online session before action/data access", async operation => {
+  it.each(operations)("should block %s on a revoked online session before any action or data access", async operation => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }));
     vi.stubGlobal("fetch", send);
     await expect(invoke(caller(await token()), operation)).rejects.toMatchObject({ code: "UNAUTHORIZED", message: "authentication_required" });
     expect(state.sync).not.toHaveBeenCalled(); expect(state.evidence).not.toHaveBeenCalled(); expect(cases.queries).toHaveLength(0);
   });
-  it.each(["sync", "preview", "commit", "list", "detail"] as const)("admits %s only after actual online exchange and current-user probe", async operation => {
+  it.each(["sync", "preview", "commit", "list", "detail"] as const)("should admit %s only after an actual online exchange and current-user probe", async operation => {
     database(); const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe());
     vi.stubGlobal("fetch", send);
     const result = await invoke(caller(await token()), operation);
@@ -87,7 +87,7 @@ describe("embedded current-staff entitlement boundary", () => {
     if (operation === "preview" || operation === "commit") expect(state.evidence).toHaveBeenCalledWith({ ...store, shopifyUserId: "123" },
       { ...input, dryRun: operation === "preview" }, state.db);
   });
-  it("does not let one user's prior access authorize another user", async () => {
+  it("should not let one user's prior access authorize another user", async () => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
       .mockResolvedValueOnce(Response.json(online("", 456)));
@@ -98,7 +98,7 @@ describe("embedded current-staff entitlement boundary", () => {
     expect(cases.queries).toHaveLength(previousQueries);
     expect(send).toHaveBeenCalledTimes(3);
   });
-  it("lets polled reads rely on an allowed decision for under a minute, then catches revocation", async () => {
+  it("should let polled reads rely on an allowed decision for under a minute, then catch revocation", async () => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
       .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }));
@@ -116,7 +116,7 @@ describe("embedded current-staff entitlement boundary", () => {
     expect(send).toHaveBeenCalledTimes(4);
     expect(cases.queries).toHaveLength(previousQueries);
   });
-  it("checks every write live, and a refused write ends the read decision at once", async () => {
+  it("should check every write live, and end the read decision at once when a write is refused", async () => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
       .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe())
@@ -133,7 +133,7 @@ describe("embedded current-staff entitlement boundary", () => {
     expect(send).toHaveBeenCalledTimes(7);
     expect(cases.queries).toHaveLength(previousQueries);
   });
-  it("makes one provider check for reads that arrive together", async () => {
+  it("should make one provider check for reads that arrive together", async () => {
     database();
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(probe());
     vi.stubGlobal("fetch", send);
@@ -141,7 +141,7 @@ describe("embedded current-staff entitlement boundary", () => {
     await Promise.all([caller(bearer).exceptionList(), caller(bearer).exceptionDetail({ caseId: 1 }), caller(bearer).exceptionList({ status: "all" })]);
     expect(send).toHaveBeenCalledTimes(2);
   });
-  it("logs which step refused, and nothing from the provider", async () => {
+  it("should log which step refused, and nothing from the provider", async () => {
     database();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -157,7 +157,7 @@ describe("embedded current-staff entitlement boundary", () => {
     });
     expect(JSON.stringify([warn.mock.calls, error.mock.calls])).not.toMatch(/secret-provider-text|synthetic-online-token|private@/);
   });
-  it("refuses exchange user mismatch and signed shop/store mismatch before local evidence reads", async () => {
+  it("should refuse an exchange user mismatch and a signed shop/store mismatch before local evidence reads", async () => {
     const { cases } = database();
     const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json(online("read_orders", 456))); vi.stubGlobal("fetch", send);
     await expect(caller(await token()).exceptionList()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
@@ -166,7 +166,7 @@ describe("embedded current-staff entitlement boundary", () => {
     await expect(caller(await token("123", "other.myshopify.com")).exceptionList()).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     expect(send).not.toHaveBeenCalled(); expect(cases.queries).toHaveLength(0);
   });
-  it("does not turn provider outage into permission, leak payloads in DTOs/logs, or fall back to offline authority", async () => {
+  it("should not turn a provider outage into permission, leak payloads in DTOs or logs, or fall back to offline authority", async () => {
     const { cases, auth } = database();
     const logs = vi.spyOn(console, "error").mockImplementation(() => {});
     const send = vi.fn<typeof fetch>().mockRejectedValue(new Error("secret-token private@example.invalid provider payload")); vi.stubGlobal("fetch", send);

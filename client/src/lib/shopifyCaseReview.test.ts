@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { createShopifyCaseReview } from "./shopifyCaseReview";
-import { ShopifyAppHomeClientError, type ShopifyCase, type ShopifyCasePage } from "./shopifyAppBridge";
+import { ShopifyAppHomeClientError, shopifyAppHomeErrorMessage, type ShopifyCase, type ShopifyCasePage } from "./shopifyAppBridge";
 import { ShopifyCaseReviewPanel } from "@/components/ShopifyCaseReviewPanel";
 const row = (caseId: number): ShopifyCase => ({ caseId, category: "unmatched", severity: "high", status: "open", amount: "9999999999999999.99", currency: "USD", createdAt: "2026-01-03T00:00:00Z", evidenceDate: "2026-01-02T00:00:00Z", sourceKind: "shopify_refund" });
 const page: ShopifyCasePage = { cases: [row(1), row(2)], total: 22, page: 1, pageSize: 20 };
@@ -36,14 +36,22 @@ describe("when the embedded read-only case panel is used", () => {
     expect(render(review)).toContain("temporarily unavailable"); expect(render(review)).not.toContain("RAW SECRET");
     expect(render(review)).not.toContain("9999999999999999.99");
   });
-  it("should clear sensitive results on auth refusal and invalidate even later successful pending replies", async () => {
+  it.each(["AUTHENTICATION_REQUIRED", "REQUIRED_PERMISSIONS_NOT_GRANTED"] as const)("should clear sensitive results on %s and invalidate even later successful pending replies", async (code) => {
     const a = deferred<ShopifyCase>(); const b = deferred<ShopifyCase>();
     const review = createShopifyCaseReview({ list: async () => page, detail: id => id === 1 ? a.promise : b.promise });
     await review.refresh(); const first = review.select(1); const second = review.select(2);
-    a.reject(new ShopifyAppHomeClientError("AUTHENTICATION_REQUIRED")); await first;
+    a.reject(new ShopifyAppHomeClientError(code)); await first;
     b.resolve(row(2)); await second;
     expect(review.getSnapshot()).toMatchObject({ list: null, detail: null, selected: null });
-    expect(render(review)).toContain("Refresh this App Home from Shopify Admin"); expect(render(review)).not.toContain("/login");
+    expect(review.getSnapshot().error).toBe(shopifyAppHomeErrorMessage(new ShopifyAppHomeClientError(code)));
+    expect(render(review)).toContain("Shopify Admin"); expect(render(review)).not.toContain("/login");
+    expect(render(review)).not.toContain("9999999999999999.99");
+  });
+  it("should keep the list on screen when a detail read meets an outage, which says nothing about access", async () => {
+    const review = createShopifyCaseReview({ list: async () => page, detail: async () => { throw new ShopifyAppHomeClientError("SERVICE_UNAVAILABLE"); } });
+    await review.refresh(); await review.select(1);
+    expect(review.getSnapshot().list?.cases).toHaveLength(2);
+    expect(render(review)).toContain("temporarily unavailable");
   });
   it("should clear a disposed context and never deliver its old reply to the next shop", async () => {
     const late = deferred<ShopifyCasePage>();

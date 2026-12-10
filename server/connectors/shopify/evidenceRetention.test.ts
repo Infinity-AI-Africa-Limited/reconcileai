@@ -477,21 +477,24 @@ describe("when customer privacy holds must protect independently purgeable later
 
   type CustomerRequest = { id: number; organizationId: number; storeId: number | null; topic: string; status: string };
 
+  /** A database handle or query builder, seen only through the methods called on it. */
+  type Methods = Record<string, (...args: unknown[]) => unknown>;
+
   /** Evaluate ONLY the pinned customer-hold predicate over synthetic rows.
    * The rest of the DB remains scripted; this is not a general SQL emulator. */
   function customerRows(fake: ReturnType<typeof scriptedDb>, requests: CustomerRequest[]) {
-    const wrap = (handle: Record<string, (...args: any[]) => any>): typeof handle => new Proxy(handle, {
+    const wrap = (handle: Methods): Methods => new Proxy(handle, {
       get(target, property: string) {
-        if (property === "transaction") return (fn: (tx: typeof handle) => Promise<unknown>) => target.transaction((tx: typeof handle) => fn(wrap(tx)));
+        if (property === "transaction") return (fn: (tx: Methods) => Promise<unknown>) => target.transaction((tx: unknown) => fn(wrap(tx as Methods)));
         if (property !== "select") return target[property];
         return (fields?: Record<string, unknown>) => {
-          const query = target.select(fields);
+          const query = target.select(fields) as Methods;
           let table = "";
           let condition: ReturnType<typeof render> | undefined;
-          const proxy: typeof query = new Proxy(query, {
+          const proxy: Methods = new Proxy(query, {
             get(builder, method: string) {
-              if (method === "then") return (resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) => builder.then((rows: unknown[]) => {
-                if (table !== PRIVACY_REQUESTS) return resolve(rows);
+              if (method === "then") return (resolve: (rows: unknown[]) => unknown, reject: (error: unknown) => unknown) => builder.then((rows: unknown) => {
+                if (table !== PRIVACY_REQUESTS) return resolve(rows as unknown[]);
                 expect(condition?.sql).toMatch(/`organizationId` = \? and \(.*`storeId` = \? or .*`storeId` is null\).*`topic` in \(\?, \?\).*`status` not in \(\?\)/i);
                 const [org, store, dataTopic, redactTopic, completed] = condition!.params;
                 const matched = requests.filter(row => row.organizationId === org && (row.storeId === store || row.storeId === null) && [dataTopic, redactTopic].includes(row.topic) && row.status !== completed);
@@ -509,7 +512,7 @@ describe("when customer privacy holds must protect independently purgeable later
         };
       },
     });
-    return { ...fake, db: wrap(fake.db as Record<string, (...args: any[]) => any>) };
+    return { ...fake, db: wrap(fake.db as Methods) };
   }
 
   function populated(privacyReads: unknown[][]) {

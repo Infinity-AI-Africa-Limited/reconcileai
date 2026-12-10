@@ -1,4 +1,4 @@
-import { appHomeErrorCode, loadShopifyCase, loadShopifyCases, shopifyAppHomeErrorMessage, ShopifyAppHomeClientError, type ShopifyCase, type ShopifyCasePage } from "./shopifyAppBridge";
+import { appHomeErrorCode, isAccessRefusal, loadShopifyCase, loadShopifyCases, shopifyAppHomeErrorMessage, ShopifyAppHomeClientError, type ShopifyAccessRefusalCode, type ShopifyCase, type ShopifyCasePage } from "./shopifyAppBridge";
 import { SHOPIFY_CASE_MAX_PAGE, type ShopifyCaseStatusFilter } from "@shared/shopifyAppHomeCases";
 
 export type ShopifyCaseReviewState = {
@@ -21,10 +21,12 @@ export function createShopifyCaseReview(api = { list: loadShopifyCases, detail: 
   };
   const fail = (error: unknown, current: boolean) => {
     if (disposed) return;
-    const safeError = new ShopifyAppHomeClientError(appHomeErrorCode(error));
-    // Even a late refusal invalidates this context's outstanding reads. An old
-    // context has its own disposed controller and cannot clear the new one.
-    if (appHomeErrorCode(error) === "AUTHENTICATION_REQUIRED") {
+    const code = appHomeErrorCode(error);
+    const safeError = new ShopifyAppHomeClientError(code);
+    // An access refusal, even a late one, hides every figure already shown and
+    // invalidates this context's outstanding reads. An old context has its own
+    // disposed controller and cannot clear the new one.
+    if (isAccessRefusal(code)) {
       listSequence++; detailSequence++;
       publish({ ...empty(), error: shopifyAppHomeErrorMessage(safeError) });
     } else if (current) publish({ error: shopifyAppHomeErrorMessage(safeError), listLoading: false, detailLoading: false });
@@ -43,7 +45,7 @@ export function createShopifyCaseReview(api = { list: loadShopifyCases, detail: 
   return {
     getSnapshot: () => state,
     activate() { disposed = false; },
-    refuseAuthentication() { fail(new ShopifyAppHomeClientError("AUTHENTICATION_REQUIRED"), true); },
+    refuseAccess(code: ShopifyAccessRefusalCode) { fail(new ShopifyAppHomeClientError(code), true); },
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     refresh,
     filter: (status: ShopifyCaseStatusFilter) => refresh(status, 1),

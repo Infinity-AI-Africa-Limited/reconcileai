@@ -28,8 +28,8 @@ const run = (send: typeof fetch, now = () => NOW) => authorizeShopifyCurrentStaf
 const denied = (code: ShopifyCurrentStaffError["code"]) => ({ name: "ShopifyCurrentStaffError", code, message: code });
 afterEach(() => vi.restoreAllMocks());
 
-describe("current Shopify staff order authorization", () => {
-  it("requests only ONLINE access for the signed shop/user and probes with that token, including an empty shop", async () => {
+describe("when the current staff member's order access is checked", () => {
+  it("should request only ONLINE access for the signed shop and user, and probe with that token, including an empty shop", async () => {
     const send = transport();
     await expect(run(send)).resolves.toBeUndefined();
     expect(send).toHaveBeenCalledTimes(2);
@@ -50,15 +50,15 @@ describe("current Shopify staff order authorization", () => {
   });
 
   it.each(["", "read_products", "read_all_orders", "read_marketplace_orders", "read_orders_extra"])(
-    "refuses user permission %j even if app scope and owner flag claim authority", async associated_user_scope => {
+    "should refuse user permission %j even if app scope and owner flag claim authority", async associated_user_scope => {
       const send = transport(online({ associated_user_scope }));
       await expect(run(send)).rejects.toMatchObject(denied("PERMISSION_DENIED"));
       expect(send).toHaveBeenCalledTimes(1);
     });
-  it("also requires the app grant, not only the user intersection", async () => {
+  it("should also require the app grant, not only the user intersection", async () => {
     await expect(run(transport(online({ scope: "read_products" })))).rejects.toMatchObject(denied("PERMISSION_DENIED"));
   });
-  it("uses existing read/write-scope semantics without requesting any write scope", async () => {
+  it("should use existing read/write-scope semantics without requesting any write scope", async () => {
     await expect(run(transport(online({ scope: "write_orders", associated_user_scope: "write_orders" })))).resolves.toBeUndefined();
   });
   it.each([
@@ -66,48 +66,48 @@ describe("current Shopify staff order authorization", () => {
     { associated_user: { id: "owner@example.invalid" } }, { associated_user: { id: 9007199254740992 } },
     { access_token: "" }, { expires_in: 0 }, { expires_in: -1 }, { expires_in: "3600" },
     { refresh_token: "synthetic-offline", associated_user_scope: undefined, associated_user: undefined },
-  ])("rejects incomplete/offline/unbound online response %j", async patch => {
+  ])("should reject an incomplete, offline or unbound online response %j", async patch => {
     const send = transport(online(patch));
     await expect(run(send)).rejects.toBeInstanceOf(ShopifyCurrentStaffError);
     expect(send).toHaveBeenCalledTimes(1);
   });
-  it("accepts only exact numeric or equivalent Shopify user subjects, not unsafe numeric coercion", async () => {
+  it("should accept only exact numeric or equivalent Shopify user subjects, not unsafe numeric coercion", async () => {
     await expect(run(transport(online({ associated_user: { id: "gid://shopify/StaffMember/123" } })))).resolves.toBeUndefined();
   });
-  it("refuses a token already expired during exchange without doing the probe", async () => {
+  it("should refuse a token already expired during exchange without doing the probe", async () => {
     let time = NOW;
     const send = vi.fn<typeof fetch>().mockImplementationOnce(async () => { time += 1001; return Response.json(online({ expires_in: 1 })); });
     await expect(run(send, () => time)).rejects.toMatchObject(denied("AUTHENTICATION_REQUIRED"));
     expect(send).toHaveBeenCalledTimes(1);
   });
-  it("refuses expiry while the online probe is running", async () => {
+  it("should refuse expiry while the online probe is running", async () => {
     let time = NOW;
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online({ expires_in: 1 })))
       .mockImplementationOnce(async () => { time += 1001; return allowed(); });
     await expect(run(send, () => time)).rejects.toMatchObject(denied("AUTHENTICATION_REQUIRED"));
   });
-  it.each([400, 401, 403, 429, 500, 302])("fails closed on exchange HTTP %s without leaking body", async status => {
+  it.each([400, 401, 403, 429, 500, 302])("should fail closed on exchange HTTP %s without leaking the body", async status => {
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response("provider-secret-token", { status }));
     await expect(run(send)).rejects.toMatchObject(denied(status === 400 || status === 401 ? "AUTHENTICATION_REQUIRED" : status === 403 ? "PERMISSION_DENIED" : "SERVICE_UNAVAILABLE"));
     expect(send).toHaveBeenCalledTimes(1);
   });
-  it.each([401, 403, 429, 500, 302])("fails closed on current-user probe HTTP %s", async status => {
+  it.each([401, 403, 429, 500, 302])("should fail closed on current-user probe HTTP %s", async status => {
     await expect(run(transport(online(), new Response("provider-secret", { status })))).rejects.toMatchObject(
       denied(status === 401 ? "AUTHENTICATION_REQUIRED" : status === 403 ? "PERMISSION_DENIED" : "SERVICE_UNAVAILABLE"));
   });
   it.each([
     { errors: [{ extensions: { code: "ACCESS_DENIED" }, message: "provider-secret" }] },
     { data: { orders: { pageInfo: { hasNextPage: false } } }, errors: [{ extensions: { code: "ACCESS_DENIED" } }] },
-  ])("rejects provider ACCESS_DENIED even beside partial data", async body => {
+  ])("should reject provider ACCESS_DENIED even beside partial data", async body => {
     await expect(run(transport(online(), Response.json(body)))).rejects.toMatchObject(denied("PERMISSION_DENIED"));
   });
   it.each([null, {}, { data: { orders: null } }, { data: { orders: { pageInfo: {} } } },
     { errors: [{ message: "secret-provider-data" }] }, { errors: "malformed" },
     { data: { orders: { pageInfo: { hasNextPage: false } } }, errors: [null] },
-  ])("rejects missing/malformed probe data or errors %j", async body => {
+  ])("should reject missing or malformed probe data or errors %j", async body => {
     await expect(run(transport(online(), Response.json(body)))).rejects.toMatchObject(denied("SERVICE_UNAVAILABLE"));
   });
-  it("sanitizes unreadable token JSON, unreadable probe JSON and transport exceptions without causes or logs", async () => {
+  it("should sanitize unreadable token JSON, unreadable probe JSON and transport exceptions without causes or logs", async () => {
     const logging = vi.spyOn(console, "error").mockImplementation(() => {});
     for (const send of [
       vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('{"access_token":"synthetic-secret')),
@@ -123,7 +123,7 @@ describe("current Shopify staff order authorization", () => {
     }
     expect(logging).not.toHaveBeenCalled();
   });
-  it("does not reuse a prior user's allowed result after revocation or a user switch", async () => {
+  it("should not reuse a prior user's allowed result after revocation or a user switch", async () => {
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(allowed())
       .mockResolvedValueOnce(Response.json(online())).mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(Response.json(online({ associated_user: { id: 456 }, associated_user_scope: "" })));
@@ -134,12 +134,12 @@ describe("current Shopify staff order authorization", () => {
     expect(send).toHaveBeenCalledTimes(5);
   });
   it.each(["evil.example", "synthetic.myshopify.com.evil.example", "https://synthetic.myshopify.com", "synthetic.myshopify.com:443"])(
-    "rejects untrusted shop endpoint %s before sending credentials", async shopDomain => {
+    "should reject untrusted shop endpoint %s before sending credentials", async shopDomain => {
       const send = transport();
       await expect(authorizeShopifyCurrentStaffOrders({ ...params, identity: { ...params.identity, shopDomain } }, { fetch: send })).rejects.toBeInstanceOf(ShopifyCurrentStaffError);
       expect(send).not.toHaveBeenCalled();
     });
-  it("honors deployment egress restrictions without a permissive fallback", async () => {
+  it("should honor deployment egress restrictions without a permissive fallback", async () => {
     const mode = ENV.deploymentMode, allowlist = ENV.egressAllowlist;
     ENV.deploymentMode = "on_premise"; ENV.egressAllowlist = "";
     try {

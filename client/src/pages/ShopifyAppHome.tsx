@@ -8,9 +8,12 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   initializeShopifyManagedInstall,
+  isAccessRefusal,
   loadShopifyAppHomeContext,
   shopifyAppHomeErrorMessage,
+  subscribeShopifyAccessRefusal,
   appHomeErrorCode,
+  ShopifyAppHomeClientError,
   type ShopifyAppBridgeContext,
   type ShopifySettlementField,
 } from "@/lib/shopifyAppBridge";
@@ -48,8 +51,14 @@ export default function ShopifyAppHome() {
   const [loading, setLoading] = useState(true);
   const settlement = useShopifySettlementEvidence();
   const cases = useShopifyCaseReview(context, settlement.result);
-  // No full-page spinner while polling. A refused session clears the verified
-  // context (back to the "not ready" card); any other failure keeps the last
+  // An access refusal (session not verified, or no order access) clears the
+  // verified context, back to the "not ready" card, whichever call on this page
+  // met it: a sync request, a case read or an import, not only the poll.
+  useEffect(() => subscribeShopifyAccessRefusal((code) => {
+    setContext(null);
+    setError(shopifyAppHomeErrorMessage(new ShopifyAppHomeClientError(code)));
+  }), []);
+  // No full-page spinner while polling. Any other failure keeps the last
   // verified view under a warning, which the next successful refresh clears —
   // one transient failure must not leave a stale banner over a recovered page.
   const refreshContext = useCallback(async () => {
@@ -58,7 +67,7 @@ export default function ShopifyAppHome() {
       setError(null);
     } catch (err) {
       setError(shopifyAppHomeErrorMessage(err));
-      if (appHomeErrorCode(err) === "AUTHENTICATION_REQUIRED") setContext(null);
+      if (isAccessRefusal(appHomeErrorCode(err))) setContext(null);
     }
   }, []);
   const orderSync = useShopifyOrderSync(context?.sync ?? null, refreshContext);
@@ -72,6 +81,8 @@ export default function ShopifyAppHome() {
     try {
       await initializeShopifyManagedInstall();
       setContext(await loadShopifyAppHomeContext());
+      // A refusal of an older request heard mid-load is overtaken by this answer.
+      setError(null);
     } catch (err) {
       setError(shopifyAppHomeErrorMessage(err));
     } finally {
