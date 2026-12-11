@@ -18,6 +18,7 @@
   },
   "include": [],
   "files": [
+    "server/execution/crashRehearsal.test.ts",
     "server/execution/model/boundary.test.ts",
     "server/execution/model/attemptClosure.test.ts",
     "server/execution/model/coordinator.test.ts",
