@@ -14,7 +14,7 @@
  * owner by email at most once a day.
  */
 import { and, count, eq, inArray, lt, min, or, sql } from "drizzle-orm";
-import { shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
+import { shopifyConnectorStores, shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
 import { notifyOwner } from "../../_core/notification";
 import { getDb } from "../../db";
 export { assessShopifyPrivacyDeadline } from "./privacyDeadlineContract";
@@ -23,7 +23,10 @@ type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
 const DAY_MS = 24 * 60 * 60_000;
 
-/** Shopify's limit for completing a compliance request. */
+/**
+ * Days to complete a request. Shopify's rule counts them from receipt; for a
+ * shop deletion we also count them from the uninstall (privacyDeadlineContract.ts).
+ */
 export const SHOPIFY_PRIVACY_DEADLINE_DAYS = 30;
 /** A request expected to move on that has not done so within this long is reported as stuck. */
 export const SHOPIFY_PRIVACY_STUCK_AFTER_MS = 3 * DAY_MS;
@@ -56,47 +59,79 @@ export interface ShopifyPrivacyAttentionGroup {
   status: string;
   requests: number;
   oldestReceivedAt: Date;
-  /** Requests in this group already past Shopify's deadline. */
+  /**
+   * The earliest time any request in this group has its 30 days counted from:
+   * receipt, or for a shop deletion with a usable uninstall time, the uninstall.
+   */
+  earliestDeadlineFrom: Date;
+  /** Requests in this group already past their deadline. */
   overdue: number;
-  /** Current schema has no verified ORIGINAL uninstall timestamp. Receipt and
-   * legacy store.uninstalledAt (written on delivery) cannot establish timeliness. */
-  unknownUninstall?: number;
+  /**
+   * Shop deletions with no usable uninstall time. Their deadline here is counted
+   * from receipt (Shopify's rule), which may be later than our own.
+   */
+  unknownUninstall: number;
 }
 
 export async function findShopifyPrivacyRequestsNeedingAttention(
   db: Db,
   now: Date,
 ): Promise<ShopifyPrivacyAttentionGroup[]> {
-  const receivedAt = shopifyPrivacyRequests.receivedAt;
+  const requests = shopifyPrivacyRequests;
+  const receivedAt = requests.receivedAt;
+  const uninstalledAt = shopifyConnectorStores.uninstalledAt;
   const stuckBefore = new Date(now.getTime() - SHOPIFY_PRIVACY_STUCK_AFTER_MS);
   const dueBefore = new Date(now.getTime() - SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY_MS);
+  // A shop deletion's uninstall time is usable only when it is at or before the
+  // request's receipt: Shopify sends shop/redact 48 hours after the uninstall,
+  // so a later time belongs to another installation. Rows written before the
+  // uninstall handler kept Shopify's own time hold our processing time, a little
+  // later than Shopify's; that only moves our deadline later by the delivery
+  // delay, never past receipt + 30 days. Drizzle has no CASE builder.
+  const usableUninstall = sql`(${requests.topic} = 'shop/redact' AND ${uninstalledAt} IS NOT NULL AND ${uninstalledAt} <= ${receivedAt})`;
+  // Spelled out rather than NOT(usable): NOT of a NULL comparison is NULL, and
+  // CASE would then count a missing time as usable.
+  const unknownUninstall = sql`(${requests.topic} = 'shop/redact' AND (${uninstalledAt} IS NULL OR ${uninstalledAt} > ${receivedAt}))`;
+  const deadlineFrom = sql`CASE WHEN ${usableUninstall} THEN ${uninstalledAt} ELSE ${receivedAt} END`;
   const rows = await db
     .select({
-      topic: shopifyPrivacyRequests.topic,
-      status: shopifyPrivacyRequests.status,
+      topic: requests.topic,
+      status: requests.status,
       requests: count(),
       oldestReceivedAt: min(receivedAt),
-      // Drizzle has no CASE builder. Both operands are bound — the column, and
-      // the cutoff encoded by the column, so it compares in the column's UTC terms.
-      overdue: sql<number>`SUM(CASE WHEN ${receivedAt} < ${sql.param(dueBefore, receivedAt)} THEN 1 ELSE 0 END)`.mapWith(
-        Number,
-      ),
-      unknownUninstall: sql<number>`SUM(CASE WHEN ${shopifyPrivacyRequests.topic} = 'shop/redact' THEN 1 ELSE 0 END)`.mapWith(Number),
+      earliestDeadlineFrom: sql<Date | null>`MIN(${deadlineFrom})`.mapWith(receivedAt),
+      // The cutoff is encoded by the column, so it compares in the column's UTC terms.
+      overdue: sql<number>`SUM(CASE WHEN ${deadlineFrom} < ${sql.param(dueBefore, receivedAt)} THEN 1 ELSE 0 END)`.mapWith(Number),
+      unknownUninstall: sql<number>`SUM(CASE WHEN ${unknownUninstall} THEN 1 ELSE 0 END)`.mapWith(Number),
     })
-    .from(shopifyPrivacyRequests)
+    .from(requests)
+    // The store's own tenant as well as its id: a request is never paired with
+    // another organisation's store.
+    .leftJoin(
+      shopifyConnectorStores,
+      and(eq(shopifyConnectorStores.id, requests.storeId), eq(shopifyConnectorStores.organizationId, requests.organizationId)),
+    )
     .where(
       or(
-        inArray(shopifyPrivacyRequests.status, [...NEEDS_A_PERSON]),
-        and(inArray(shopifyPrivacyRequests.status, [...EXPECTED_TO_MOVE]), lt(receivedAt, stuckBefore)),
-        // Unknown original uninstall can be overdue TODAY, even when receipt is
-        // new. Report immediately, never wait for receipt + 30 days to call PASS.
-        and(inArray(shopifyPrivacyRequests.status, [...EXPECTED_TO_MOVE]), eq(shopifyPrivacyRequests.topic, "shop/redact")),
+        inArray(requests.status, [...NEEDS_A_PERSON]),
+        and(inArray(requests.status, [...EXPECTED_TO_MOVE]), lt(receivedAt, stuckBefore)),
+        // A shop deletion with no usable uninstall time may already be late when
+        // it arrives: list it at once rather than when it is stuck.
+        and(inArray(requests.status, [...EXPECTED_TO_MOVE]), unknownUninstall),
       ),
     )
-    .groupBy(shopifyPrivacyRequests.topic, shopifyPrivacyRequests.status);
-  // A group exists only for rows that matched, so its MIN is never NULL.
+    .groupBy(requests.topic, requests.status);
+  // A group exists only for rows that matched, so its MINs are never NULL.
   return rows.flatMap((row) =>
-    row.oldestReceivedAt ? [{ ...row, oldestReceivedAt: row.oldestReceivedAt, overdue: row.overdue || 0 }] : [],
+    row.oldestReceivedAt && row.earliestDeadlineFrom
+      ? [{
+          ...row,
+          oldestReceivedAt: row.oldestReceivedAt,
+          earliestDeadlineFrom: row.earliestDeadlineFrom,
+          overdue: row.overdue || 0,
+          unknownUninstall: row.unknownUninstall || 0,
+        }]
+      : [],
   );
 }
 
@@ -113,23 +148,23 @@ export function describeShopifyPrivacyAttention(
   const requests = groups.reduce((sum, group) => sum + group.requests, 0);
   const overdue = groups.reduce((sum, group) => sum + group.overdue, 0);
   const lines = [...groups]
-    .sort((left, right) => left.oldestReceivedAt.getTime() - right.oldestReceivedAt.getTime())
+    .sort((left, right) => left.earliestDeadlineFrom.getTime() - right.earliestDeadlineFrom.getTime())
     .map((group) => {
-      const due = new Date(group.oldestReceivedAt.getTime() + SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY_MS);
+      const due = new Date(group.earliestDeadlineFrom.getTime() + SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY_MS);
       const daysLeft = Math.floor((due.getTime() - now.getTime()) / DAY_MS);
       const deadline = daysLeft < 0 ? `OVERDUE since ${day(due)}` : `due by ${day(due)} (${daysLeft} days left)`;
-      if (group.topic === "shop/redact") {
-        return `- ${group.topic} · ${group.status}: ${group.requests} request(s); oldest received ${day(group.oldestReceivedAt)}; original uninstall deadline UNKNOWN — verify immediately, no timeliness PASS (${group.overdue} definitely overdue even by receipt)`;
-      }
-      return `- ${group.topic} · ${group.status}: ${group.requests} request(s); oldest received ${day(group.oldestReceivedAt)}, ${deadline}`;
+      const unknown = group.unknownUninstall > 0
+        ? `; ${group.unknownUninstall} with no recorded uninstall time, so counted here from receipt and possibly due sooner: check when the app was uninstalled`
+        : "";
+      return `- ${group.topic} · ${group.status}: ${group.requests} request(s); oldest received ${day(group.oldestReceivedAt)}, ${deadline}${unknown}`;
     });
   return {
     title: overdue > 0
-      ? `Shopify privacy requests OVERDUE: ${overdue} past Shopify's ${SHOPIFY_PRIVACY_DEADLINE_DAYS}-day deadline`
+      ? `Shopify privacy requests OVERDUE: ${overdue} past the ${SHOPIFY_PRIVACY_DEADLINE_DAYS}-day deadline`
       : `Shopify privacy requests need action: ${requests}`,
     content: [
       `${requests} Shopify privacy request(s) need a person or have stopped moving.`,
-      `Shop data must be erased within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of uninstall; other requests within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of receipt.`,
+      `Shopify requires each request to be completed within ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days of receipt. For shop data deletion (shop/redact) we also count ${SHOPIFY_PRIVACY_DEADLINE_DAYS} days from the uninstall, our own stricter rule, and the earlier date applies.`,
       "A 48-hour webhook delay or retry does not extend either deadline. Lawful retention needs an approved accountable owner, restrictions and a finite end date; it is not fulfilled erasure.",
       "",
       ...lines,

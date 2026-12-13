@@ -19,12 +19,16 @@ const NOW = new Date("2026-10-05T12:00:00.000Z");
 const DAY = 24 * 60 * 60_000;
 
 function group(overrides: Partial<ShopifyPrivacyAttentionGroup> = {}): ShopifyPrivacyAttentionGroup {
+  const oldestReceivedAt = overrides.oldestReceivedAt ?? new Date(NOW.getTime() - 5 * DAY);
   return {
     topic: "shop/redact",
     status: "manual_review",
     requests: 1,
-    oldestReceivedAt: new Date(NOW.getTime() - 5 * DAY),
+    oldestReceivedAt,
+    // Counted from receipt unless a test gives an earlier uninstall.
+    earliestDeadlineFrom: oldestReceivedAt,
     overdue: 0,
+    unknownUninstall: 0,
     ...overrides,
   };
 }
@@ -36,18 +40,23 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("when the privacy requests are counted", () => {
-  it("should ask for those needing a person, and those stuck for over three days, with Shopify's 30-day cutoff", async () => {
+  it("should ask for those needing a person, those stuck for over three days, and shop deletions with no usable uninstall time", async () => {
     const fake = scriptedDb({ select: { [REQUESTS]: [[]] } });
     await checkShopifyPrivacyDeadlines({ email: false }, { db: fake.db as never, now: () => NOW });
 
-    const where = fake.ops.find((op) => op.kind === "select" && op.table === REQUESTS)?.where;
-    expect(where?.params).toEqual([
+    const select = fake.ops.find((op) => op.kind === "select" && op.table === REQUESTS);
+    expect(select?.where?.params).toEqual([
       "manual_review", "blocked_dependency", "blocked_legal_retention", "failed_terminal", "failed",
       "received", "processing", "failed_retryable", "awaiting_delivery",
       // Received before this, encoded by the column (UTC), not by the process's timezone.
       "2026-10-02 12:00:00.000",
-      "received", "processing", "failed_retryable", "awaiting_delivery", "shop/redact",
+      "received", "processing", "failed_retryable", "awaiting_delivery",
     ]);
+    // In flight with no usable uninstall time: listed at once, not when stuck.
+    expect(select?.where?.sql).toContain(
+      "(`shopify_privacy_requests`.`topic` = 'shop/redact' AND (`shopify_connector_stores`.`uninstalledAt` IS NULL OR `shopify_connector_stores`.`uninstalledAt` > `shopify_privacy_requests`.`receivedAt`))",
+    );
+    expect(select?.fields).toEqual(["topic", "status", "requests", "oldestReceivedAt", "earliestDeadlineFrom", "overdue", "unknownUninstall"]);
   });
 
   it("should encode the overdue cutoff in the column's UTC form", () => {
@@ -85,13 +94,13 @@ describe("when the owner's message is written", () => {
       ],
       NOW,
     );
-    expect(message?.title).toBe("Shopify privacy requests OVERDUE: 1 past Shopify's 30-day deadline");
+    expect(message?.title).toBe("Shopify privacy requests OVERDUE: 1 past the 30-day deadline");
     expect(message?.requests).toBe(5);
     expect(message?.content).toContain("- customers/redact · failed_terminal: 2 request(s); oldest received 2026-08-26, OVERDUE since 2026-09-25");
-    expect(message?.content).toContain("- shop/redact · manual_review: 3 request(s); oldest received 2026-09-30; original uninstall deadline UNKNOWN");
-    expect(message?.content).not.toContain("due by 2026-10-30");
-    expect(message?.content).toContain("no timeliness PASS");
-    expect(message?.content).toContain("30 days of uninstall");
+    expect(message?.content).toContain("- shop/redact · manual_review: 3 request(s); oldest received 2026-09-30, due by 2026-10-30 (25 days left)");
+    // Which count is Shopify's and which is ours.
+    expect(message?.content).toContain("Shopify requires each request to be completed within 30 days of receipt.");
+    expect(message?.content).toContain("we also count 30 days from the uninstall, our own stricter rule, and the earlier date applies");
     expect(message?.content).toContain("48-hour webhook delay or retry does not extend");
     expect(message?.content).toContain("Shop redaction completes through a guarded durable worker; jobs that cannot pass its safety checks need manual review.");
   });
@@ -99,7 +108,23 @@ describe("when the owner's message is written", () => {
   it("should carry counts and dates only — no field from any request", () => {
     const message = describeShopifyPrivacyAttention([group()], NOW);
     expect(message?.title).toBe("Shopify privacy requests need action: 1");
-    expect(Object.keys(group()).sort()).toEqual(["oldestReceivedAt", "overdue", "requests", "status", "topic"]);
+    expect(Object.keys(group()).sort()).toEqual([
+      "earliestDeadlineFrom", "oldestReceivedAt", "overdue", "requests", "status", "topic", "unknownUninstall",
+    ]);
+  });
+
+  it("should count a shop deletion with a recorded uninstall from the uninstall", () => {
+    // Received five days ago, uninstalled seven days ago: due two days sooner than by receipt.
+    const message = describeShopifyPrivacyAttention([group({ earliestDeadlineFrom: new Date(NOW.getTime() - 7 * DAY) })], NOW);
+    expect(message?.content).toContain("- shop/redact · manual_review: 1 request(s); oldest received 2026-09-30, due by 2026-10-28 (23 days left)");
+    expect(message?.content).not.toContain("no recorded uninstall time");
+  });
+
+  it("should say when a shop deletion's uninstall time is unknown, and that it may be due sooner", () => {
+    const message = describeShopifyPrivacyAttention([group({ requests: 2, unknownUninstall: 2 })], NOW);
+    expect(message?.content).toContain(
+      "- shop/redact · manual_review: 2 request(s); oldest received 2026-09-30, due by 2026-10-30 (25 days left); 2 with no recorded uninstall time, so counted here from receipt and possibly due sooner: check when the app was uninstalled",
+    );
   });
 });
 

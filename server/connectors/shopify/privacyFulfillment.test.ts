@@ -7,7 +7,11 @@ import { SHOPIFY_PRIVACY_HOLDING_IDS, SHOPIFY_PRIVACY_HOLDINGS, type ShopifyPriv
 import { shopifyPrivacyPlanDigest, type ShopifyPrivacyPlan } from "../../../tools/shopifyPrivacyDisposition";
 import {
   executeShopifyPrivacyFulfillment,
+  isValidPrivacyHoldingReceipt,
+  privacyFulfillmentOperationKey,
   SHOPIFY_PRIVACY_FULFILLMENT_PRODUCTION_ENABLED,
+  type PrivacyFulfillmentCheckpoint,
+  type PrivacyFulfillmentClaim,
   type PrivacyFulfillmentDeps,
   type PrivacyFulfillmentOperation,
   type PrivacyHoldingReceipt,
@@ -412,5 +416,105 @@ describe("resumable fulfillment using actual coordinator and journal domain logi
     expect(SHOPIFY_PRIVACY_FULFILLMENT_PRODUCTION_ENABLED).toBe(false);
     const h = harness(); h.deps.adapters = {};
     expect(await h.run()).toMatchObject({ status: "manual_review", fulfillmentComplete: false });
+  });
+});
+
+describe("when a plan would let a request be marked done when it is not", () => {
+  it("should park an access request whose plan keeps records under a lawful hold, rather than finish it", async () => {
+    // A hold keeps records back; an access request must disclose them, so
+    // finishing would tell the merchant it was answered while records were withheld.
+    const plan = syntheticPrivacyAcceptance("customers/data_request").plan;
+    const hold = syntheticLawfulHold("storage_copies").plan.holdings.find(h => h.hold)!.hold!;
+    hold.retainUntil = "2026-12-20T00:00:00.000Z"; // otherwise a valid, current hold
+    const held = plan.holdings.find(h => h.id === "settlement_projection")!;
+    held.disposition = "accepted_lawful_hold";
+    held.hold = hold;
+    const h = harness(plan);
+    expect(await h.run()).toMatchObject({ status: "manual_review", code: "access_disposition_invalid", fulfillmentComplete: false });
+    expect(h.read().effects).toEqual([]);
+    expect(h.read().journal).toMatchObject({ parentStatus: "manual_review", completedAt: null, decision: null });
+  });
+
+  it.each(["absent", "not_applicable"] as const)("should park a holding marked %s that found records, rather than erase nothing", async disposition => {
+    const plan = syntheticPrivacyAcceptance().plan;
+    const holding = plan.holdings.find(h => h.id === "service_logs")!;
+    holding.disposition = disposition; // still 2 records found
+    const h = harness(plan);
+    expect(await h.run()).toMatchObject({ status: "manual_review", code: "absence_has_records", deletionComplete: false });
+    expect(h.read().effects).toEqual([]);
+    expect(h.read().journal).toMatchObject({ parentStatus: "manual_review", completedAt: null, decision: null });
+  });
+
+  it("should park a request whose deadline cannot be worked out, before any effect", async () => {
+    // An uninstall time after the shop/redact arrived cannot be this request's.
+    const h = harness(syntheticPrivacyAcceptance("shop/redact").plan);
+    expect(await h.run("2026-12-02T00:00:00.000Z")).toMatchObject({ status: "manual_review", code: "deadline_time_invalid", deadline: { status: "invalid_time" } });
+    expect(h.read().effects).toEqual([]);
+    expect(h.read().journal).toMatchObject({ parentStatus: "manual_review", completedAt: null });
+  });
+});
+
+describe("when a holding receipt is checked", () => {
+  const plan = syntheticPrivacyAcceptance().plan;
+  const claim: PrivacyFulfillmentClaim = {
+    scope: plan.scope, planDigest: shopifyPrivacyPlanDigest(plan), bindingDigest: syntheticDigest("binding"),
+    leaseId: "synthetic-lease", generation: 1, expectedParentStatus: "processing",
+  };
+  const absent = { ...plan.holdings.find(h => h.id === "service_logs")!, disposition: "absent" as const, recordsFound: 0 };
+  const key = privacyFulfillmentOperationKey(claim, absent.id);
+  const receipt = (recordsFound: number): PrivacyHoldingReceipt => ({
+    holding: absent.id, scope: plan.scope, planDigest: claim.planDigest, operationKey: key, status: "executed",
+    recordsFound, deleted: 0, retained: 0, disclosed: 0, remainingUnaccounted: 0,
+    executionEvidence: syntheticDigest("effect"), facets: absent.coveredFacets.map(name => ({ name, evidence: syntheticDigest(`facet:${name}`) })),
+  });
+
+  it("should accept an absent holding that found nothing", () => {
+    expect(isValidPrivacyHoldingReceipt(receipt(0), claim, absent, key)).toBe(true);
+  });
+
+  it("should refuse a receipt whose records were neither deleted nor retained, though it reports none unaccounted", () => {
+    expect(isValidPrivacyHoldingReceipt(receipt(5), claim, { ...absent, recordsFound: 5 }, key)).toBe(false);
+  });
+});
+
+describe("when the journal is asked to act out of order", () => {
+  function claimInput(h: ReturnType<typeof harness>) {
+    return { scope: h.plan.scope, planDigest: shopifyPrivacyPlanDigest(h.plan), bindingDigest: syntheticDigest("binding"), expectedParentStatus: "processing" as const };
+  }
+  function intentFor(claim: PrivacyFulfillmentClaim, adapter = "adapter"): PrivacyFulfillmentCheckpoint {
+    return { scope: claim.scope, planDigest: claim.planDigest, bindingDigest: claim.bindingDigest, operationKey: syntheticDigest("operation"),
+      adapterRevision: syntheticDigest(adapter), state: "intent", receipt: null };
+  }
+
+  it.each(["completed", "blocked_legal_retention", "manual_review", "failed_terminal"])("should not claim a %s request, even when its parent reads processing", async childStatus => {
+    // Only the child's own status stops a finished fulfilment from running again
+    // if other code ever moves the parent back to processing.
+    const h = harness();
+    h.update(s => { s.journal.childStatus = childStatus; });
+    const before = h.read();
+    expect(await h.deps.repository.claim(claimInput(h))).toBeNull();
+    expect(h.read()).toEqual(before);
+  });
+
+  it("should refuse a second, different intent for one operation and keep the first", async () => {
+    const h = harness();
+    const claim = (await h.deps.repository.claim(claimInput(h)))!;
+    const first = intentFor(claim);
+    await h.deps.repository.intent(claim, first);
+    await h.deps.repository.intent(claim, structuredClone(first)); // the same intent again is harmless
+    await expect(h.deps.repository.intent(claim, intentFor(claim, "different-adapter"))).rejects.toThrow("checkpoint_conflict");
+    expect(h.read().journal.checkpoints[first.operationKey]).toEqual(first);
+  });
+
+  it("should refuse to settle an operation that never recorded an intent", async () => {
+    // Write-ahead: an effect with no recorded intent could not be recovered after a crash.
+    const h = harness();
+    const claim = (await h.deps.repository.claim(claimInput(h)))!;
+    const settled: PrivacyFulfillmentCheckpoint = { ...intentFor(claim), state: "settled",
+      receipt: { status: "delivered", verifiedStoreOwnerEvidence: syntheticDigest("owner"), deliveryEvidence: syntheticDigest("delivery"),
+        artifactDigest: syntheticDigest("artifact"), deliveredArtifactDigest: syntheticDigest("artifact"), bytesExpected: 1, bytesDelivered: 1,
+        deliveredAt: "2026-12-08T12:00:00.000Z" } };
+    await expect(h.deps.repository.settle(claim, settled)).rejects.toThrow("checkpoint_conflict");
+    expect(h.read().journal.checkpoints).toEqual({});
   });
 });

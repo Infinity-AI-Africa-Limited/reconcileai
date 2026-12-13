@@ -45,6 +45,8 @@ vi.mock("../../_core/tenantKeys", () => ({
   ),
 }));
 
+import { SQL } from "drizzle-orm";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import type express from "express";
 import { validateCustomerPrivacySelectors } from "./privacySelectors";
 import { declaredShopDomain, handleShopifyWebhook, isStaleUninstall } from "./webhooks";
@@ -161,6 +163,37 @@ describe("when an app/uninstalled delivery arrives", () => {
     const res = await run();
     expect(res.body).toMatchObject({ status: "duplicate" });
     expect(fake.writes("delete", TOKENS)).toEqual([]);
+  });
+
+  // The shop/redact deadline is counted from this time (privacyDeadlineContract.ts).
+  function recordedUninstall(fake: ReturnType<typeof scriptedDb>) {
+    const value = fake.writes("update", STORES)[0]?.data;
+    const uninstalledAt = value && !Array.isArray(value) ? value.uninstalledAt : undefined;
+    if (!(uninstalledAt instanceof SQL)) throw new Error("uninstalledAt was not written as an SQL expression");
+    return new MySqlDialect().sqlToQuery(uninstalledAt);
+  }
+
+  it("should record Shopify's trigger time, keeping a time already recorded for this installation", async () => {
+    const { fake, run } = uninstall("2026-09-21T08:00:00.877041743Z");
+    await run();
+    const recorded = recordedUninstall(fake);
+    // COALESCE keeps an earlier time: a later delivery cannot move the deadline.
+    expect(recorded.sql).toBe("COALESCE(`shopify_connector_stores`.`uninstalledAt`, ?)");
+    // Shopify's time, encoded by the column in UTC; not our processing time.
+    expect(recorded.params).toEqual(["2026-09-21 08:00:00.877"]);
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["unreadable", "not a date"],
+  ])("should leave the uninstall time unknown when Shopify's trigger time is %s", async (_case, header) => {
+    const fake = scriptedDb({ select: { [STORES]: [[store]], [EVENTS]: [[{ status: "received" }]] } });
+    state.db = fake.db;
+    const headers: Record<string, string> = header === undefined ? {} : { "x-shopify-triggered-at": header };
+    expect((await delivery("app/uninstalled", { id: 1, myshopify_domain: SHOP }, headers).run()).statusCode).toBe(200);
+    // The uninstall still applies; only its time is unknown.
+    expect(fake.writes("update", STORES)[0]?.data).toMatchObject({ status: "uninstalled" });
+    expect(recordedUninstall(fake)).toEqual({ sql: "COALESCE(`shopify_connector_stores`.`uninstalledAt`, NULL)", params: [] });
   });
 });
 

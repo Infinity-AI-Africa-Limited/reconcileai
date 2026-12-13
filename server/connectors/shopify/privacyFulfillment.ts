@@ -149,12 +149,20 @@ function invalidPlan(plan: ShopifyPrivacyPlan, now: Date): string | null {
   }
   return null;
 }
+/**
+ * A holding receipt that matches this claim and plan, and accounts for every
+ * record it found: each one deleted or retained (a disclosed record is also
+ * retained). The adapter's own `remainingUnaccounted` is not enough on its
+ * own: a receipt reporting records found, none deleted or retained and nothing
+ * unaccounted would otherwise pass for any holding the plan calls absent.
+ */
 export function isValidPrivacyHoldingReceipt(raw: unknown, claim: PrivacyFulfillmentClaim, h: HoldingPlan, key: string): raw is PrivacyHoldingReceipt {
   const parsed = shopifyPrivacyExecutionSchema.shape.receipts.element.safeParse(raw);
   if (!parsed.success) return false;
   const r = parsed.data;
   return sameScope(r.scope, claim.scope) && r.planDigest === claim.planDigest && r.operationKey === key && r.holding === h.id &&
     r.status === "executed" && r.recordsFound === h.recordsFound && r.remainingUnaccounted === 0 &&
+    r.deleted + r.retained === r.recordsFound &&
     r.deleted === (h.disposition === "delete" ? h.recordsFound : 0) &&
     r.retained === (["disclose", "accepted_lawful_hold"].includes(h.disposition) ? h.recordsFound : 0) &&
     r.disclosed === (h.disposition === "disclose" ? h.recordsFound : 0) &&

@@ -17,6 +17,7 @@ export default defineConfig({
       "server/connectors/shopify/privacyDeadlineContract.test.ts",
       "server/connectors/shopify/privacyCompletion.test.ts",
       "server/connectors/shopify/privacyDeadlines.test.ts",
+      "server/connectors/shopify/uninstallTime.test.ts",
       "server/connectors/shopify/privacyQueue.test.ts",
       "server/connectors/shopify/customerRedaction.test.ts",
       "server/connectors/shopify/privacySelectors.test.ts",

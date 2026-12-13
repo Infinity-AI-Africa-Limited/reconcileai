@@ -88,6 +88,7 @@
     "server/connectors/shopify/refundSync.db.test.ts",
     "server/connectors/shopify/syncOrchestrator.test.ts",
     "server/connectors/shopify/tokenStore.test.ts",
+    "server/connectors/shopify/uninstallTime.test.ts",
     "server/connectors/shopify/webhookBody.test.ts",
     "server/connectors/shopify/webhooks.test.ts",
     "server/connectors/shopline/billingChargeIdempotency.test.ts",

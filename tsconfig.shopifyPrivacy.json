@@ -11,6 +11,8 @@
     "server/connectors/shopify/privacyDeadlineContract.test.ts",
     "server/connectors/shopify/privacyCompletion.test.ts",
     "server/connectors/shopify/privacyDeadlines.test.ts",
+    "server/connectors/shopify/uninstallTime.ts",
+    "server/connectors/shopify/uninstallTime.test.ts",
     "tools/vitest.shopifyPrivacy.config.ts"
   ]
 }
