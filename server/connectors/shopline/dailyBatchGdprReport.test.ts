@@ -2,8 +2,9 @@
  * The daily batch re-reports open SHOPLINE GDPR requests every day, whatever
  * the stores' state. A shop/redact arrives after its store is uninstalled, so
  * a batch that finds no active store is exactly when one is open. The report
- * stays out of the batch's response, which the scheduler prints to a public
- * workflow log. (Greptile on #221: nothing pinned the call's position.)
+ * stays out of the batch's response, which holds store counts only and goes to
+ * a public workflow (scheduledResponses.ts). (Greptile on #221: nothing pinned
+ * the call's position.)
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { scriptedDb } from "../shopify/scriptedDb.testkit";

@@ -155,11 +155,39 @@ jobs:
             echo "Authenticating with: $SECRET_SOURCE (no OIDC token available)"
           fi
 
-          code=$(curl -sS -o /tmp/resp -w "%{http_code}" --max-time 600 -X POST \
+          # The response is NEVER printed. This repository is public, so anyone
+          # signed in to GitHub can read this log for 90 days, and until
+          # December 2026 this step printed every response whole: our stores'
+          # names and order counts, and during one outage, stack frames. Only
+          # the counts named below are read from it, and only as whole numbers.
+          # Per-store results are in the server log (Railway): search
+          # "[$HANDLER] store=".
+          RESP="${RUNNER_TEMP:-/tmp}/shopline-response.json"
+          code=$(curl -sS -o "$RESP" -w "%{http_code}" --max-time 600 -X POST \
             ${SYNC_SECRET:+-H "x-sync-secret: $SYNC_SECRET"} \
             ${OIDC_TOKEN:+-H "Authorization: Bearer $OIDC_TOKEN"} \
             "$BASE_URL/$HANDLER$QUERY")
-          echo "HTTP $code"; cat /tmp/resp; echo
+          echo "HTTP $code"
+          # GitHub's Ubuntu runners include jq. Without it every count below
+          # would read "?", so say what is actually wrong.
+          if ! command -v jq >/dev/null; then
+            echo "::error::jq is not installed on this runner, so the response cannot be read."
+            exit 1
+          fi
+          # A whole number the response holds at this path ("a" or "a.b"), as
+          # plain digits, or "?" when it holds anything else there, or is not
+          # one JSON value. jq 1.7 prints a number as it was written, so 5.0
+          # stays "5.0" and 1e2 "1E+2", which the -gt test below cannot read:
+          # "+ 0" makes jq print it afresh, and the digits check refuses
+          # whatever else gets through.
+          count() {
+            local n
+            n=$(jq -rs --arg key "$1" \
+              'if length == 1 then .[0] | getpath($key | split(".")) | if type == "number" and . >= 0 and . == floor and . < 1e15 then . + 0 | tostring else "?" end else "?" end' \
+              "$RESP" 2>/dev/null) || n="?"
+            [[ "$n" =~ ^[0-9]+$ ]] || n="?"
+            echo "$n"
+          }
           if [ "$code" = "403" ]; then
             echo "::error::403 forbidden — the secret this workflow sent ($SECRET_SOURCE) no longer matches the server's CRON_SECRET."
             echo "Fix: copy the CURRENT CRON_SECRET from Railway into"
@@ -172,7 +200,54 @@ jobs:
             echo "Rotation runbook: CLAUDE.md §18."
             exit 1
           fi
-          if [ "$code" != "200" ]; then
-            echo "::error::Unexpected status $code from $BASE_URL/$HANDLER"
+          if [ "$code" = "400" ] && [ -n "$CATCH_UP_FROM" ]; then
+            echo "::error::The server refused catch_up_from. It must be a real UTC instant, in the past, and within the last 90 days."
             exit 1
           fi
+          if [ "$code" != "200" ]; then
+            # A database error's code names no store, so it is printed. Any
+            # other error text stays in the server log.
+            reason=$(jq -rs 'if length == 1 and (.[0] | type) == "object" and (.[0].error | type) == "string" and (.[0].error | test("^database error( \\([A-Z0-9_]{1,64}\\))?$")) then .[0].error else "" end' "$RESP" 2>/dev/null || true)
+            echo "::error::Unexpected status $code from $BASE_URL/$HANDLER${reason:+ ($reason)}"
+            echo "The cause is in the server log (Railway): search \"[$HANDLER]\"."
+            exit 1
+          fi
+          skipped=$(jq -rs 'if length == 1 and (.[0] | type) == "object" and .[0].skipped == "no_active_stores" then "yes" else "" end' "$RESP" 2>/dev/null || true)
+          if [ "$skipped" = "yes" ]; then
+            echo "No active SHOPLINE stores: nothing to do."
+            exit 0
+          fi
+          if [ -n "$CATCH_UP_FROM" ]; then
+            echo "Catch-up: $(count catchUpRewind.storesRewound) store(s) rewound to $CATCH_UP_FROM."
+          fi
+
+          if [ "$HANDLER" = "shoplineWebhookReconciler" ]; then
+            stores=$(count storesChecked)
+            failed=$(count totalErrors)
+            echo "Stores checked: $stores. Errors: $failed."
+            echo "Topics missing: $(count totalMissing); re-registered: $(count totalRegistered)."
+            echo "Subscriptions listed: $(count subscriptionsListed); at an API version other than the pinned one: $(count subscriptionsNotPinned)."
+          else
+            stores=$(count storesProcessed)
+            failed=$(count failCount)
+            echo "Stores: $stores processed, $(count successCount) synced, $failed failed."
+            if [ "$HANDLER" = "shoplineSyncCycle" ]; then
+              echo "Caught up to now: $(count caughtUpCount) of $stores. A store still behind resumes on the next poll."
+            fi
+          fi
+          if [ "$stores" = "?" ] || [ "$failed" = "?" ]; then
+            echo "::error::HTTP 200, but the response did not hold the expected counts."
+            echo "The cause is in the server log (Railway): search \"[$HANDLER]\"."
+            exit 1
+          fi
+          if [ "$failed" -gt 0 ]; then
+            # Until December 2026 this passed, and the failure showed only in
+            # the printed response. Nothing is printed now, so the run fails.
+            echo "::error::$failed failure(s) across $stores store(s). Which store, and why, is in the server log (Railway): search \"[$HANDLER] store=\"."
+            exit 1
+          fi
+          undated=$(count storesWithUndatedRows)
+          if [ "$undated" != "?" ] && [ "$undated" -gt 0 ]; then
+            echo "::warning::$undated store(s) skipped rows they could not date, so their sync is partial. Which, and how many rows, is in the server log (Railway): search \"[$HANDLER] store=\"."
+          fi
+          echo "Per-store results are in the server log (Railway): search \"[$HANDLER] store=\"."

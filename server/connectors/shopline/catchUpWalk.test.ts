@@ -6,9 +6,13 @@
  * by that: a store dark for three days is walked forward from its watermark one
  * day at a time. Until 2026-10-27 the poll clamped its window to the last 24
  * hours, so everything older than a day at recovery was never fetched.
+ *
+ * Each store's walk (steps, window, caughtUp) is read from the server log,
+ * where the handler writes it. The response holds store counts only
+ * (scheduledResponses.ts).
  */
 import type { Request, Response } from "express";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import type { SyncOptions, SyncReport } from "./syncOrchestrator";
 
 type StoreFixture = {
@@ -113,6 +117,20 @@ async function poll(query: Record<string, string> = {}) {
   return { status, body };
 }
 
+let logSpies: MockInstance[] = [];
+
+/** Every line the handler logged, at any level. */
+function loggedLines(): string[] {
+  return logSpies.flatMap((spy) => spy.mock.calls.map((args) => args.map(String).join(" ")));
+}
+
+/** The one line the handler logged for this store. */
+function storeLine(handle: string): string {
+  const lines = loggedLines().filter((line) => line.includes(`store=${handle} `));
+  expect(lines).toHaveLength(1);
+  return lines[0];
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
@@ -120,10 +138,14 @@ beforeEach(() => {
   state.windows = [];
   state.calls = [];
   state.onStep = () => undefined;
+  logSpies = (["log", "info", "warn", "error"] as const).map((level) =>
+    vi.spyOn(console, level).mockImplementation(() => {}),
+  );
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  for (const spy of logSpies) spy.mockRestore();
 });
 
 describe("when a store has been dark for three days", () => {
@@ -154,13 +176,10 @@ describe("when a store has been dark for three days", () => {
       state.calls.slice(0, -1).map((c) => new Date((c.to as Date).getTime() - 24 * HOUR)),
     );
     expect(state.calls.at(-1)?.holdOrdersFrom).toBeUndefined();
-    expect(body).toMatchObject({ ok: true, successCount: 1, failCount: 0 });
-    expect((body.reports as Array<Record<string, unknown>>)[0]).toMatchObject({
-      steps: 4,
-      caughtUp: true,
-      orders: 4,
-      window: { from: windows[0].from.toISOString(), to: NOW.toISOString() },
-    });
+    expect(body).toMatchObject({ ok: true, successCount: 1, failCount: 0, caughtUpCount: 1 });
+    expect(storeLine("store-1")).toContain(
+      `store=store-1 read 4 step(s) ${windows[0].from.toISOString()}..${NOW.toISOString()} caughtUp=true orders=4 `,
+    );
   });
 
   it("should stop at a failed step, so the next poll resumes from the last one that succeeded", async () => {
@@ -170,13 +189,8 @@ describe("when a store has been dark for three days", () => {
     const { body } = await poll();
 
     expect(state.windows).toHaveLength(2);
-    expect(body).toMatchObject({ successCount: 0, failCount: 1 });
-    expect((body.reports as Array<Record<string, unknown>>)[0]).toMatchObject({
-      success: false,
-      steps: 2,
-      caughtUp: false,
-      error: "SHOPLINE answered 503",
-    });
+    expect(body).toMatchObject({ successCount: 0, failCount: 1, caughtUpCount: 0 });
+    expect(storeLine("store-1")).toMatch(/store=store-1 FAILED after 2 step\(s\) \S+: SHOPLINE answered 503$/);
   });
 
   it("should take further steps only within the poll's time budget, but always every store's first", async () => {
@@ -192,8 +206,10 @@ describe("when a store has been dark for three days", () => {
     const perStore = (id: number) => state.windows.filter((w) => w.store === id).length;
     expect(perStore(1)).toBe(2); // 40s, then 80s: over budget, stop
     expect(perStore(2)).toBe(1); // over budget already, but its first step still runs
-    const reports = body.reports as Array<Record<string, unknown>>;
-    expect(reports.map((r) => r.caughtUp)).toEqual([false, false]);
+    expect(storeLine("store-1")).toContain("read 2 step(s)");
+    expect(storeLine("store-1")).toContain("caughtUp=false");
+    expect(storeLine("store-2")).toContain("read 1 step(s)");
+    expect(storeLine("store-2")).toContain("caughtUp=false");
     expect(body).toMatchObject({ successCount: 2, caughtUpCount: 0 });
   });
 });
@@ -208,6 +224,15 @@ describe("when a store is current", () => {
     expect(state.windows).toEqual([
       { store: 1, from: new Date(watermark.getTime() - 5 * MINUTE), to: NOW },
     ]);
+  });
+
+  it("should log no line for it on a routine poll, since nothing about it needs looking at", async () => {
+    state.stores = [store(1, new Date(NOW.getTime() - 10 * MINUTE))];
+
+    const { body } = await poll();
+
+    expect(body).toMatchObject({ successCount: 1, caughtUpCount: 1 });
+    expect(loggedLines().filter((line) => line.includes("store=store-1 "))).toEqual([]);
   });
 });
 
@@ -229,6 +254,12 @@ describe("when an operator points the poll back at an earlier instant", () => {
     expect(state.windows.filter((w) => w.store === 2)).toEqual([
       { store: 2, from: new Date(NOW.getTime() - 24 * HOUR), to: NOW },
     ]);
+    // Every store gets a line on an operator's catch-up run, a routine one
+    // included: CLAUDE.md §2B.7 sends the operator to each store's steps and
+    // caughtUp, and the response no longer carries them.
+    expect(storeLine("store-1")).toContain("caughtUp=true");
+    expect(storeLine("store-2")).toContain(`read 1 step(s) ${new Date(NOW.getTime() - 24 * HOUR).toISOString()}..`);
+    expect(storeLine("store-2")).toContain("caughtUp=true");
   });
 
   it.each([

@@ -5,9 +5,33 @@
  *   1. shoplineSyncCycle — 15-min polling fallback: catches each store up from
  *      its watermark, walking a long gap forward a day at a time
  *   2. shoplineDailyBatch — daily re-read of the last 24h
- *   3. shoplineWebhookReconciler — daily webhook subscription health check
+ *   3. shoplineWebhookReconciler — webhook subscription health check, every
+ *      6 hours
  *
  * All handlers follow the existing syncAuthorized(req) pattern.
+ *
+ * What they answer, and where the detail goes. Their caller is the scheduler
+ * workflow (.github/workflows/shopline-sync.yml), and `origin` is a public
+ * repository: anyone signed in to GitHub can read its Actions logs for 90 days.
+ * Until December 2026 that workflow printed each response whole. So every run
+ * published our stores' handles and their order and payment counts. During the
+ * October 2026 outage it also published stack frames.
+ *
+ * So a response holds counts of STORES, and nothing that names or measures one:
+ * - no store handle, window, per-store error or stack;
+ * - no totals of orders, payments or exceptions either. With one real merchant
+ *   among our own test stores, a total IS that merchant's figure;
+ * - a failure carries a database error's code, or "internal error"
+ *   (`failureBody`).
+ *
+ * Each answer's fields are listed in scheduledResponses.ts, and the answer is
+ * typed against that list, so a field added here without being listed there
+ * does not compile.
+ *
+ * Per-store results go to the server log (Railway), which only the team reads:
+ * `logStoreWalk`, `logStoreBatch` and `logStoreWebhooks` say which stores get a
+ * line. The workflow also prints only the counts it names, so the two layers
+ * each hold on their own.
  */
 import type { Request, Response } from "express";
 import { eq, and } from "drizzle-orm";
@@ -16,17 +40,41 @@ import { slConnectorStores } from "../../../drizzle/connector_schema";
 import { rewindCatchUp, runSyncCycle, SHOPLINE_BACKFILL_DAYS, type SyncReport } from "./syncOrchestrator";
 import { listWebhooks, registerWebhook, type ShoplineApiOptions } from "./apiClient";
 import { getValidToken } from "./tokenStore";
-import { replayStalledWebhookEvents, type WebhookReplaySummary } from "./webhookHandler";
+import { replayStalledWebhookEvents } from "./webhookHandler";
 import { reportOpenShoplineGdprRequests } from "./gdprDeadlines";
+import type { CatchUpRewind, ScheduledResponse } from "./scheduledResponses";
 import {
+  SHOPLINE_API_VERSION,
   SHOPLINE_BILLING_WEBHOOK_TOPICS,
   SHOPLINE_WEBHOOK_TOPICS,
 } from "../../../shared/shoplineConstants";
 import { ENV } from "../../_core/env";
 import { loggableError } from "../../dbErrors";
-import { stackFrames, errorSummary } from "../../errorText";
+import { stackFrames, errorSummary, isDatabaseError } from "../../errorText";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * A handler's failure as its response carries it: a database error by its code
+ * (`errorSummary`), anything else as "internal error". The handler logs the
+ * error and where it was thrown just before sending this.
+ *
+ * Any other error's message is withheld, not judged safe. These handlers catch
+ * each store's failure separately, so what reaches here should come from the
+ * database. Nothing makes a future store-level message stay out of this path,
+ * though, and the response is not the place to find out.
+ */
+function failureBody(err: unknown): { error: string; timestamp: string } {
+  return {
+    error: isDatabaseError(err) ? errorSummary(err) : "internal error",
+    timestamp: new Date().toISOString(),
+  };
+}
+
+/** How many reports skipped rows they could not date: a partial sync that still succeeded. */
+function storesWithUndatedRows(reports: SyncReport[]): number {
+  return reports.filter((r) => (r.undatedRowsSkipped ?? 0) > 0).length;
+}
 
 interface StoreRow {
   id: number;
@@ -228,6 +276,38 @@ async function catchUpStore(store: StoreRow, now: Date, pollStartedAt: number): 
   };
 }
 
+/**
+ * One store's walk, in the server log (the response holds counts only).
+ *
+ * A walk gets a line when it failed, read more than one step, did not reach
+ * now, or skipped rows it could not date. A routine walk gets one only when
+ * `everyStore` is set: an operator's catch-up run, after which every store's
+ * `steps` and `caughtUp` are wanted (CLAUDE.md §2B.7).
+ */
+function logStoreWalk(walk: StoreCatchUp, everyStore: boolean): void {
+  const r = walk.report;
+  const window = `${r.window.from.toISOString()}..${r.window.to.toISOString()}`;
+  if (!r.success) {
+    console.error(
+      `[shoplineSyncCycle] store=${r.storeHandle} FAILED after ${walk.steps} step(s) ${window}: ${r.error ?? "unknown error"}`,
+    );
+    return;
+  }
+  const undatedSkipped = r.undatedRowsSkipped ?? 0;
+  const routine = walk.steps === 1 && walk.caughtUp && undatedSkipped === 0;
+  if (routine && !everyStore) return;
+  const line =
+    `[shoplineSyncCycle] store=${r.storeHandle} read ${walk.steps} step(s) ${window} caughtUp=${walk.caughtUp} ` +
+    `orders=${r.ordersIngested} payments=${r.paymentsIngested} payouts=${r.payoutsIngested} ` +
+    `matched=${r.matchedCount} exceptions=${r.exceptionCount} undatedSkipped=${undatedSkipped}` +
+    (r.degradedLegs?.length ? ` degraded=${r.degradedLegs.join(",")}` : "") +
+    ` durationMs=${r.durationMs}`;
+  // Rows dropped for an unreadable date leave the period looking complete while
+  // money is missing from it, so they are a warning, not routine.
+  if (undatedSkipped > 0) console.warn(line);
+  else console.info(line);
+}
+
 // ─── 1. Incremental Sync (15-min polling fallback) ───────────────────────────
 
 /** `YYYY-MM-DDTHH:MM[:SS[.mmm]]Z` — UTC only, so no offset can be misread. */
@@ -293,11 +373,13 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
     // Deliberately inside the existing 15-minute cycle rather than on its own
     // schedule: a recovery path gated on someone remembering to configure a
     // cron is a recovery path that is not there.
-    let replay: WebhookReplaySummary | null = null;
+    //
+    // Its counts are logged, not returned: they count one store's deliveries
+    // as readily as many (see the header).
     const replayDb = await getDb();
     if (replayDb) {
       try {
-        replay = await replayStalledWebhookEvents(replayDb);
+        const replay = await replayStalledWebhookEvents(replayDb);
         if (replay.examined > 0) {
           console.log(
             `[shoplineSyncCycle] webhook replay: examined=${replay.examined} processed=${replay.processed} failed=${replay.failed} dlq=${replay.movedToDlq}`,
@@ -312,7 +394,7 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
     // An operator pointing the poll back at an earlier instant. This is the
     // recovery for a gap that older code wrote past (rewindCatchUp). Done here,
     // before the stores are read, so this very poll starts walking from there.
-    let rewind: { to: string; storesRewound: number } | null = null;
+    let rewind: CatchUpRewind | null = null;
     if (catchUpFrom.value) {
       const db = await getDb();
       if (!db) throw new Error("Database unavailable — catchUpFrom was not applied");
@@ -325,7 +407,7 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
 
     const stores = await getActiveStores();
     if (stores.length === 0) {
-      res.json({ ok: true, skipped: "no_active_stores", webhookReplay: replay, catchUpRewind: rewind, durationMs: Date.now() - startedAt });
+      res.json({ ok: true, skipped: "no_active_stores", catchUpRewind: rewind, durationMs: Date.now() - startedAt });
       return;
     }
 
@@ -339,65 +421,34 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
 
     const successCount = reports.filter((r) => r.success).length;
     const failCount = reports.filter((r) => !r.success).length;
+    const caughtUpCount = walks.filter((w) => w.caughtUp).length;
+    const undatedStores = storesWithUndatedRows(reports);
 
-    for (const walk of walks) {
-      const r = walk.report;
-      if (!r.success) {
-        console.error(`[shoplineSyncCycle] store=${r.storeHandle} FAILED after ${walk.steps} step(s): ${r.error ?? "unknown error"}`);
-      } else if (walk.steps > 1 || !walk.caughtUp) {
-        // A walk longer than one step means the store had fallen behind, which
-        // is worth seeing even when every step succeeded.
-        console.info(
-          `[shoplineSyncCycle] store=${r.storeHandle} read ${walk.steps} step(s) ` +
-            `${r.window.from.toISOString()}..${r.window.to.toISOString()} caughtUp=${walk.caughtUp}`,
-        );
-      }
-    }
+    // Per store, here and nowhere else (see the header). An operator's catch-up
+    // run logs every store.
+    for (const walk of walks) logStoreWalk(walk, rewind !== null);
+    console.log(
+      `[shoplineSyncCycle] ${successCount}/${stores.length} store(s) OK, ${caughtUpCount} caught up, ` +
+        `${failCount} failed, ${undatedStores} skipped undated rows, ${Date.now() - startedAt}ms`,
+    );
 
-    res.json({
+    const answer: ScheduledResponse<"shoplineSyncCycle"> = {
       ok: true,
       storesProcessed: stores.length,
       successCount,
       failCount,
-      caughtUpCount: walks.filter((w) => w.caughtUp).length,
-      webhookReplay: replay,
+      // A store still behind after a successful walk resumes on the next poll.
+      caughtUpCount,
+      // A sync that skipped rows it could not date succeeds, but is partial.
+      // Which stores, and how many rows, is in the log.
+      storesWithUndatedRows: undatedStores,
       catchUpRewind: rewind,
-      totalOrders: reports.reduce((sum, r) => sum + r.ordersIngested, 0),
-      totalPayments: reports.reduce((sum, r) => sum + r.paymentsIngested, 0),
-      totalPayouts: reports.reduce((sum, r) => sum + r.payoutsIngested, 0),
-      totalExceptions: reports.reduce((sum, r) => sum + r.exceptionCount, 0),
-      // Rows dropped for an unreadable transaction date. An operator running
-      // this by hand must see a partial sync as partial.
-      totalUndatedSkipped: reports.reduce((sum, r) => sum + (r.undatedRowsSkipped ?? 0), 0),
       durationMs: Date.now() - startedAt,
-      // Per-store detail so an operator running this by hand sees WHICH store
-      // failed and why, without needing the log stream or a DB query.
-      reports: walks.map(({ report: r, steps, caughtUp }) => ({
-        store: r.storeHandle,
-        success: r.success,
-        window: { from: r.window.from.toISOString(), to: r.window.to.toISOString() },
-        // How many day-long steps this poll took, and whether they reached now.
-        // A store still behind after a successful walk resumes next poll.
-        steps,
-        caughtUp,
-        orders: r.ordersIngested,
-        payments: r.paymentsIngested,
-        payouts: r.payoutsIngested,
-        matched: r.matchedCount,
-        exceptions: r.exceptionCount,
-        undatedSkipped: r.undatedRowsSkipped ?? 0,
-        error: r.error ?? null,
-        durationMs: r.durationMs,
-      })),
-    });
+    };
+    res.json(answer);
   } catch (err) {
     console.error("[shoplineSyncCycle] fatal error:", { ...loggableError(err), frames: stackFrames(err) });
-    res.status(500).json({
-      error: errorSummary(err),
-      frames: stackFrames(err),
-      context: { url: req.url },
-      timestamp: new Date().toISOString(),
-    });
+    res.status(500).json(failureBody(err));
   }
 }
 
@@ -412,13 +463,13 @@ export async function handleShoplineSyncCycle(req: Request, res: Response): Prom
  * (`recordSyncOutcome`), so it can no longer hide the gap from the poll that
  * walks it.
  */
-export async function handleShoplineDailyBatch(req: Request, res: Response): Promise<void> {
+export async function handleShoplineDailyBatch(_req: Request, res: Response): Promise<void> {
   const startedAt = Date.now();
   // Open GDPR requests are re-reported every day until they are met. First, and
   // whatever the stores' state: a shop/redact arrives after its store is
   // uninstalled, so a batch with no active store is exactly when one is open.
-  // Background work: logged and emailed, never put in this response, which the
-  // scheduler prints to a public workflow log.
+  // Background work: logged and emailed, never put in this response, which
+  // holds store counts only (see the header).
   reportOpenShoplineGdprRequests();
   try {
     const stores = await getActiveStores();
@@ -465,41 +516,36 @@ export async function handleShoplineDailyBatch(req: Request, res: Response): Pro
     const totalReconciled = reports.reduce((sum, r) => sum + r.matchedCount, 0);
     const totalExceptions = reports.reduce((sum, r) => sum + r.exceptionCount, 0);
 
-    // Log summary for owner notification
+    // Per store, here and nowhere else (see the header). Until December 2026 a
+    // store's failure was reported only in the response, so nothing in the
+    // server log said which store failed or why.
+    for (const report of reports) logStoreBatch(report);
     console.log(
       `[shoplineDailyBatch] Completed: ${successCount}/${stores.length} stores OK, ` +
         `${totalReconciled} matched, ${totalExceptions} exceptions, ${Date.now() - startedAt}ms`,
     );
 
-    res.json({
+    const answer: ScheduledResponse<"shoplineDailyBatch"> = {
       ok: true,
       storesProcessed: stores.length,
       successCount,
       failCount,
-      totalOrders: reports.reduce((sum, r) => sum + r.ordersIngested, 0),
-      totalPayments: reports.reduce((sum, r) => sum + r.paymentsIngested, 0),
-      totalPayouts: reports.reduce((sum, r) => sum + r.payoutsIngested, 0),
-      totalReconciled,
-      totalExceptions,
-      totalUndatedSkipped: reports.reduce((sum, r) => sum + (r.undatedRowsSkipped ?? 0), 0),
+      storesWithUndatedRows: storesWithUndatedRows(reports),
       durationMs: Date.now() - startedAt,
-      reports: reports.map((r) => ({
-        store: r.storeHandle,
-        success: r.success,
-        matched: r.matchedCount,
-        exceptions: r.exceptionCount,
-        undatedSkipped: r.undatedRowsSkipped ?? 0,
-        error: r.error,
-      })),
-    });
+    };
+    res.json(answer);
   } catch (err) {
     console.error("[shoplineDailyBatch] fatal error:", { ...loggableError(err), frames: stackFrames(err) });
-    res.status(500).json({
-      error: errorSummary(err),
-      frames: stackFrames(err),
-      context: { url: req.url },
-      timestamp: new Date().toISOString(),
-    });
+    res.status(500).json(failureBody(err));
+  }
+}
+
+/** One store's daily re-read, in the server log when it failed or skipped rows. */
+function logStoreBatch(r: SyncReport): void {
+  if (!r.success) {
+    console.error(`[shoplineDailyBatch] store=${r.storeHandle} FAILED: ${r.error ?? "unknown error"}`);
+  } else if ((r.undatedRowsSkipped ?? 0) > 0) {
+    console.warn(`[shoplineDailyBatch] store=${r.storeHandle} skipped ${r.undatedRowsSkipped} undated row(s)`);
   }
 }
 
@@ -518,8 +564,8 @@ interface WebhookReconcileResult {
    * deliver each event twice. Subscriptions that exist only in that legacy
    * page may not be listed here at all.
    *
-   * Topics and versions only: the scheduler workflow prints this response
-   * into a public repository's Actions log.
+   * Logged per store (`logStoreWebhooks`), never returned: the response
+   * counts stores and subscriptions only (see the header).
    */
   subscriptions: Array<{ topic: string; apiVersion: string | null }>;
   /** How many listed subscriptions use each API version; `none` when SHOPLINE gave none. */
@@ -623,29 +669,52 @@ export async function handleShoplineWebhookReconciler(
     const totalMissing = results.reduce((sum, r) => sum + r.missingTopics.length, 0);
     const totalRegistered = results.reduce((sum, r) => sum + r.registeredCount, 0);
     const totalErrors = results.reduce((sum, r) => sum + r.errors.length, 0);
+    const subscriptionsListed = results.reduce((sum, r) => sum + r.subscriptions.length, 0);
+    const subscriptionsNotPinned = results.reduce(
+      (sum, r) => sum + r.subscriptions.filter((s) => s.apiVersion !== SHOPLINE_API_VERSION).length,
+      0,
+    );
 
+    // Every store, every run: the inventory the development-store rehearsal
+    // reads (CLAUDE.md §2B.14) lives here and nowhere else (see the header).
+    for (const result of results) logStoreWebhooks(result);
     if (totalErrors > 0) {
       console.warn(
         `[shoplineWebhookReconciler] ${totalErrors} errors across ${stores.length} stores`,
       );
     }
 
-    res.json({
+    const answer: ScheduledResponse<"shoplineWebhookReconciler"> = {
       ok: true,
       storesChecked: stores.length,
+      storesWithErrors: results.filter((r) => r.errors.length > 0).length,
       totalMissing,
       totalRegistered,
       totalErrors,
+      subscriptionsListed,
+      // Listed at a version other than SHOPLINE_API_VERSION, so created
+      // somewhere else. Which store and topic is in the log.
+      subscriptionsNotPinned,
       durationMs: Date.now() - startedAt,
-      results,
-    });
+    };
+    res.json(answer);
   } catch (err) {
     console.error("[shoplineWebhookReconciler] fatal error:", { ...loggableError(err), frames: stackFrames(err) });
-    res.status(500).json({
-      error: errorSummary(err),
-      frames: stackFrames(err),
-      context: { url: req.url },
-      timestamp: new Date().toISOString(),
-    });
+    res.status(500).json(failureBody(err));
   }
+}
+
+/**
+ * One store's subscriptions, in the server log: every topic SHOPLINE listed
+ * with its API version, what was missing and re-registered, and any error.
+ */
+function logStoreWebhooks(r: WebhookReconcileResult): void {
+  const versions = Object.entries(r.apiVersions).map(([version, n]) => `${version}:${n}`).join(",");
+  const listed = r.subscriptions.map((s) => `${s.topic}@${s.apiVersion ?? "none"}`).join(",");
+  const line =
+    `[shoplineWebhookReconciler] store=${r.storeHandle} listed=${r.existingCount} versions=${versions || "none"} ` +
+    `missing=${r.missingTopics.join(",") || "none"} registered=${r.registeredCount} subscriptions=${listed || "none"}` +
+    (r.errors.length > 0 ? ` errors=${r.errors.join(" | ")}` : "");
+  if (r.errors.length > 0) console.warn(line);
+  else console.info(line);
 }
