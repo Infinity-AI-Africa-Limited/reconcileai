@@ -5,6 +5,11 @@ import { BudgetError, validateBudgetKey, type BudgetStore } from "./budget";
 export interface AttemptClosureResult {
   closedAttempts: number;
   released: number;
+  /**
+   * Closed attempts whose call still holds budget: dispatched or unknown, so
+   * unconfirmed until a receipt arrives or the 24-hour close counts it at its
+   * maximum. Settled, closed and released calls hold nothing and are not counted.
+   */
   retained: number;
 }
 
@@ -45,7 +50,8 @@ export function createAttemptBudgetReconciler(
       if (reservation.organizationId !== organizationId ||
           reservation.runId !== runId || reservation.invocationKey !== key.invocationKey)
         throw new BudgetError("REQUEST_CONFLICT");
-      if (reservation.state === "released") continue;
+      if (reservation.state === "released" || reservation.state === "settled" ||
+          reservation.state === "closed_unconfirmed") continue;
       if (reservation.state !== "reserved") {
         result.retained++;
         continue;

@@ -26,6 +26,7 @@
     "server/execution/model/budgetStore.test.ts",
     "server/execution/model/budgetStore.db.test.ts",
     "server/execution/model/validator.test.ts",
+    "server/execution/model/unconfirmed.test.ts",
     "server/execution/activities.test.ts",
     "server/execution/core.test.ts",
     "server/execution/access.test.ts",

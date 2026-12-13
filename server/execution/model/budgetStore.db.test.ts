@@ -6,6 +6,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
@@ -18,7 +19,11 @@ import { admitRun, applyCommand, blockRun, claimRun, completeAttempt, dispatchAt
   failAttempt, prepareAttempt, recoverExpiredRun } from "../core";
 import type { ExecutionRun } from "../../../shared/durableExecution";
 import { createAttemptBudgetReconciler } from "./attemptClosure";
+import { createUnconfirmedMonitor, type OwnerAlert } from "./unconfirmed";
 import {
+  UNCONFIRMED_CLOSE_AFTER_MS,
+  UNCONFIRMED_PAUSE_THRESHOLD,
+  UNCONFIRMED_PAUSE_WINDOW_MS,
   zeroBudget,
   type BudgetStore,
   type BudgetVector,
@@ -57,7 +62,12 @@ const request = (
   now: 1000,
   ...overrides,
 });
-const key = { organizationId: 201, invocationKey: "call-1", dispatchDigest: "d".repeat(64) };
+const key = {
+  organizationId: 201,
+  invocationKey: "call-1",
+  dispatchDigest: "d".repeat(64),
+  now: 1000,
+};
 const settlement = {
   ...key,
   actual: { costMicros: 7, inputTokens: 6, outputTokens: 5, calls: 1 },
@@ -221,6 +231,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
     }, 30000);
     beforeEach(async () => {
       for (const table of [
+        "model_budget_alert_claims",
         "model_budget_reservations",
         "model_budget_runs",
         "model_budget_tenants",
@@ -297,7 +308,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         requestDigest: "a".repeat(64), requested: closureHold, now: current.updatedAt });
       await reserve(run);
       return { executions, change, reserve, run: () => run,
-        key: { organizationId: 201, invocationKey: run.attempts[0].invocationKey, dispatchDigest: "d".repeat(64) },
+        key: { organizationId: 201, invocationKey: run.attempts[0].invocationKey, dispatchDigest: "d".repeat(64), now: 1000 },
         reconcile: createAttemptBudgetReconciler(executions, store) };
     }
 
@@ -326,7 +337,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
       expect((await peer.getTenant(201, "core-period"))!.held).toEqual(closureHold);
       const dispatchedNext = await f.change(run => dispatchAttempt(run, coreWorker(run)));
       const newKey = { organizationId: 201, invocationKey: dispatchedNext.attempts[1].invocationKey,
-        dispatchDigest: "e".repeat(64) };
+        dispatchDigest: "e".repeat(64), now: 1000 };
       expect((await peer.dispatch(newKey)).dispatchGranted).toBe(true);
       await peer.settle({ ...newKey, actual: closureHold, receiptDigest: "b".repeat(64) });
       expect((await peer.getRun(201, next.id))!.held).toEqual(zeroBudget());
@@ -484,6 +495,18 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
       expect(
         reservationColumns.find(column => column.Field === "dispatch_digest")
       ).toMatchObject({ Null: "YES", Default: null });
+      for (const field of ["dispatched_at", "unconfirmed_at"])
+        expect(
+          reservationColumns.find(column => column.Field === field)
+        ).toMatchObject({ Type: "bigint unsigned", Null: "YES", Default: null });
+      const [alertColumns] = await admin!.query<RowDataPacket[]>(
+        "SHOW COLUMNS FROM model_budget_alert_claims"
+      );
+      expect(alertColumns.map(column => column.Field)).toEqual([
+        "alert_key",
+        "claim_id",
+        "expires_at",
+      ]);
       await store.reserve(request());
       const [rows] = await admin!.execute<RowDataPacket[]>(
         "SELECT period_id,dispatch_digest FROM model_budget_reservations WHERE organization_id=? AND invocation_key=?",
@@ -772,7 +795,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         expect(reads).toBe(0);
         expect(await candidate.get(201, invocationKey)).toBeNull();
         await expect(
-          candidate.dispatch({ organizationId: 201, invocationKey, dispatchDigest: "d".repeat(64) })
+          candidate.dispatch({ organizationId: 201, invocationKey, dispatchDigest: "d".repeat(64), now: 1000 })
         ).rejects.toMatchObject({ code: "RESERVATION_NOT_FOUND" });
         expect((await candidate.getTenant(201, periodId))!.held).toEqual(
           zeroBudget()
@@ -793,7 +816,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         });
       for (const [index, candidate] of [store, peer].entries()) {
         const organizationId = 203 + index;
-        const localKey = { organizationId, invocationKey: "call-1" };
+        const localKey = { organizationId, invocationKey: "call-1", now: 1000 };
         await candidate.provisionTenant(
           proxy({
             organizationId,
@@ -824,7 +847,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
           (await candidate.dispatch(proxy({ ...localKey, dispatchDigest: "d".repeat(64) }))).dispatchGranted
         ).toBe(true);
         expect(
-          (await candidate.markUnknown(proxy({ ...localKey }))).state
+          (await candidate.markUnknown(proxy({ ...localKey }))).reservation.state
         ).toBe("unknown");
         const settled = await candidate.settle(
           proxy({
@@ -898,7 +921,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         admission.now = 2000;
         admission.requested.calls = 0;
         expect((await reserve).requested).toEqual(request().requested);
-        const localKey = { organizationId, invocationKey: "call-1" };
+        const localKey = { organizationId, invocationKey: "call-1", now: 1000 };
         const dispatchKey = { ...localKey, dispatchDigest: "d".repeat(64) };
         const dispatch = candidate.dispatch(dispatchKey);
         dispatchKey.organizationId = 999;
@@ -908,7 +931,7 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         const unknown = candidate.markUnknown(unknownKey);
         unknownKey.organizationId = 999;
         unknownKey.invocationKey = "changed";
-        expect((await unknown).state).toBe("unknown");
+        expect((await unknown).reservation.state).toBe("unknown");
         const measured = {
           ...settlement,
           ...localKey,
@@ -1371,6 +1394,206 @@ describe.skipIf(!approvedSocket && !loopbackUrl)(
         message: "INVALID_BUDGET",
       });
       expect((await store.get(201, "call-1"))!.receipt).toBeNull();
+    });
+
+    describe("calls whose cost no receipt confirmed", () => {
+      const HOUR = UNCONFIRMED_PAUSE_WINDOW_MS;
+      const DAY = UNCONFIRMED_CLOSE_AFTER_MS;
+      const T0 = Date.UTC(2026, 11, 12, 9);
+      const one = { costMicros: 10, inputTokens: 10, outputTokens: 10, calls: 1 };
+      beforeEach(async () => {
+        for (const organizationId of [201, 202]) {
+          await store.provisionTenant({ organizationId, periodId: "long", startsAt: 0, endsAt: T0 + 30 * DAY, limits: limits(1000) });
+          await store.provisionRun({ organizationId, runId: "long-run", limits: limits(1000) });
+        }
+      });
+      async function open(
+        budgets: BudgetStore,
+        invocationKey: string,
+        at: number,
+        options: { organizationId?: number; unknown?: boolean } = {}
+      ) {
+        const key = { organizationId: options.organizationId ?? 201, invocationKey };
+        await budgets.reserve({ ...key, periodId: "long", runId: "long-run", requestDigest: "a".repeat(64), requested: one, now: at });
+        await budgets.dispatch({ ...key, dispatchDigest: "d".repeat(64), now: at });
+        if (options.unknown) await budgets.markUnknown({ ...key, now: at });
+        return key;
+      }
+      const nextReservation = (budgets: BudgetStore, at: number, organizationId = 201) =>
+        budgets.reserve({ organizationId, invocationKey: `next-${at}-${organizationId}`, periodId: "long", runId: "long-run",
+          requestDigest: "a".repeat(64), requested: one, now: at });
+      function monitor(budgets: BudgetStore, now: () => number) {
+        const notify = vi.fn(async (_alert: OwnerAlert) => undefined);
+        return { ...createUnconfirmedMonitor({ store: budgets, notifyOwner: notify, log: () => undefined, now }), notify };
+      }
+      /** Release every waiter once `parties` have arrived. */
+      function barrier(parties: number) {
+        let arrived = 0;
+        const all = gate();
+        return async () => {
+          if (++arrived === parties) all.open();
+          await bounded(all.promise, "barrier");
+        };
+      }
+
+      it("when a dispatched call has had no receipt for a day should close it once at the full amount and let a late receipt replace it once", async () => {
+        const key = await open(store, "call-1", T0);
+        expect(await store.listUnconfirmedDue(T0 + DAY - 1)).toEqual([]);
+        expect(await peer.closeUnconfirmed({ ...key, now: T0 + DAY - 1 })).toMatchObject({ closed: false });
+        expect(await store.listUnconfirmedDue(T0 + DAY)).toEqual([key]);
+        expect(await peer.closeUnconfirmed({ ...key, now: T0 + DAY })).toMatchObject({ closed: true, becameUnconfirmed: true });
+        const [rows] = await admin!.execute<RowDataPacket[]>(
+          "SELECT state,dispatched_at,unconfirmed_at,actual_cost_micros,actual_calls,receipt_digest,receipt_json FROM model_budget_reservations WHERE organization_id=? AND invocation_key=?",
+          [201, "call-1"]
+        );
+        expect(rows[0]).toMatchObject({
+          state: "closed_unconfirmed",
+          dispatched_at: String(T0),
+          unconfirmed_at: String(T0 + DAY),
+          actual_cost_micros: "10",
+          actual_calls: "1",
+          receipt_digest: null,
+          receipt_json: null,
+        });
+        for (const account of [await store.getTenant(201, "long"), await store.getRun(201, "long-run")]) {
+          expect(account!.held).toEqual(zeroBudget());
+          expect(account!.consumed).toEqual(one);
+        }
+        const actual = { costMicros: 4, inputTokens: 5, outputTokens: 6, calls: 1 };
+        await store.settle({ ...key, actual, receiptDigest: "b".repeat(64) });
+        await peer.settle({ ...key, actual, receiptDigest: "b".repeat(64) });
+        await expect(peer.settle({ ...key, actual, receiptDigest: "c".repeat(64) })).rejects.toMatchObject({ code: "SETTLEMENT_CONFLICT" });
+        expect((await store.getTenant(201, "long"))!.consumed).toEqual(actual);
+        expect((await store.getRun(201, "long-run"))!.consumed).toEqual(actual);
+        expect(await store.closeUnconfirmed({ ...key, now: T0 + 3 * DAY })).toMatchObject({ closed: false });
+      });
+
+      it("when two monitors on separate pools close the same due calls at once should count each call once", async () => {
+        const keys = [
+          await open(store, "a", T0),
+          await open(peer, "b", T0 + 1, { organizationId: 202, unknown: true }),
+          await open(store, "c", T0 + 2),
+        ];
+        await open(store, "not-yet", T0 + DAY);
+        const results = await Promise.all([
+          monitor(store, () => T0 + DAY + 2).closeDue(),
+          monitor(peer, () => T0 + DAY + 2).closeDue(),
+        ]);
+        expect(results.reduce((sum, result) => sum + result.closed, 0)).toBe(3);
+        for (const { organizationId, invocationKey } of keys)
+          expect((await store.get(organizationId, invocationKey))!.state).toBe("closed_unconfirmed");
+        expect((await store.get(201, "not-yet"))!.state).toBe("dispatched");
+        expect((await store.getTenant(201, "long"))!.consumed).toEqual({ ...one, costMicros: 20, inputTokens: 20, outputTokens: 20, calls: 2 });
+        expect((await store.getTenant(201, "long"))!.held).toEqual(one);
+        expect((await store.getTenant(202, "long"))!.consumed).toEqual(one);
+      });
+
+      it("when calls become unconfirmed through two pools should pause every tenant at the fifth in an hour and lift after it", async () => {
+        for (let index = 0; index < UNCONFIRMED_PAUSE_THRESHOLD - 1; index++)
+          await open(index % 2 === 0 ? store : peer, `call-${index}`, T0 + index, { organizationId: index % 2 === 0 ? 201 : 202, unknown: true });
+        await expect(nextReservation(peer, T0 + 10)).resolves.toMatchObject({ state: "reserved" });
+        await open(peer, "fifth", T0 + 20, { organizationId: 202, unknown: true });
+        for (const [budgets, organizationId] of [[store, 201], [peer, 202]] as const)
+          await expect(nextReservation(budgets, T0 + 30, organizationId)).rejects.toMatchObject({ code: "PAUSED_FOR_UNCONFIRMED_CALLS" });
+        await expect(nextReservation(store, T0 + HOUR - 1)).rejects.toMatchObject({ code: "PAUSED_FOR_UNCONFIRMED_CALLS" });
+        await expect(nextReservation(store, T0 + HOUR)).resolves.toMatchObject({ state: "reserved" });
+        expect(await peer.countUnconfirmedSince(T0)).toBe(UNCONFIRMED_PAUSE_THRESHOLD);
+      });
+
+      it("when two monitors on separate pools both pass the takeover step should send the daily email once", async () => {
+        await open(store, "call-1", T0, { unknown: true });
+        await open(peer, "call-2", T0 + HOUR, { organizationId: 202, unknown: true });
+        const arrive = barrier(2);
+        const racing = (pool: Pool) => createSqlBudgetStore(gatedPool(pool, {
+          async afterExecute(sql) {
+            // Both have found no claim to take over before either inserts one.
+            if (sql.startsWith("UPDATE model_budget_alert_claims SET claim_id")) await arrive();
+          },
+        }));
+        const first = monitor(racing(pool!), () => T0 + DAY);
+        const second = monitor(racing(peerPool!), () => T0 + DAY + 3000);
+        const results = await Promise.all([first.sendDailySummary(), second.sendDailySummary()]);
+        expect(results.map(result => result.sent).sort()).toEqual([false, true]);
+        const sent = [...first.notify.mock.calls, ...second.notify.mock.calls];
+        expect(sent).toEqual([[{
+          kind: "daily_summary",
+          day: "2026-12-12",
+          holds: 2,
+          maximumCostMicros: 20,
+          tenants: [
+            { organizationId: 201, holds: 1, maximumCostMicros: 10 },
+            { organizationId: 202, holds: 1, maximumCostMicros: 10 },
+          ],
+          moreTenants: false,
+        }]]);
+        // Later runs that day find it sent; the claim is kept for two days.
+        expect((await monitor(store, () => T0 + DAY + 6 * HOUR).sendDailySummary()).sent).toBe(false);
+        const [claims] = await admin!.query<RowDataPacket[]>("SELECT alert_key FROM model_budget_alert_claims");
+        expect(claims.map(row => row.alert_key)).toEqual(["daily:2026-12-12"]);
+      });
+
+      it("when two pools take over a lapsed alert claim at once should give it to one of them", async () => {
+        const lapsed = await store.acquireAlert("pause:1", 1000, T0);
+        expect(lapsed).not.toBeNull();
+        const claims = await Promise.all([
+          store.acquireAlert("pause:1", 60_000, T0 + 1000),
+          peer.acquireAlert("pause:1", 60_000, T0 + 1000),
+          store.acquireAlert("pause:1", 60_000, T0 + 1000),
+          peer.acquireAlert("pause:1", 60_000, T0 + 1000),
+        ]);
+        expect(claims.filter(claim => claim !== null)).toHaveLength(1);
+        // The lapsed holder can neither keep nor give back what it no longer holds.
+        expect(await store.keepAlert(lapsed!, 60_000, T0 + 1000)).toBe(false);
+        await peer.releaseAlert(lapsed!);
+        expect(await peer.acquireAlert("pause:1", 60_000, T0 + 2000)).toBeNull();
+      });
+
+      it("when two pools top up one tenant at once should apply one raise and refuse the other rather than overwrite it", async () => {
+        const raise = (budgets: BudgetStore, costMicros: number) => budgets.raiseTenantLimits({
+          organizationId: 201, periodId: "long", expectedLimits: limits(1000), limits: { ...limits(1000), costMicros },
+        });
+        const results = await Promise.allSettled([raise(store, 2000), raise(peer, 3000)]);
+        const fulfilled = results.filter(result => result.status === "fulfilled");
+        expect(fulfilled).toHaveLength(1);
+        expect(results.find(result => result.status === "rejected")).toMatchObject({ reason: { code: "REQUEST_CONFLICT" } });
+        const won = (fulfilled[0] as PromiseFulfilledResult<{ account: { limits: BudgetVector }; raised: boolean }>).value;
+        expect(won.raised).toBe(true);
+        expect((await store.getTenant(201, "long"))!.limits).toEqual(won.account.limits);
+      });
+
+      it("when a row breaks the unconfirmed-call rules should be refused by the database itself", async () => {
+        const base = {
+          organization_id: 201, period_id: "long", run_id: "long-run", request_digest: "a".repeat(64),
+          requested_cost_micros: 10, requested_input_tokens: 10, requested_output_tokens: 10, requested_calls: 1,
+          dispatch_digest: "d".repeat(64), dispatched_at: T0, unconfirmed_at: null as number | null,
+          actual_cost_micros: null as number | null, actual_input_tokens: null as number | null,
+          actual_output_tokens: null as number | null, actual_calls: null as number | null,
+        };
+        const insert = (invocationKey: string, row: Record<string, unknown>) => {
+          const columns = Object.keys(row);
+          return admin!.execute(
+            `INSERT INTO model_budget_reservations (invocation_key,${columns.join(",")}) VALUES (?,${columns.map(() => "?").join(",")})`,
+            [invocationKey, ...Object.values(row)] as (string | number | null)[]
+          );
+        };
+        const closedRow = { ...base, state: "closed_unconfirmed", unconfirmed_at: T0 + DAY,
+          actual_cost_micros: 10, actual_input_tokens: 10, actual_output_tokens: 10, actual_calls: 1 };
+        for (const [name, row] of [
+          ["unknown without its time", { ...base, state: "unknown" }],
+          ["closed without its time", { ...closedRow, unconfirmed_at: null }],
+          ["dispatched with an unconfirmed time", { ...base, state: "dispatched", unconfirmed_at: T0 }],
+          ["unconfirmed before dispatch", { ...base, state: "unknown", unconfirmed_at: T0 - 1 }],
+          ["a dispatch time without provenance", { ...base, state: "dispatched", dispatch_digest: null }],
+          ["closed below the maximum", { ...closedRow, actual_cost_micros: 9 }],
+          ["closed with a receipt", { ...closedRow, receipt_digest: "b".repeat(64) }],
+        ] as const)
+          await expect(insert(`bad-${name.replace(/ /g, "-")}`, row), name).rejects.toMatchObject({ code: "ER_CHECK_CONSTRAINT_VIOLATED" });
+        await insert("good-closed", closedRow);
+        expect((await store.get(201, "good-closed"))!.state).toBe("closed_unconfirmed");
+        await expect(
+          admin!.execute("INSERT INTO model_budget_alert_claims (alert_key,claim_id,expires_at) VALUES (?,?,?)", ["daily:x", "not-a-digest", 1])
+        ).rejects.toMatchObject({ code: "ER_CHECK_CONSTRAINT_VIOLATED" });
+      });
     });
   }
 );

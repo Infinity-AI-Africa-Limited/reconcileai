@@ -28,7 +28,12 @@ const request = (
   now: 1000,
   ...overrides,
 });
-const key = { organizationId: 201, invocationKey: "call-1", dispatchDigest: "d".repeat(64) };
+const key = {
+  organizationId: 201,
+  invocationKey: "call-1",
+  dispatchDigest: "d".repeat(64),
+  now: 1000,
+};
 const settlement = {
   ...key,
   actual: { costMicros: 7, inputTokens: 6, outputTokens: 5, calls: 1 },
@@ -190,7 +195,7 @@ describe("test-only memory model budget store", () => {
     expect((await store.getTenant(201, "period-1"))!.held).toEqual(
       request().requested
     );
-    expect((await store.markUnknown(key)).state).toBe("unknown");
+    expect((await store.markUnknown(key)).reservation.state).toBe("unknown");
   });
   it("when a reserved invocation is released should remove both holds without making its identity reusable", async () => {
     await store.reserve(request());
@@ -812,7 +817,9 @@ describe("public budget store descriptor hardening", () => {
     expect((await store.dispatch(proxy({ ...key }))).dispatchGranted).toBe(
       true
     );
-    expect((await store.markUnknown(proxy({ ...key }))).state).toBe("unknown");
+    expect((await store.markUnknown(proxy({ ...key }))).reservation.state).toBe(
+      "unknown"
+    );
     const settled = await store.settle(
       proxy({
         ...settlement,
@@ -883,7 +890,7 @@ describe("public budget store descriptor hardening", () => {
     const unknown = store.markUnknown(unknownKey);
     unknownKey.organizationId = 202;
     unknownKey.invocationKey = "changed";
-    expect((await unknown).state).toBe("unknown");
+    expect((await unknown).reservation.state).toBe("unknown");
     const measured = {
       ...settlement,
       actual: { ...settlement.actual },
@@ -1230,6 +1237,7 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
                         ...reserved,
                         state: "dispatched",
                         dispatch_digest: "d".repeat(64),
+                        dispatched_at: 1000,
                       },
               ],
               [],
@@ -1383,12 +1391,17 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       string,
       unknown[],
     ][];
-    expect(calls[5][0]).toContain("WHERE organization_id=? AND run_id=?");
-    expect(calls[5][0]).not.toContain("period_id");
-    expect(calls[6][0]).toContain("dispatch_digest");
-    expect(calls[6][1]).toHaveLength(17);
-    expect(calls[6][0].match(/\?/g) ?? []).toHaveLength(17);
-    expect(calls[6][1][10]).toBeNull();
+    // The platform-wide pause check reads after every lock, before any write.
+    expect(calls[4]).toEqual([
+      "SELECT COUNT(*) AS unconfirmed FROM model_budget_reservations WHERE unconfirmed_at>=?",
+      [0],
+    ]);
+    expect(calls[6][0]).toContain("WHERE organization_id=? AND run_id=?");
+    expect(calls[6][0]).not.toContain("period_id");
+    expect(calls[7][0]).toContain("dispatch_digest,dispatched_at,unconfirmed_at");
+    expect(calls[7][1]).toHaveLength(19);
+    expect(calls[7][0].match(/\?/g) ?? []).toHaveLength(19);
+    expect(calls[7][1].slice(10, 13)).toEqual([null, null, null]);
   });
   it("when SQL dispatch captures provenance should write digest and state together before commit and refuse a contradictory durable replay", async () => {
     const { connection, store } = mock();
@@ -1401,8 +1414,15 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       string,
       unknown[],
     ][];
-    expect(calls[4][0]).toContain("state=?,dispatch_digest=?");
-    expect(calls[4][1].slice(4, 6)).toEqual(["dispatched", dispatchDigest]);
+    expect(calls[4][0]).toContain(
+      "state=?,dispatch_digest=?,dispatched_at=?,unconfirmed_at=?"
+    );
+    expect(calls[4][1].slice(4, 8)).toEqual([
+      "dispatched",
+      dispatchDigest,
+      1000,
+      null,
+    ]);
     const writes = calls.filter(([sql]) => sql.startsWith("UPDATE")).length;
     connection.execute.mockImplementation(async (sql: string) => {
       if (sql.startsWith("SELECT"))
@@ -1416,6 +1436,7 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
                     ...reserved,
                     state: "dispatched",
                     dispatch_digest: dispatchDigest,
+                    dispatched_at: 1000,
                   },
           ],
           [],
@@ -1440,6 +1461,20 @@ describe("SQL budget connection cleanup with injected mocks only", () => {
       { ...reserved, dispatch_digest: "d".repeat(64) },
       { ...reserved, state: "dispatched", dispatch_digest: undefined },
       ...["dispatched", "unknown", "settled"].map(state => ({ ...reserved, state, dispatch_digest: null })),
+      // Provenance and its time travel together.
+      { ...reserved, dispatched_at: 1000 },
+      { ...reserved, state: "dispatched", dispatch_digest: "d".repeat(64) },
+      // Only an unconfirmed hold, or one a receipt settled afterwards, has unconfirmed_at.
+      { ...reserved, state: "dispatched", dispatch_digest: "d".repeat(64), dispatched_at: 1000, unconfirmed_at: 1000 },
+      { ...reserved, state: "unknown", dispatch_digest: "d".repeat(64), dispatched_at: 1000 },
+      { ...reserved, state: "unknown", dispatch_digest: "d".repeat(64), dispatched_at: 1000, unconfirmed_at: 999 },
+      // A close counts exactly the reserved maximum and carries no receipt.
+      { ...reserved, state: "closed_unconfirmed", dispatch_digest: "d".repeat(64), dispatched_at: 1000, unconfirmed_at: 1000 },
+      { ...reserved, state: "closed_unconfirmed", dispatch_digest: "d".repeat(64), dispatched_at: 1000, unconfirmed_at: 1000,
+        actual_cost_micros: 9, actual_input_tokens: 10, actual_output_tokens: 10, actual_calls: 1 },
+      { ...reserved, state: "closed_unconfirmed", dispatch_digest: "d".repeat(64), dispatched_at: 1000, unconfirmed_at: 1000,
+        actual_cost_micros: 10, actual_input_tokens: 10, actual_output_tokens: 10, actual_calls: 1, receipt_digest: "b".repeat(64) },
+      { ...reserved, state: "a_state_this_code_does_not_know" },
     ]) {
       const { connection, store } = mock();
       connection.execute.mockResolvedValueOnce([[row], []]);

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { canonicalDigest } from "../activities";
+import { UNCONFIRMED_CLOSE_AFTER_MS, UNCONFIRMED_PAUSE_THRESHOLD } from "./budget";
 import { createMemoryBudgetStore } from "./budgetStore";
+import type { UnconfirmedHold } from "./unconfirmed";
 import { createModelCoordinator } from "./coordinator";
 import { modelRequestDigest } from "./validator";
 import { MODEL_CONTRACT_VERSION, type CurrentModelContext, type ModelInput, type ModelOutput, type ModelPolicy, type ModelProvider, type ProviderReceipt } from "./contracts";
@@ -21,7 +23,7 @@ function output(i: ModelInput, text = "Possible evidence discrepancy."): ModelOu
   return { contractVersion: MODEL_CONTRACT_VERSION, schemaVersion: 1, tenantId: i.tenantId, summary: "Synthetic hypothesis only.", financialAuthority: "none", effectClass: "model_read_only", kind: "diagnosis", activity: "diagnose_exception", hypotheses: [{ label: "hypothesis", text, references: [{ id: "evidence-1", contentDigest: "a".repeat(64) }], numericClaims: [] }] };
 }
 function receipt(i: ModelInput, result: unknown = output(i)): ProviderReceipt {
-  return { provider: i.route.provider, model: i.route.model, providerRequestId: "request-1", inputTokens: 4, outputTokens: 3, output: result };
+  return { provider: i.route.provider, model: i.route.model, providerRequestId: "request-1", inputTokens: 4, outputTokens: 3, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, output: result };
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -32,7 +34,7 @@ async function setup(provider: ModelProvider, override: Partial<Parameters<typeo
   const store = createMemoryBudgetStore();
   await store.provisionTenant({ organizationId: 201, periodId: budget.periodId, startsAt: 0, endsAt: 200000, limits: shared });
   await store.provisionRun({ organizationId: 201, runId: "run-1", limits });
-  const coordinator = createModelCoordinator({ enabled: true, store, provider, current: async i => current(i), now: () => 1000, timeoutMs: 1000, ...override });
+  const coordinator = createModelCoordinator({ enabled: true, store, provider, current: async i => current(i), now: () => 1000, timeoutMs: 1000, unconfirmed: () => undefined, ...override });
   return { store, coordinator };
 }
 async function reserveOnly(store: ReturnType<typeof createMemoryBudgetStore>, i: ModelInput = input()) {
@@ -63,7 +65,7 @@ describe("synthetic model coordinator", () => {
     } };
     const { store, coordinator } = await setup(provider);
     const result = await coordinator.investigate(input(), budget);
-    expect(bound).toEqual({ maxInputTokens: 10, maxOutputTokens: 10 });
+    expect(bound).toEqual({ maxInputTokens: 10, maxOutputTokens: 10, promptCaching: "off" });
     expect(result.reservation.state).toBe("settled");
     expect(result.reservation.actual).toEqual({ costMicros: 17, inputTokens: 4, outputTokens: 3, calls: 1 });
     expect(result.receipt?.disposition).toBe("accepted");
@@ -160,7 +162,7 @@ describe("synthetic model coordinator", () => {
     const { store, coordinator } = await setup({ invoke });
     const i = input();
     await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: i.runId, invocationKey: i.invocationKey, requestDigest: modelRequestDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
-    await store.dispatch({ organizationId: 201, invocationKey: i.invocationKey, dispatchDigest: canonicalDigest(i) });
+    await store.dispatch({ organizationId: 201, invocationKey: i.invocationKey, dispatchDigest: canonicalDigest(i), now: 1000 });
     const recovered = await coordinator.investigate(i, budget);
     expect(recovered.replayed).toBe(true);
     expect(recovered.reservation.state).toBe("dispatched");
@@ -345,8 +347,8 @@ describe("synthetic model coordinator", () => {
     const read = vi.fn(async () => current(next));
     const { store, coordinator } = await setup({ invoke }, { current: read, now: () => 300000 });
     await reserveOnly(store, original);
-    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original) });
-    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey });
+    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original), now: 1000 });
+    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey, now: 1000 });
     const dispatch = vi.spyOn(store, "dispatch");
     const release = vi.spyOn(store, "release");
     const replay = await coordinator.recoverReserved(original, budget);
@@ -365,8 +367,8 @@ describe("synthetic model coordinator", () => {
     const invoke = vi.fn(async (i: ModelInput) => receipt(i));
     const { store, coordinator } = await setup({ invoke }, { current: async () => current(next) });
     await reserveOnly(store, original);
-    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original) });
-    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey });
+    await store.dispatch({ organizationId: 201, invocationKey: original.invocationKey, dispatchDigest: canonicalDigest(original), now: 1000 });
+    if (state === "unknown") await store.markUnknown({ organizationId: 201, invocationKey: original.invocationKey, now: 1000 });
     await expect(coordinator.recordReceipt(next, receipt(next))).rejects.toMatchObject({ code: "REQUEST_CONFLICT" });
     expect((await store.getTenant(201, budget.periodId))?.held.calls).toBe(1);
     const settled = await coordinator.recordReceipt(original, receipt(original));
@@ -393,7 +395,7 @@ describe("synthetic model coordinator", () => {
     const invoke = vi.fn(async (i: ModelInput) => receipt(i));
     const { store, coordinator } = await setup({ invoke }, { current: async () => current(authoritative) });
     await reserveOnly(store);
-    await store.dispatch({ organizationId: 201, invocationKey: "invocation-1", dispatchDigest: canonicalDigest(input()) });
+    await store.dispatch({ organizationId: 201, invocationKey: "invocation-1", dispatchDigest: canonicalDigest(input()), now: 1000 });
     const first = await coordinator.recordReceipt(input(), receipt(input()));
     authoritative = input();
     const replay = await coordinator.recordReceipt(input(), receipt(input()));
@@ -440,5 +442,91 @@ describe("synthetic model coordinator", () => {
     }
     expect((await store.get(201, "invocation-1"))?.state).toBe("reserved");
     expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("calls whose cost no receipt confirmed, through the coordinator", () => {
+  const never = (): ModelProvider => ({ invoke: () => new Promise<ProviderReceipt>(() => undefined) });
+  /** A coordinator whose hook records each hold and the state the store held at that moment. */
+  async function watched(provider: ModelProvider, override: Partial<Parameters<typeof createModelCoordinator>[0]> = {}) {
+    const seen: { hold: UnconfirmedHold; recorded: string | undefined }[] = [];
+    const made = await setup(provider, {
+      unconfirmed: async hold => {
+        seen.push({ hold, recorded: (await made.store.get(201, hold.invocationKey))?.state });
+      },
+      ...override,
+    });
+    return { ...made, seen };
+  }
+
+  describe("when a call times out after dispatch", () => {
+    it("should tell the hook once, after the unknown state is recorded", async () => {
+      const { store, coordinator, seen } = await watched(never(), { timeoutMs: 5 });
+      expect((await coordinator.investigate(input(), budget)).reservation.state).toBe("unknown");
+      const held = (await store.get(201, "invocation-1"))!;
+      expect(seen).toEqual([{
+        hold: { organizationId: 201, runId: "run-1", invocationKey: "invocation-1", requested: held.requested, unconfirmedAt: 1000, cause: "unknown_outcome" },
+        recorded: "unknown",
+      }]);
+      // A replay, or an unusable late receipt, finds it already unconfirmed.
+      await coordinator.investigate(input(), budget);
+      await expect(coordinator.recordReceipt(input(), { ...receipt(input()), inputTokens: undefined } as unknown as ProviderReceipt))
+        .rejects.toMatchObject({ code: "RECEIPT_UNKNOWN" });
+      expect(seen).toHaveLength(1);
+    });
+  });
+  describe("when the hook fails", () => {
+    it("should keep the call unconfirmed and return normally", async () => {
+      const { store, coordinator } = await setup(never(), { timeoutMs: 5, unconfirmed: async () => { throw new Error("logger down"); } });
+      expect((await coordinator.investigate(input(), budget)).reservation.state).toBe("unknown");
+      expect((await store.get(201, "invocation-1"))!.state).toBe("unknown");
+    });
+  });
+  describe("when the provider reports prompt-cache tokens", () => {
+    it("should refuse the receipt, keep the call unconfirmed and tell the hook", async () => {
+      const { coordinator, seen } = await watched({ invoke: async i => ({ ...receipt(i), cacheCreationInputTokens: 8 }) });
+      const result = await coordinator.investigate(input(), budget);
+      expect(result.reservation.state).toBe("unknown");
+      expect(result.receipt).toBeNull();
+      expect(seen.map(entry => entry.hold.cause)).toEqual(["unknown_outcome"]);
+    });
+  });
+  describe("when a receipt arrives for a call already closed at its maximum", () => {
+    it("should replace the maximum with the measured cost once", async () => {
+      const late = deferred<ProviderReceipt>();
+      const { store, coordinator } = await setup({ invoke: async () => late.promise }, { timeoutMs: 5 });
+      await coordinator.investigate(input(), budget);
+      const key = { organizationId: 201, invocationKey: "invocation-1" };
+      expect((await store.closeUnconfirmed({ ...key, now: 1000 + UNCONFIRMED_CLOSE_AFTER_MS })).closed).toBe(true);
+      expect((await store.getTenant(201, budget.periodId))!.consumed.costMicros).toBe(50);
+      const settled = await coordinator.recordReceipt(input(), receipt(input()));
+      expect(settled.reservation).toMatchObject({ state: "settled", actual: { costMicros: 17, inputTokens: 4, outputTokens: 3, calls: 1 } });
+      expect((await store.getTenant(201, budget.periodId))!.consumed).toEqual(settled.reservation.actual);
+      expect((await coordinator.recordReceipt(input(), receipt(input()))).replayed).toBe(true);
+      expect((await store.getTenant(201, budget.periodId))!.consumed).toEqual(settled.reservation.actual);
+      late.resolve(receipt(input()));
+    });
+  });
+  describe("when the platform is paused", () => {
+    it("should refuse a new investigation with the pause code and never call the provider", async () => {
+      const invoke = vi.fn(async (i: ModelInput) => receipt(i));
+      const { store, coordinator } = await setup({ invoke });
+      for (let index = 0; index < UNCONFIRMED_PAUSE_THRESHOLD; index++) {
+        const key = { organizationId: 201, invocationKey: `stuck-${index}` };
+        await store.reserve({ ...key, periodId: budget.periodId, runId: "run-1", requestDigest: "a".repeat(64),
+          requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
+        await store.dispatch({ ...key, dispatchDigest: "d".repeat(64), now: 1000 });
+        await store.markUnknown({ ...key, now: 1000 });
+      }
+      await expect(coordinator.investigate(input(), budget)).rejects.toMatchObject({ code: "PAUSED_FOR_UNCONFIRMED_CALLS" });
+      expect(invoke).not.toHaveBeenCalled();
+    });
+  });
+  describe("when constructed without the hook", () => {
+    it("should refuse, so no deployment can forget to report unconfirmed calls", () => {
+      const dependencies = { enabled: true, store: createMemoryBudgetStore(), provider: never(), current: async (i: ModelInput) => current(i), now: () => 1000, timeoutMs: 1000 };
+      expect(() => createModelCoordinator(dependencies as unknown as Parameters<typeof createModelCoordinator>[0]))
+        .toThrow(expect.objectContaining({ code: "INVALID_OPTIONS" }));
+    });
   });
 });

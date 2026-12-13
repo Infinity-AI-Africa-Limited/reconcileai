@@ -1,8 +1,9 @@
 import { canonicalDigest } from "../activities";
-import { assertSameReservation, BudgetError, type BudgetReservation, type BudgetStore } from "./budget";
+import { assertSameReservation, BudgetError, type BudgetReservation, type BudgetStore, type ReservationKey } from "./budget";
 import type {
   CompletionReceipt, CurrentModelContext, ModelInput, ModelProvider, ModelValidationCode, ProviderReceipt,
 } from "./contracts";
+import { unconfirmedHold, type UnconfirmedHold } from "./unconfirmed";
 import { checkCurrent, modelRequestDigest, priceUsage, validateCompletion, validateModelInput, validateModelOutput, validateProviderUsage } from "./validator";
 
 export type CoordinatorCode = "MODEL_DISABLED" | "INVALID_OPTIONS" | "NOT_CURRENT" | "RECEIPT_UNKNOWN";
@@ -18,6 +19,13 @@ export interface CoordinatorDependencies {
   current(input: ModelInput): Promise<CurrentModelContext>;
   now(): number;
   timeoutMs: number;
+  /**
+   * Told once a call first becomes unconfirmed, after that is committed: for
+   * the structured log line and the pause alert (createUnconfirmedMonitor's
+   * onUnconfirmed). Its failure changes nothing here. The hold is already
+   * recorded, and the monitor's periodic run reads the database, not this.
+   */
+  unconfirmed(hold: UnconfirmedHold): Promise<void> | void;
 }
 export interface InvestigationResult { reservation: BudgetReservation; receipt: CompletionReceipt | null; replayed: boolean }
 const integer = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -38,14 +46,16 @@ function captureReceipt(value: ProviderReceipt, input: ModelInput): CapturedRece
     let output: unknown = null;
     try { output = validateModelOutput(Object.getOwnPropertyDescriptor(value, "output")?.value, input); }
     catch { /* Keep measured usage; raw output is never retained. */ }
+    // validateProviderUsage refused any cached tokens, so both are zero here.
     return Object.freeze({ provider: usage.provider, model: usage.model, providerRequestId: usage.providerRequestId,
-      inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, output });
+      inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, output });
   } catch { return null; }
 }
 
 /** Internal contract harness, not an ExecutionRun transition or a financial approval. */
 export function createModelCoordinator(deps: CoordinatorDependencies) {
   if (!integer(deps.timeoutMs) || deps.timeoutMs < 1 || deps.timeoutMs > 30000) throw new ModelCoordinatorError("INVALID_OPTIONS");
+  if (typeof deps.unconfirmed !== "function") throw new ModelCoordinatorError("INVALID_OPTIONS");
   function enabled() { if (deps.enabled !== true) throw new ModelCoordinatorError("MODEL_DISABLED"); }
   const identity = (i: ModelInput) => ({ organizationId: i.tenantId, invocationKey: i.invocationKey });
   const copyInput = (i: ModelInput) => validateModelInput(i);
@@ -83,6 +93,15 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     try { canonicalDigest(observed.value); return { ...structuredClone(observed.value), now: clock() }; }
     catch { return {} as CurrentModelContext; }
   }
+  /** markUnknown with this process's clock, reporting the first transition only. */
+  async function markUnknown(key: ReservationKey): Promise<BudgetReservation> {
+    const result = await deps.store.markUnknown({ ...key, now: clock() });
+    if (result.becameUnconfirmed) {
+      try { await deps.unconfirmed(unconfirmedHold(result.reservation, "unknown_outcome")); }
+      catch { /* Reporting never changes accounting already committed. */ }
+    }
+    return result.reservation;
+  }
   function replay(prior: BudgetReservation, receipt: CompletionReceipt): InvestigationResult {
     const previous = knownReceipt(prior);
     if (!previous || canonicalDigest(stableReceipt(previous)) !== canonicalDigest(stableReceipt(receipt))) throw new BudgetError("SETTLEMENT_CONFLICT");
@@ -93,12 +112,13 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     const prior = await deps.store.get(key.organizationId, key.invocationKey);
     if (!prior) throw new BudgetError("RESERVATION_NOT_FOUND");
     if (prior.requestDigest !== modelRequestDigest(i) || prior.runId !== i.runId) throw new BudgetError("REQUEST_CONFLICT");
-    if (!["dispatched", "unknown", "settled"].includes(prior.state)) throw new BudgetError("INVALID_STATE");
+    // closed_unconfirmed: counted at its maximum after 24 hours; this receipt replaces that once.
+    if (!["dispatched", "unknown", "settled", "closed_unconfirmed"].includes(prior.state)) throw new BudgetError("INVALID_STATE");
     // Lease recovery cannot relabel a dispatched call, even with identical semantic work.
     // A legacy/missing dispatch digest fails closed rather than inventing provenance.
     if (prior.dispatchDigest !== canonicalDigest(i)) throw new BudgetError("REQUEST_CONFLICT");
     if (captured === null) {
-      if (prior.state !== "settled") await deps.store.markUnknown(key);
+      if (prior.state !== "settled") await markUnknown(key);
       throw new ModelCoordinatorError("RECEIPT_UNKNOWN");
     }
     const current = await observe(i, stop);
@@ -106,7 +126,7 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
     try { checked = { ...current, now: clock() }; } catch { checked = {} as CurrentModelContext; }
     const result = validateCompletion(captured, i, checked);
     if (result.accounting === "unknown") {
-      if (prior.state !== "settled") await deps.store.markUnknown(key);
+      if (prior.state !== "settled") await markUnknown(key);
       throw new ModelCoordinatorError("RECEIPT_UNKNOWN");
     }
     // The final synchronous stop check is the local acceptance linearization point.
@@ -166,19 +186,19 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
         throw new ModelCoordinatorError("NOT_CURRENT");
       }
       const dispatchDigest = canonicalDigest(input);
-      const grant = await deps.store.dispatch({ ...key, dispatchDigest });
+      const grant = await deps.store.dispatch({ ...key, dispatchDigest, now: clock() });
       if (!grant.dispatchGranted) return { reservation: grant.reservation, receipt: knownReceipt(grant.reservation), replayed: true };
       if (grant.reservation.dispatchDigest !== dispatchDigest) throw new BudgetError("REQUEST_CONFLICT");
       const unknown = () => ({ kind: "unknown" as const });
       const called = Promise.resolve().then(() => {
         if (stop.code() || clock() >= input.deadlineAt || clock() >= input.leaseUntil) return unknown();
-        return deps.provider.invoke(input, stop.signal, Object.freeze({ maxInputTokens: budget.maxInputTokens, maxOutputTokens: budget.maxOutputTokens })).then(
+        return deps.provider.invoke(input, stop.signal, Object.freeze({ maxInputTokens: budget.maxInputTokens, maxOutputTokens: budget.maxOutputTokens, promptCaching: "off" as const })).then(
           receipt => ({ kind: "receipt" as const, captured: captureReceipt(receipt, input) }), unknown,
         );
       }).catch(unknown);
       const response = await Promise.race([called, stop.promise]);
       if (response.kind !== "receipt") {
-        const held = await deps.store.markUnknown(key);
+        const held = await markUnknown(key);
         return { reservation: held, receipt: knownReceipt(held), replayed: false };
       }
       try { return await ingest(input, response.captured, stop); }
@@ -195,7 +215,8 @@ export function createModelCoordinator(deps: CoordinatorDependencies) {
   }
   /** Explicit single-hold recovery: no admission, scan, age release, route, or sweeper registration.
    * Only an authoritative matching current observation can attempt the store's reserved->dispatched CAS.
-   * Dispatched/unknown/settled holds are replayed, never redispatched or released.
+   * Dispatched/unknown/settled/closed_unconfirmed holds are replayed, never redispatched or released.
+   * The 24-hour close in unconfirmed.ts is not a release: it counts the hold at its maximum.
    * This retries the same attempt's checkpoint, not a core takeover. A new attempt
    * has its own invocation key; attemptClosure reconciles the old closed hold.
    */

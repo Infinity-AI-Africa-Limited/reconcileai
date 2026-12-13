@@ -24,7 +24,7 @@ function output(i = input()): ModelOutput {
   return { contractVersion: MODEL_CONTRACT_VERSION, schemaVersion: 1, tenantId: i.tenantId, summary: "Synthetic only.", financialAuthority: "none", effectClass: "model_read_only", kind: "diagnosis", activity: "diagnose_exception", hypotheses: [{ label: "hypothesis", text: "Possible discrepancy.", references: [{ id: "evidence-1", contentDigest: "a".repeat(64) }], numericClaims: [] }] };
 }
 function receipt(i = input()): ProviderReceipt {
-  return { provider: i.route.provider, model: i.route.model, providerRequestId: "request-1", inputTokens: 4, outputTokens: 3, output: output(i) };
+  return { provider: i.route.provider, model: i.route.model, providerRequestId: "request-1", inputTokens: 4, outputTokens: 3, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, output: output(i) };
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -35,13 +35,13 @@ async function setup(provider: ModelProvider, context: (i: ModelInput) => Promis
   const store = createMemoryBudgetStore();
   await store.provisionTenant({ organizationId: 201, periodId: budget.periodId, startsAt: 0, endsAt: 200000, limits });
   await store.provisionRun({ organizationId: 201, runId: "run-1", limits });
-  const coordinator = createModelCoordinator({ enabled: true, store, provider, current: context, now: () => 1000, timeoutMs });
+  const coordinator = createModelCoordinator({ enabled: true, store, provider, current: context, now: () => 1000, timeoutMs, unconfirmed: () => undefined });
   return { store, coordinator };
 }
 async function dispatch(store: ReturnType<typeof createMemoryBudgetStore>) {
   const i = input();
   await store.reserve({ organizationId: 201, periodId: budget.periodId, runId: "run-1", invocationKey: "invoke-1", requestDigest: modelRequestDigest(i), requested: { costMicros: 50, inputTokens: 10, outputTokens: 10, calls: 1 }, now: 1000 });
-  await store.dispatch({ organizationId: 201, invocationKey: "invoke-1", dispatchDigest: canonicalDigest(i) });
+  await store.dispatch({ organizationId: 201, invocationKey: "invoke-1", dispatchDigest: canonicalDigest(i), now: 1000 });
 }
 
 describe("independent read-only review regressions", () => {

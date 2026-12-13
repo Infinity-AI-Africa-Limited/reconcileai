@@ -40,6 +40,42 @@ const CROSS_TENANT: Record<string, string> = {
     "Marks one outbox row by its server-generated id, taken from the dispatcher scan above. No caller supplies it.",
 };
 
+/**
+ * The model budget store's deliberate platform-wide reads, exact statements
+ * only, each with its reason. They serve the owner's decision on calls whose
+ * cost was never confirmed (#263, docs/execution/MODEL_BUDGET_ARCHITECTURE.md).
+ */
+const BUDGET_CROSS_TENANT: Record<string, string> = {
+  "SELECT COUNT(*) AS unconfirmed FROM model_budget_reservations WHERE unconfirmed_at>=?":
+    "The platform-wide pause on unconfirmed model calls. It returns one number and no tenant's rows. A provider fault hits every tenant at once, which no per-tenant count can see.",
+  "SELECT organization_id,invocation_key,dispatched_at FROM model_budget_reservations WHERE state=? AND dispatched_at<=? ORDER BY dispatched_at,organization_id,invocation_key LIMIT 100":
+    "Finds calls due for the 24-hour close. It returns identifiers only, and each is closed through closeUnconfirmed(organizationId, invocationKey), which re-reads it under that tenant's locks.",
+  "SELECT organization_id,COUNT(*) AS holds,SUM(requested_cost_micros) AS maximum_cost_micros FROM model_budget_reservations WHERE unconfirmed_at>=? AND unconfirmed_at<? GROUP BY organization_id ORDER BY organization_id LIMIT 101":
+    "The owner's daily email: per tenant, the count and reserved maximum of the day's unconfirmed calls. It goes to the owner only, never to a tenant's Audit Trail.",
+};
+
+/** Tables that hold no tenant's data, so a statement on one names no tenant. */
+const PLATFORM_TABLES: Record<string, string> = {
+  model_budget_alert_claims:
+    "One row per owner alert window, so every instance shares one claim on sending it. It holds no tenant's data; a test below keeps it without organization_id.",
+};
+
+/** A statement on exactly one platform table, in none of the compound shapes. */
+function platformOnly(statement: string): boolean {
+  const table = (/^(?:INSERT INTO|UPDATE|DELETE FROM) (\w+)/.exec(statement) ??
+    /^SELECT\b.*?\bFROM (\w+)/.exec(statement))?.[1];
+  if (!table || !Object.hasOwn(PLATFORM_TABLES, table)) return false;
+  if ((statement.match(/\bSELECT\b/gi)?.length ?? 0) > (statement.startsWith("SELECT") ? 1 : 0))
+    return false;
+  if (/;|--|\/\*|\$\{|\b(?:UNION|JOIN|EXISTS)\b/i.test(statement)) return false;
+  return (statement.match(/\b(?:model_budget|execution)_\w+/g) ?? []).every(name => name === table);
+}
+
+const exempt = (file: string, statement: string): boolean =>
+  (file === "store.ts" && listedAs(statement) !== undefined) ||
+  (file === join("model", "budgetStore.ts") && Object.hasOwn(BUDGET_CROSS_TENANT, statement)) ||
+  platformOnly(statement);
+
 function nodesIn(source: string): { file: ts.SourceFile; nodes: ts.Node[] } {
   const file = ts.createSourceFile(
     "store.ts",
@@ -221,7 +257,7 @@ for (const [name, source] of SOURCES) {
 
     it("should confine every statement to one tenant except those listed with a reason", () => {
       const offenders = statementsIn(source)
-        .filter(statement => name !== "store.ts" || !listedAs(statement))
+        .filter(statement => !exempt(name, statement))
         .map(statement => ({ statement, problem: tenantProblem(statement) }))
         .filter(entry => entry.problem !== null);
       expect(
@@ -248,8 +284,32 @@ describe("when the tenancy check reads its cross-tenant exceptions", () => {
     }
   });
 
-  it("should give the budget store no cross-tenant exceptions", () => {
-    expect(statementsIn(readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8")).filter(listedAs)).toEqual([]);
+  it("should give the budget store only its listed platform-wide reads, each still in use", () => {
+    const statements = statementsIn(readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8"));
+    expect(statements.filter(listedAs)).toEqual([]);
+    const unscoped = statements.filter(statement => tenantProblem(statement) !== null && !platformOnly(statement));
+    expect([...new Set(unscoped)].sort()).toEqual(Object.keys(BUDGET_CROSS_TENANT).sort());
+  });
+
+  it("should keep every platform table free of tenant data in the reviewed schema", () => {
+    const ddl = readFileSync(new URL("../../docs/execution/MODEL_BUDGET_SCHEMA_REVIEW.sql", import.meta.url), "utf8");
+    for (const table of Object.keys(PLATFORM_TABLES)) {
+      const definition = new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(([\\s\\S]*?)\\) ENGINE`).exec(ddl)?.[1];
+      expect(definition, table).toBeDefined();
+      expect(definition).not.toMatch(/organization_id/);
+    }
+  });
+
+  it.each([
+    "DELETE FROM model_budget_reservations WHERE expires_at<?",
+    "UPDATE model_budget_alert_claims SET claim_id=(SELECT invocation_key FROM model_budget_reservations) WHERE alert_key=?",
+    "SELECT * FROM model_budget_alert_claims JOIN model_budget_reservations ON 1=1",
+    "SELECT * FROM model_budget_alert_claims WHERE alert_key=? UNION SELECT * FROM model_budget_reservations",
+    "DELETE FROM model_budget_alert_claims WHERE alert_key=? -- AND claim_id=?",
+    "INSERT INTO model_budget_alert_claims (alert_key) SELECT invocation_key FROM model_budget_reservations",
+    "UPDATE model_budget_alert_claims SET ${columns} WHERE alert_key=?",
+  ])("should not treat %s as platform-only", statement => {
+    expect(platformOnly(statement)).toBe(false);
   });
 });
 

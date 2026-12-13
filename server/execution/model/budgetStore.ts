@@ -1,7 +1,19 @@
-import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { randomBytes } from "node:crypto";
+import type {
+  PoolConnection,
+  ResultSetHeader,
+  RowDataPacket,
+} from "mysql2/promise";
+import { isDuplicateKeyError } from "../../dbErrors";
 import type { ExecutionPoolSource } from "../store";
 import {
   BUDGET_DIMENSIONS,
+  RESERVATION_STATES,
+  UNCONFIRMED_CLOSE_AFTER_MS,
+  UNCONFIRMED_PAUSE_THRESHOLD,
+  UNCONFIRMED_PAUSE_WINDOW_MS,
+  closeUnconfirmedReservation,
+  validateRaiseTenantLimits,
   BudgetError,
   addBudget,
   assertBudgetCapacity,
@@ -21,6 +33,7 @@ import {
   zeroBudget,
   validateBudgetVector,
   budgetDigest,
+  budgetPlainRecord,
   normalizedBudgetReceipt,
   type BudgetStore,
   type BudgetReservation,
@@ -30,7 +43,12 @@ import {
   type ProvisionTenant,
   type ProvisionRun,
   type ReservationKey,
+  type ReservationState,
+  type AlertClaim,
+  type UnconfirmedTenantSummary,
 } from "./budget";
+
+type DueHold = ReservationKey & { dispatchedAt: number };
 
 interface Access {
   tenant(
@@ -56,10 +74,38 @@ interface Access {
     reservation: BudgetReservation,
     insert?: boolean
   ): Promise<void>;
+  /** PLATFORM-WIDE reads for the unconfirmed-call rules; see BudgetStore. */
+  countUnconfirmedSince(from: number): Promise<number>;
+  dueUnconfirmed(state: ReservationState, cutoff: number): Promise<DueHold[]>;
+  summarizeUnconfirmed(
+    from: number,
+    to: number
+  ): Promise<UnconfirmedTenantSummary[]>;
+  /** The platform alert-claim table: no tenant data, one row per alert window. */
+  takeOverAlert(
+    alertKey: string,
+    claimId: string,
+    expiresAt: number,
+    now: number
+  ): Promise<boolean>;
+  insertAlert(
+    alertKey: string,
+    claimId: string,
+    expiresAt: number
+  ): Promise<boolean>;
+  deleteAlert(alertKey: string, claimId: string): Promise<void>;
+  extendAlert(
+    alertKey: string,
+    claimId: string,
+    expiresAt: number
+  ): Promise<boolean>;
+  pruneAlerts(before: number): Promise<void>;
 }
 interface Backend {
   read<T>(operation: (access: Access) => Promise<T>): Promise<T>;
   transaction<T>(operation: (access: Access) => Promise<T>): Promise<T>;
+  /** Each statement commits on its own. Alert claims rely on that: see acquireAlert. */
+  autocommit<T>(operation: (access: Access) => Promise<T>): Promise<T>;
 }
 function validateScope(organizationId: number, id: string): void {
   validateBudgetKey({ organizationId, invocationKey: id });
@@ -73,6 +119,15 @@ function sameTenant(account: TenantBudget, input: ProvisionTenant): boolean {
 }
 function sameRun(account: RunBudget, input: ProvisionRun): boolean {
   return sameBudget(account.limits, input.limits);
+}
+function validateAlertClaim(claim: AlertClaim): void {
+  budgetPlainRecord(claim, 2);
+  budgetIdentifier(claim.alertKey);
+  budgetDigest(claim.claimId);
+}
+function positiveDuration(value: number): void {
+  budgetInteger(value);
+  if (value === 0) throw new BudgetError("INVALID_BUDGET");
 }
 async function lockedReservation(
   access: Access,
@@ -204,6 +259,17 @@ function makeStore(backend: Backend): BudgetStore {
         }
         if (input.now < tenant.startsAt || input.now >= tenant.endsAt)
           throw new BudgetError("PERIOD_CLOSED");
+        // Platform-wide pause (owner decision): each tenant's limit protects
+        // only that tenant, and a fault that loses every tenant's responses has
+        // no other cap. A plain read is enough: this is a circuit breaker, and a
+        // locking count would serialise every tenant's admissions on one range.
+        // A replay above is never refused: it adds no spend.
+        if (
+          (await access.countUnconfirmedSince(
+            Math.max(0, input.now - UNCONFIRMED_PAUSE_WINDOW_MS + 1)
+          )) >= UNCONFIRMED_PAUSE_THRESHOLD
+        )
+          throw new BudgetError("PAUSED_FOR_UNCONFIRMED_CALLS");
         assertBudgetCapacity(tenant, input.requested);
         assertBudgetCapacity(run, input.requested);
         tenant.held = addBudget(tenant.held, input.requested);
@@ -215,6 +281,8 @@ function makeStore(backend: Backend): BudgetStore {
           invocationKey: input.invocationKey,
           requestDigest: input.requestDigest,
           dispatchDigest: null,
+          dispatchedAt: null,
+          unconfirmedAt: null,
           requested: input.requested,
           state: "reserved",
           actual: null,
@@ -232,9 +300,11 @@ function makeStore(backend: Backend): BudgetStore {
         "organizationId",
         "invocationKey",
         "dispatchDigest",
+        "now",
       ]);
       validateBudgetKey(key);
       budgetDigest(key.dispatchDigest);
+      budgetInteger(key.now);
       return backend.transaction(async access => {
         const { reservation } = await lockedReservation(access, key);
         if (reservation.state !== "reserved") {
@@ -249,26 +319,165 @@ function makeStore(backend: Backend): BudgetStore {
         }
         reservation.state = "dispatched";
         reservation.dispatchDigest = key.dispatchDigest;
+        reservation.dispatchedAt = key.now;
         await access.saveReservation(reservation);
         // Returned only after backend.transaction has committed, never while locks are held.
         return { reservation: budgetClone(reservation), dispatchGranted: true };
       });
     },
     async markUnknown(source) {
-      const key = budgetInputSnapshot(source, [
+      const input = budgetInputSnapshot(source, [
         "organizationId",
         "invocationKey",
+        "now",
       ]);
-      validateBudgetKey(key);
+      validateBudgetKey(input);
+      budgetInteger(input.now);
       return backend.transaction(async access => {
-        const { reservation } = await lockedReservation(access, key);
-        if (reservation.state === "unknown" || reservation.state === "settled")
-          return budgetClone(reservation);
+        const { reservation } = await lockedReservation(access, input);
+        if (
+          reservation.state === "unknown" ||
+          reservation.state === "settled" ||
+          reservation.state === "closed_unconfirmed"
+        )
+          return { reservation: budgetClone(reservation), becameUnconfirmed: false };
         if (reservation.state !== "dispatched")
           throw new BudgetError("INVALID_STATE");
+        if (reservation.dispatchedAt === null)
+          throw new BudgetError("INVALID_BUDGET");
         reservation.state = "unknown";
+        // Another instance's clock may run behind the dispatcher's.
+        reservation.unconfirmedAt = Math.max(input.now, reservation.dispatchedAt);
         await access.saveReservation(reservation);
-        return budgetClone(reservation);
+        return { reservation: budgetClone(reservation), becameUnconfirmed: true };
+      });
+    },
+    async closeUnconfirmed(source) {
+      const input = budgetInputSnapshot(source, [
+        "organizationId",
+        "invocationKey",
+        "now",
+      ]);
+      validateBudgetKey(input);
+      budgetInteger(input.now);
+      return backend.transaction(async access => {
+        const { tenant, run, reservation } = await lockedReservation(
+          access,
+          input
+        );
+        const result = closeUnconfirmedReservation(reservation, input.now);
+        if (!result.closed) return result;
+        // held -> consumed at the full reserved amount, on both scopes, in this
+        // one transaction. consumed + held is unchanged, so admission capacity
+        // is too: the close makes the books final, it takes nothing extra.
+        tenant.held = subtractBudget(tenant.held, reservation.requested);
+        run.held = subtractBudget(run.held, reservation.requested);
+        tenant.consumed = addBudget(tenant.consumed, reservation.requested);
+        run.consumed = addBudget(run.consumed, reservation.requested);
+        await access.saveTenant(tenant);
+        await access.saveRun(run);
+        await access.saveReservation(result.reservation);
+        return result;
+      });
+    },
+    async listUnconfirmedDue(now) {
+      budgetInteger(now);
+      const cutoff = now - UNCONFIRMED_CLOSE_AFTER_MS;
+      if (cutoff < 0) return [];
+      return backend.read(async access => {
+        const due = [
+          ...(await access.dueUnconfirmed("dispatched", cutoff)),
+          ...(await access.dueUnconfirmed("unknown", cutoff)),
+        ];
+        return due
+          .sort(
+            (a, b) =>
+              a.dispatchedAt - b.dispatchedAt ||
+              a.organizationId - b.organizationId ||
+              (a.invocationKey < b.invocationKey ? -1 : 1)
+          )
+          .map(({ organizationId, invocationKey }) => {
+            validateBudgetKey({ organizationId, invocationKey });
+            return { organizationId, invocationKey };
+          });
+      });
+    },
+    async countUnconfirmedSince(from) {
+      budgetInteger(from);
+      return backend.read(access => access.countUnconfirmedSince(from));
+    },
+    async summarizeUnconfirmed(from, to) {
+      budgetInteger(from);
+      budgetInteger(to);
+      if (to <= from) throw new BudgetError("INVALID_BUDGET");
+      return backend.read(access => access.summarizeUnconfirmed(from, to));
+    },
+    async acquireAlert(alertKey, leaseMs, now) {
+      budgetIdentifier(alertKey);
+      positiveDuration(leaseMs);
+      budgetInteger(now);
+      const expiresAt = now + leaseMs;
+      budgetInteger(expiresAt);
+      const claim = { alertKey, claimId: randomBytes(32).toString("hex") };
+      // Separate statements, each committing on its own, in this order. A
+      // failed INSERT holds a shared lock on the existing row; inside one
+      // transaction, two such losers upgrading to UPDATE would deadlock.
+      // Taking over a lapsed claim first, then inserting, leaves exactly one
+      // winner in every interleaving: the UPDATE moves expires_at past now, and
+      // the primary key refuses a second INSERT.
+      return backend.autocommit(async access => {
+        if (await access.takeOverAlert(alertKey, claim.claimId, expiresAt, now))
+          return claim;
+        return (await access.insertAlert(alertKey, claim.claimId, expiresAt))
+          ? claim
+          : null;
+      });
+    },
+    async releaseAlert(source) {
+      const claim = budgetInputSnapshot(source, ["alertKey", "claimId"]);
+      validateAlertClaim(claim);
+      return backend.autocommit(access =>
+        access.deleteAlert(claim.alertKey, claim.claimId)
+      );
+    },
+    async keepAlert(source, keptMs, now) {
+      const claim = budgetInputSnapshot(source, ["alertKey", "claimId"]);
+      validateAlertClaim(claim);
+      positiveDuration(keptMs);
+      budgetInteger(now);
+      const expiresAt = now + keptMs;
+      budgetInteger(expiresAt);
+      return backend.autocommit(access =>
+        access.extendAlert(claim.alertKey, claim.claimId, expiresAt)
+      );
+    },
+    async pruneAlerts(before) {
+      budgetInteger(before);
+      return backend.autocommit(access => access.pruneAlerts(before));
+    },
+    async raiseTenantLimits(source) {
+      const input = budgetInputSnapshot(source, [
+        "organizationId",
+        "periodId",
+        "expectedLimits",
+        "limits",
+      ]);
+      validateRaiseTenantLimits(input);
+      return backend.transaction(async access => {
+        const tenant = await access.tenant(
+          input.organizationId,
+          input.periodId,
+          true
+        );
+        if (!tenant) throw new BudgetError("ACCOUNT_NOT_FOUND");
+        // A retry of a top-up that already landed changes nothing.
+        if (sameBudget(tenant.limits, input.limits))
+          return { account: budgetClone(tenant), raised: false };
+        if (!sameBudget(tenant.limits, input.expectedLimits))
+          throw new BudgetError("REQUEST_CONFLICT");
+        tenant.limits = budgetClone(input.limits);
+        await access.saveTenant(tenant);
+        return { account: budgetClone(tenant), raised: true };
       });
     },
     async release(source) {
@@ -322,10 +531,23 @@ function makeStore(backend: Backend): BudgetStore {
         const settled = settleBudgetReservation(reservation, input);
         if (reservation.state === "settled") return settled;
         // Compute all safe values first: observed overage is retained, unrepresentable totals roll back.
-        tenant.held = subtractBudget(tenant.held, reservation.requested);
-        run.held = subtractBudget(run.held, reservation.requested);
-        tenant.consumed = addBudget(tenant.consumed, input.actual);
-        run.consumed = addBudget(run.consumed, input.actual);
+        if (reservation.state === "closed_unconfirmed") {
+          // The close already moved the full reserved amount to consumed. The
+          // measured cost replaces it, once: afterwards the row is settled.
+          tenant.consumed = addBudget(
+            subtractBudget(tenant.consumed, reservation.requested),
+            input.actual
+          );
+          run.consumed = addBudget(
+            subtractBudget(run.consumed, reservation.requested),
+            input.actual
+          );
+        } else {
+          tenant.held = subtractBudget(tenant.held, reservation.requested);
+          run.held = subtractBudget(run.held, reservation.requested);
+          tenant.consumed = addBudget(tenant.consumed, input.actual);
+          run.consumed = addBudget(run.consumed, input.actual);
+        }
         addBudget(tenant.consumed, tenant.held);
         addBudget(run.consumed, run.held);
         await access.saveTenant(tenant);
@@ -403,13 +625,13 @@ function decodeAccount(
   addBudget(account.held, account.consumed);
   return account;
 }
+function storedTime(value: unknown): number | null {
+  // A column missing from an older candidate schema reads as undefined.
+  return value === null || value === undefined ? null : storedInteger(value);
+}
 function decodeReservation(row: RowDataPacket): BudgetReservation {
   const state = row.state as BudgetReservation["state"];
-  if (
-    !["reserved", "dispatched", "unknown", "settled", "released"].includes(
-      state
-    )
-  )
+  if (!RESERVATION_STATES.includes(state))
     throw new BudgetError("INVALID_BUDGET");
   validateScope(storedInteger(row.organization_id), row.invocation_key);
   budgetIdentifier(row.period_id);
@@ -417,9 +639,26 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
   budgetDigest(row.request_digest);
   const dispatchDigest = row.dispatch_digest as string | null;
   if (dispatchDigest !== null) budgetDigest(dispatchDigest);
-  if ((state === "reserved" || state === "released") && dispatchDigest !== null)
+  const dispatchedAt = storedTime(row.dispatched_at);
+  const unconfirmedAt = storedTime(row.unconfirmed_at);
+  // Provenance and its time travel together; a row missing either fails closed.
+  const undispatched = state === "reserved" || state === "released";
+  if (
+    undispatched
+      ? dispatchDigest !== null || dispatchedAt !== null
+      : dispatchDigest === null || dispatchedAt === null
+  )
     throw new BudgetError("INVALID_BUDGET");
-  if (state !== "reserved" && state !== "released" && dispatchDigest === null)
+  if (
+    state === "unknown" || state === "closed_unconfirmed"
+      ? unconfirmedAt === null
+      : state !== "settled" && unconfirmedAt !== null
+  )
+    throw new BudgetError("INVALID_BUDGET");
+  if (
+    unconfirmedAt !== null &&
+    (dispatchedAt === null || unconfirmedAt < dispatchedAt)
+  )
     throw new BudgetError("INVALID_BUDGET");
   const requested = decodeVector(row, "requested");
   validateBudgetVector(requested, true);
@@ -436,6 +675,15 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
     if (!actual) throw new BudgetError("INVALID_BUDGET");
     validateBudgetVector(actual, true);
     budgetDigest(receiptDigest);
+  } else if (state === "closed_unconfirmed") {
+    // Counted at the full reserved amount, with no receipt to mistake it for.
+    if (
+      !actual ||
+      !sameBudget(actual, requested) ||
+      receiptDigest !== null ||
+      receipt !== null
+    )
+      throw new BudgetError("INVALID_BUDGET");
   } else if (actual !== null || receiptDigest !== null || receipt !== null)
     throw new BudgetError("INVALID_BUDGET");
   return {
@@ -445,6 +693,8 @@ function decodeReservation(row: RowDataPacket): BudgetReservation {
     invocationKey: row.invocation_key as string,
     requestDigest: row.request_digest as string,
     dispatchDigest,
+    dispatchedAt,
+    unconfirmedAt,
     requested,
     state,
     actual,
@@ -528,6 +778,8 @@ function sqlAccess(connection: PoolConnection): Access {
         ...vectorColumns("requested"),
         "state",
         "dispatch_digest",
+        "dispatched_at",
+        "unconfirmed_at",
         ...vectorColumns("actual"),
         "receipt_digest",
         "receipt_json",
@@ -536,6 +788,8 @@ function sqlAccess(connection: PoolConnection): Access {
         ...vectorValues(reservation.requested),
         reservation.state,
         reservation.dispatchDigest,
+        reservation.dispatchedAt,
+        reservation.unconfirmedAt,
         ...(reservation.actual
           ? vectorValues(reservation.actual)
           : [null, null, null, null]),
@@ -546,7 +800,7 @@ function sqlAccess(connection: PoolConnection): Access {
       ];
       if (insert) {
         await connection.execute(
-          `INSERT INTO model_budget_reservations (organization_id,period_id,run_id,invocation_key,request_digest,${columns.join(",")}) VALUES (${Array(17).fill("?").join(",")})`,
+          `INSERT INTO model_budget_reservations (organization_id,period_id,run_id,invocation_key,request_digest,${columns.join(",")}) VALUES (${Array(19).fill("?").join(",")})`,
           [
             reservation.organizationId,
             reservation.periodId,
@@ -568,6 +822,73 @@ function sqlAccess(connection: PoolConnection): Access {
           ]
         );
       }
+    },
+    async countUnconfirmedSince(from) {
+      const row = await one(
+        "SELECT COUNT(*) AS unconfirmed FROM model_budget_reservations WHERE unconfirmed_at>=?",
+        [from]
+      );
+      return storedInteger(row?.unconfirmed ?? 0);
+    },
+    async dueUnconfirmed(state, cutoff) {
+      const [rows] = await connection.execute<RowDataPacket[]>(
+        "SELECT organization_id,invocation_key,dispatched_at FROM model_budget_reservations WHERE state=? AND dispatched_at<=? ORDER BY dispatched_at,organization_id,invocation_key LIMIT 100",
+        [state, cutoff]
+      );
+      return rows.map(row => ({
+        organizationId: storedInteger(row.organization_id),
+        invocationKey: row.invocation_key as string,
+        dispatchedAt: storedInteger(row.dispatched_at),
+      }));
+    },
+    async summarizeUnconfirmed(from, to) {
+      const [rows] = await connection.execute<RowDataPacket[]>(
+        "SELECT organization_id,COUNT(*) AS holds,SUM(requested_cost_micros) AS maximum_cost_micros FROM model_budget_reservations WHERE unconfirmed_at>=? AND unconfirmed_at<? GROUP BY organization_id ORDER BY organization_id LIMIT 101",
+        [from, to]
+      );
+      return rows.map(row => ({
+        organizationId: storedInteger(row.organization_id),
+        holds: storedInteger(row.holds),
+        maximumCostMicros: storedInteger(row.maximum_cost_micros),
+      }));
+    },
+    async takeOverAlert(alertKey, claimId, expiresAt, now) {
+      const [result] = await connection.execute<ResultSetHeader>(
+        "UPDATE model_budget_alert_claims SET claim_id=?,expires_at=? WHERE alert_key=? AND expires_at<=?",
+        [claimId, expiresAt, alertKey, now]
+      );
+      return result.affectedRows === 1;
+    },
+    async insertAlert(alertKey, claimId, expiresAt) {
+      try {
+        await connection.execute(
+          "INSERT INTO model_budget_alert_claims (alert_key,claim_id,expires_at) VALUES (?,?,?)",
+          [alertKey, claimId, expiresAt]
+        );
+        return true;
+      } catch (error) {
+        if (isDuplicateKeyError(error)) return false;
+        throw error;
+      }
+    },
+    async deleteAlert(alertKey, claimId) {
+      await connection.execute(
+        "DELETE FROM model_budget_alert_claims WHERE alert_key=? AND claim_id=?",
+        [alertKey, claimId]
+      );
+    },
+    async extendAlert(alertKey, claimId, expiresAt) {
+      const [result] = await connection.execute<ResultSetHeader>(
+        "UPDATE model_budget_alert_claims SET expires_at=? WHERE alert_key=? AND claim_id=?",
+        [expiresAt, alertKey, claimId]
+      );
+      return result.affectedRows === 1;
+    },
+    async pruneAlerts(before) {
+      await connection.execute(
+        "DELETE FROM model_budget_alert_claims WHERE expires_at<?",
+        [before]
+      );
     },
   };
 }
@@ -621,6 +942,7 @@ export function createSqlBudgetStore(source: ExecutionPoolSource): BudgetStore {
   return makeStore({
     read: operation => withConnection(operation, false),
     transaction: operation => withConnection(operation, true),
+    autocommit: operation => withConnection(operation, false),
   });
 }
 
@@ -630,11 +952,13 @@ export function createMemoryBudgetStore(): BudgetStore {
     tenants: Map<string, TenantBudget>;
     runs: Map<string, RunBudget>;
     reservations: Map<string, BudgetReservation>;
+    alerts: Map<string, { claimId: string; expiresAt: number }>;
   };
   let state: State = {
     tenants: new Map(),
     runs: new Map(),
     reservations: new Map(),
+    alerts: new Map(),
   };
   let tail: Promise<void> = Promise.resolve();
   const key = (organizationId: number, id: string) =>
@@ -683,29 +1007,107 @@ export function createMemoryBudgetStore(): BudgetStore {
           budgetClone(reservation)
         );
       },
+      async countUnconfirmedSince(from) {
+        let count = 0;
+        for (const reservation of working.reservations.values())
+          if (
+            reservation.unconfirmedAt !== null &&
+            reservation.unconfirmedAt >= from
+          )
+            count++;
+        return count;
+      },
+      async dueUnconfirmed(wanted, cutoff) {
+        return [...working.reservations.values()]
+          .filter(
+            reservation =>
+              reservation.state === wanted &&
+              reservation.dispatchedAt !== null &&
+              reservation.dispatchedAt <= cutoff
+          )
+          .map(reservation => ({
+            organizationId: reservation.organizationId,
+            invocationKey: reservation.invocationKey,
+            dispatchedAt: reservation.dispatchedAt!,
+          }))
+          .sort(
+            (a, b) =>
+              a.dispatchedAt - b.dispatchedAt ||
+              a.organizationId - b.organizationId ||
+              (a.invocationKey < b.invocationKey ? -1 : 1)
+          )
+          .slice(0, 100);
+      },
+      async summarizeUnconfirmed(from, to) {
+        const tenants = new Map<number, UnconfirmedTenantSummary>();
+        for (const reservation of working.reservations.values()) {
+          const at = reservation.unconfirmedAt;
+          if (at === null || at < from || at >= to) continue;
+          const entry = tenants.get(reservation.organizationId) ?? {
+            organizationId: reservation.organizationId,
+            holds: 0,
+            maximumCostMicros: 0,
+          };
+          entry.holds++;
+          entry.maximumCostMicros += reservation.requested.costMicros;
+          budgetInteger(entry.maximumCostMicros);
+          tenants.set(reservation.organizationId, entry);
+        }
+        return [...tenants.values()]
+          .sort((a, b) => a.organizationId - b.organizationId)
+          .slice(0, 101);
+      },
+      async takeOverAlert(alertKey, claimId, expiresAt, now) {
+        const current = working.alerts.get(alertKey);
+        if (!current || current.expiresAt > now) return false;
+        working.alerts.set(alertKey, { claimId, expiresAt });
+        return true;
+      },
+      async insertAlert(alertKey, claimId, expiresAt) {
+        if (working.alerts.has(alertKey)) return false;
+        working.alerts.set(alertKey, { claimId, expiresAt });
+        return true;
+      },
+      async deleteAlert(alertKey, claimId) {
+        if (working.alerts.get(alertKey)?.claimId === claimId)
+          working.alerts.delete(alertKey);
+      },
+      async extendAlert(alertKey, claimId, expiresAt) {
+        const current = working.alerts.get(alertKey);
+        if (current?.claimId !== claimId) return false;
+        working.alerts.set(alertKey, { claimId, expiresAt });
+        return true;
+      },
+      async pruneAlerts(before) {
+        for (const [alertKey, claim] of working.alerts)
+          if (claim.expiresAt < before) working.alerts.delete(alertKey);
+      },
     };
+  }
+  function serial<T>(operation: (access: Access) => Promise<T>): Promise<T> {
+    const result = tail.then(async () => {
+      const working = budgetClone(state);
+      try {
+        const value = await operation(access(working));
+        state = working;
+        return budgetClone(value);
+      } catch (error) {
+        throw sanitized(error);
+      }
+    });
+    tail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
   }
   return makeStore({
     async read(operation) {
       await tail;
       return budgetClone(await operation(access(state)));
     },
-    transaction(operation) {
-      const result = tail.then(async () => {
-        const working = budgetClone(state);
-        try {
-          const value = await operation(access(working));
-          state = working;
-          return budgetClone(value);
-        } catch (error) {
-          throw sanitized(error);
-        }
-      });
-      tail = result.then(
-        () => undefined,
-        () => undefined
-      );
-      return result;
-    },
+    // The memory ledger is serial, so a statement and a transaction are alike.
+    autocommit: serial,
+    transaction: serial,
   });
 }

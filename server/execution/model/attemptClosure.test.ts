@@ -6,7 +6,7 @@ import {
   failAttempt, prepareAttempt, recoverExpiredRun,
 } from "../core";
 import { MemoryExecutionStore } from "../store";
-import { BudgetError, zeroBudget } from "./budget";
+import { BudgetError, UNCONFIRMED_CLOSE_AFTER_MS, zeroBudget } from "./budget";
 import { createMemoryBudgetStore } from "./budgetStore";
 import { createAttemptBudgetReconciler, createAttemptBudgetSweep } from "./attemptClosure";
 
@@ -44,7 +44,7 @@ async function setup(coreDispatched = false) {
     requestDigest: "a".repeat(64), requested: held, now: current.updatedAt,
   });
   await reserve(run);
-  const key = { organizationId: 201, invocationKey: run.attempts[0].invocationKey };
+  const key = { organizationId: 201, invocationKey: run.attempts[0].invocationKey, now: 1000 };
   return { executions, budgets, change, reserve, key, run: () => run,
     reconcile: createAttemptBudgetReconciler(executions, budgets) };
 }
@@ -126,6 +126,22 @@ describe("attempt-scoped budget reconciliation through the actual execution core
     expect(release).not.toHaveBeenCalled();
     expect((await f.budgets.get(201, f.key.invocationKey))!.state).toBe(state);
     expect((await f.budgets.getRun(201, f.run().id))!.held).toEqual(held);
+  });
+
+  it.each(["settled", "closed_unconfirmed"] as const)("when the model hold is %s should neither release it nor count it as retained", async state => {
+    const f = await setup(true);
+    await f.budgets.dispatch({ ...f.key, dispatchDigest: "d".repeat(64) });
+    if (state === "settled")
+      await f.budgets.settle({ ...f.key, actual: held, receiptDigest: "b".repeat(64) });
+    else
+      expect((await f.budgets.closeUnconfirmed({ ...f.key, now: 1000 + UNCONFIRMED_CLOSE_AFTER_MS })).closed).toBe(true);
+    await f.change(run => command(run, "cancel"));
+    const release = vi.spyOn(f.budgets, "release");
+    // Only dispatched and unknown holds still hold budget; the alerts count those alone.
+    expect(await f.reconcile(201, f.run().id)).toEqual({ closedAttempts: 1, released: 0, retained: 0 });
+    expect(release).not.toHaveBeenCalled();
+    expect((await f.budgets.get(201, f.key.invocationKey))!.state).toBe(state);
+    expect((await f.budgets.getRun(201, f.run().id))!.held).toEqual(zeroBudget());
   });
 
   it("when the lease expires or pause waits on a dispatched core attempt should not infer closure from time or run state", async () => {
