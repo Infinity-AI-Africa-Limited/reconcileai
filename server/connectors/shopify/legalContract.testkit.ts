@@ -3,10 +3,12 @@ import {
   LEGAL_DOCUMENTS,
   type LegalApproval,
   type LegalChallenge,
+  type LegalInstallation,
   type LegalRelease,
   type LegalReleaseRecord,
   type LegalRepository,
   type LegalStoreIdentity,
+  type LegalStoreKey,
   type MerchantAuthority,
   type MerchantBinding,
   type MerchantLegalReceipt,
@@ -53,7 +55,7 @@ export function legalFixture() {
   };
   const record: LegalReleaseRecord = { release, approvals: [] };
   function approve() {
-    record.approvals = (["legal", "richard"] as const).flatMap(role =>
+    record.approvals = (["legal", "business_owner"] as const).flatMap(role =>
       LEGAL_DECISIONS.map(
         decision =>
           ({
@@ -105,8 +107,58 @@ export class TestLegalRepository implements LegalRepository {
   receipts = new Map<string, MerchantLegalReceipt>();
   revocations = new Map<string, MerchantLegalRevocation>();
   failReceipt = false;
+  /** The store and its organisation are active (installed, not redacting, not being deleted). */
+  installationActive = true;
+  /** True while a store lock is held: nothing may call outside the database then. */
+  inLock = false;
   private pending: Promise<unknown> = Promise.resolve();
   constructor(public fixture = legalFixture()) {}
+  /** The store row's current installation, as the fixture binding records it. */
+  installation(): LegalInstallation {
+    const b = this.fixture.binding;
+    return {
+      storeId: b.storeId,
+      organizationId: b.organizationId,
+      shopDomain: b.shopDomain,
+      sourceShopId: b.sourceShopId,
+      sourceClaimedAt: b.sourceClaimedAt,
+    };
+  }
+  /** The newest unwithdrawn receipt binding this installation to the release. */
+  private currentOf(installation: LegalInstallation, releaseDigest: string) {
+    const matching = [...this.receipts.values()].filter(
+      r =>
+        r.binding.storeId === installation.storeId &&
+        r.binding.organizationId === installation.organizationId &&
+        r.binding.sourceShopId === installation.sourceShopId &&
+        r.binding.sourceClaimedAt === installation.sourceClaimedAt &&
+        r.releaseDigest === releaseDigest &&
+        !this.revocations.has(r.id)
+    );
+    matching.sort((x, y) =>
+      x.acceptedAt === y.acceptedAt
+        ? y.id.localeCompare(x.id)
+        : y.acceptedAt.localeCompare(x.acceptedAt)
+    );
+    return structuredClone(matching[0] ?? null);
+  }
+  /** Unknown, as the repository contract says: the service must parse it. */
+  async currentReleaseRecord(): Promise<unknown> {
+    return structuredClone(this.fixture.record);
+  }
+  async currentAcceptance(key: LegalStoreKey, releaseDigest: string) {
+    const installation = this.installation();
+    if (
+      !this.installationActive ||
+      key.storeId !== installation.storeId ||
+      key.organizationId !== installation.organizationId
+    )
+      return { installation: null, receipt: null };
+    return {
+      installation,
+      receipt: this.currentOf(installation, releaseDigest),
+    };
+  }
   withLockedStore<T>(
     identity: LegalStoreIdentity,
     work: Parameters<LegalRepository["withLockedStore"]>[1]
@@ -117,10 +169,13 @@ export class TestLegalRepository implements LegalRepository {
         receipts: this.receipts,
         revocations: this.revocations,
       });
+      this.inLock = true;
       try {
         return await work({
-          releaseRecord: async () => this.fixture.record,
+          releaseRecord: async () => structuredClone(this.fixture.record),
           binding: async () => this.fixture.binding,
+          currentReceipt: async releaseDigest =>
+            this.currentOf(this.installation(), releaseDigest),
           actorAuthority: async () => this.fixture.actor,
           insertChallenge: async c => {
             this.challenges.set(c.id, structuredClone(c));
@@ -149,6 +204,8 @@ export class TestLegalRepository implements LegalRepository {
         this.receipts = saved.receipts;
         this.revocations = saved.revocations;
         throw error;
+      } finally {
+        this.inLock = false;
       }
     });
     this.pending = operation.catch(() => undefined);

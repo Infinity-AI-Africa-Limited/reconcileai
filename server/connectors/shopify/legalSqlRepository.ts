@@ -1,11 +1,12 @@
-import { and, eq, isNull } from "drizzle-orm";
-import type { AnyMySqlColumn } from "drizzle-orm/mysql-core";
+import { and, desc, eq, isNull, notExists, sql } from "drizzle-orm";
+import { QueryBuilder, type AnyMySqlColumn } from "drizzle-orm/mysql-core";
 import { organizations } from "../../../drizzle/schema";
 import { shopifyConnectorStores } from "../../../drizzle/shopify_schema";
 import type { DbTransaction } from "../../db";
 import {
   merchantAuthoritySchema,
   ShopifyLegalGateError,
+  type LegalInstallation,
   type LegalRepository,
   type LegalTransaction,
 } from "./legalContractTypes";
@@ -17,9 +18,47 @@ import {
   legalRevocations,
 } from "./legalSqlSchema";
 
-interface TransactionDatabase {
+interface TransactionDatabase extends Pick<DbTransaction, "select"> {
   /** Must be a repository app pool (UTC-pinned), with approved bounded SQL lock/statement deadlines. */
   transaction<T>(work: (tx: DbTransaction) => Promise<T>): Promise<T>;
+}
+/** Builds the revocation subquery without a session, so it is SQL and never a query of its own. */
+const subquery = new QueryBuilder();
+/**
+ * The installation's newest receipt for the release that has not been
+ * withdrawn. A withdrawal counts only within the same tenant pair.
+ */
+function currentReceiptQuery(
+  reader: Pick<DbTransaction, "select">,
+  installation: LegalInstallation,
+  releaseDigest: string
+) {
+  return reader
+    .select({ record: legalReceipts.record })
+    .from(legalReceipts)
+    .where(
+      and(
+        eq(legalReceipts.storeId, installation.storeId),
+        eq(legalReceipts.organizationId, installation.organizationId),
+        eq(legalReceipts.releaseDigest, releaseDigest),
+        eq(legalReceipts.sourceShopId, installation.sourceShopId),
+        eq(legalReceipts.sourceClaimedAt, installation.sourceClaimedAt),
+        notExists(
+          subquery
+            .select({ one: sql`1` })
+            .from(legalRevocations)
+            .where(
+              and(
+                eq(legalRevocations.receiptId, legalReceipts.id),
+                eq(legalRevocations.storeId, installation.storeId),
+                eq(legalRevocations.organizationId, installation.organizationId)
+              )
+            )
+        )
+      )
+    )
+    .orderBy(desc(legalReceipts.acceptedAt), desc(legalReceipts.id))
+    .limit(1);
 }
 function affected(result: unknown): number {
   if (!Array.isArray(result) || !result[0] || typeof result[0] !== "object")
@@ -37,6 +76,66 @@ export function createShopifyLegalSqlRepository(
   db: TransactionDatabase
 ): LegalRepository {
   return {
+    async currentReleaseRecord() {
+      const [release] = await db
+        .select({ record: legalCurrentRelease.record })
+        .from(legalCurrentRelease)
+        .where(eq(legalCurrentRelease.id, 1))
+        .limit(1);
+      return release?.record;
+    },
+    async currentAcceptance(key, releaseDigest) {
+      // Plain reads: a protected route or worker asks this on every request and
+      // must never queue behind, or hold, a signer's lock.
+      const none = { installation: null, receipt: null };
+      const [org] = await db
+        .select({ deletionState: organizations.deletionState })
+        .from(organizations)
+        .where(eq(organizations.id, key.organizationId))
+        .limit(1);
+      if (!org || org.deletionState !== "active") return none;
+      const [store] = await db
+        .select({
+          id: shopifyConnectorStores.id,
+          organizationId: shopifyConnectorStores.organizationId,
+          shopDomain: shopifyConnectorStores.shopDomain,
+          shopId: shopifyConnectorStores.shopId,
+          claimedAt: shopifyConnectorStores.claimedAt,
+          status: shopifyConnectorStores.status,
+          privacyRedactionState: shopifyConnectorStores.privacyRedactionState,
+        })
+        .from(shopifyConnectorStores)
+        .where(
+          and(
+            eq(shopifyConnectorStores.id, key.storeId),
+            eq(shopifyConnectorStores.organizationId, key.organizationId)
+          )
+        )
+        .limit(1);
+      if (
+        !store ||
+        store.id !== key.storeId ||
+        store.organizationId !== key.organizationId ||
+        store.status !== "active" ||
+        store.privacyRedactionState !== "active" ||
+        !store.shopId ||
+        !(store.claimedAt instanceof Date)
+      )
+        return none;
+      const installation: LegalInstallation = {
+        storeId: store.id,
+        organizationId: store.organizationId,
+        shopDomain: store.shopDomain,
+        sourceShopId: store.shopId,
+        sourceClaimedAt: store.claimedAt.toISOString(),
+      };
+      const [receipt] = await currentReceiptQuery(
+        db,
+        installation,
+        releaseDigest
+      );
+      return { installation, receipt: receipt?.record ?? null };
+    },
     withLockedStore(identity, work) {
       return db.transaction(async tx => {
         const [release] = await tx
@@ -142,6 +241,14 @@ export function createShopifyLegalSqlRepository(
         const api: LegalTransaction = {
           releaseRecord: async () => release?.record,
           binding: async () => binding,
+          currentReceipt: async releaseDigest => {
+            const [row] = await currentReceiptQuery(
+              tx,
+              binding,
+              releaseDigest
+            ).for("update");
+            return row?.record ?? null;
+          },
           actorAuthority: async () => actor,
           insertChallenge: async challenge => {
             await tx
@@ -186,6 +293,15 @@ export function createShopifyLegalSqlRepository(
           insertReceipt: async receipt => {
             if (!consumedChallenge)
               throw new ShopifyLegalGateError("challenge_invalid");
+            // The indexed columns are copied from the receipt, so it must
+            // describe the store and installation this transaction locked.
+            if (
+              receipt.binding.storeId !== binding.storeId ||
+              receipt.binding.organizationId !== binding.organizationId ||
+              receipt.binding.sourceShopId !== binding.sourceShopId ||
+              receipt.binding.sourceClaimedAt !== binding.sourceClaimedAt
+            )
+              throw new ShopifyLegalGateError("challenge_invalid");
             await tx
               .insert(legalReceipts)
               .values({
@@ -193,6 +309,10 @@ export function createShopifyLegalSqlRepository(
                 storeId: identity.storeId,
                 organizationId: identity.organizationId,
                 challengeId: consumedChallenge,
+                releaseDigest: receipt.releaseDigest,
+                sourceShopId: receipt.binding.sourceShopId,
+                sourceClaimedAt: receipt.binding.sourceClaimedAt,
+                acceptedAt: receipt.acceptedAt,
                 record: receipt,
               });
           },

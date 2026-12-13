@@ -8,6 +8,12 @@ export const LEGAL_DOCUMENTS = [
   "schedules",
   "level1",
 ] as const;
+export type LegalDocumentKind = (typeof LEGAL_DOCUMENTS)[number];
+/**
+ * The two approvers every decision needs, named for what they do rather than
+ * for who holds the role today: a delegate or a new owner needs no schema change.
+ */
+export const LEGAL_APPROVER_ROLES = ["legal", "business_owner"] as const;
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const opaque = z.string().regex(/^[A-Za-z0-9_-]{1,96}$/);
 const utc = z
@@ -61,7 +67,7 @@ export type LegalRelease = z.infer<typeof legalReleaseSchema>;
 export const legalApprovalSchema = z
   .object({
     decision: z.enum(LEGAL_DECISIONS),
-    role: z.enum(["legal", "richard"]),
+    role: z.enum(LEGAL_APPROVER_ROLES),
     outcome: z.literal("accept"),
     subjectReference: opaque,
     privateReference: z.string().regex(/^PRV-[A-Za-z0-9_-]{1,80}$/),
@@ -83,6 +89,22 @@ export const releaseRecordSchema = z
   })
   .strict();
 export type LegalReleaseRecord = z.infer<typeof releaseRecordSchema>;
+/** The tenant pair a protected route or a worker already holds for a store. */
+export const legalStoreKeySchema = z
+  .object({
+    storeId: z.number().int().positive().safe(),
+    organizationId: z.number().int().positive().safe(),
+  })
+  .strict();
+export type LegalStoreKey = z.infer<typeof legalStoreKeySchema>;
+/** A store's current installation, as the source store row records it. */
+export interface LegalInstallation {
+  storeId: number;
+  organizationId: number;
+  shopDomain: string;
+  sourceShopId: string;
+  sourceClaimedAt: string;
+}
 export interface LegalStoreIdentity {
   storeId: number;
   organizationId: number;
@@ -166,6 +188,7 @@ export type LegalGateCode =
   | "challenge_invalid"
   | "explicit_acceptance_required"
   | "receipt_unavailable"
+  | "already_accepted"
   | "legal_service_unavailable";
 export class ShopifyLegalGateError extends Error {
   constructor(public readonly code: LegalGateCode) {
@@ -179,7 +202,11 @@ export interface LegalApprovalAuthority {
   verifyCurrent(approval: LegalApproval, at: string): Promise<boolean>;
 }
 export interface LegalTransaction {
-  /** Metadata only; current release and authority rows locked for the whole transaction. */
+  /**
+   * Metadata only. The current release row is locked first and held for the
+   * whole transaction, so a release replacement waits for it. Nothing that calls
+   * outside the database runs while it is held.
+   */
   releaseRecord(): Promise<unknown>;
   binding(): Promise<unknown>;
   actorAuthority(): Promise<unknown>;
@@ -188,6 +215,8 @@ export interface LegalTransaction {
   consumeChallenge(id: string, at: string): Promise<boolean>;
   insertReceipt(receipt: MerchantLegalReceipt): Promise<void>;
   receipt(id: string): Promise<MerchantLegalReceipt | null>;
+  /** Locking read: this installation's unwithdrawn receipt for the release, if any. */
+  currentReceipt(releaseDigest: string): Promise<unknown>;
   revocation(id: string): Promise<MerchantLegalRevocation | null>;
   insertRevocation(revocation: MerchantLegalRevocation): Promise<void>;
 }
@@ -197,4 +226,15 @@ export interface LegalRepository {
     identity: LegalStoreIdentity,
     work: (tx: LegalTransaction) => Promise<T>
   ): Promise<T>;
+  /** Plain read of the current release record. No lock. */
+  currentReleaseRecord(): Promise<unknown>;
+  /**
+   * Plain reads, no lock, session or signer: the store's current installation
+   * (null unless the store and its organisation are active), and that
+   * installation's newest unwithdrawn receipt for the release.
+   */
+  currentAcceptance(
+    store: LegalStoreKey,
+    releaseDigest: string
+  ): Promise<{ installation: LegalInstallation | null; receipt: unknown }>;
 }
