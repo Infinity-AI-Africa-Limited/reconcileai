@@ -20,6 +20,7 @@ import {
 import { admitShopifyShopRedaction } from "./redaction";
 import { loggableError } from "../../dbErrors";
 import { SHOPIFY_WEBHOOK_PATH } from "./paths";
+import { recordedUninstallTime, shopifyTriggeredAt } from "./uninstallTime";
 
 /**
  * The non-order topics this endpoint handles: Shopify's three mandatory privacy
@@ -210,14 +211,18 @@ export async function handleShopifyWebhook(req: express.Request, res: express.Re
     }
 
     if (topic === SHOPIFY_UNINSTALL_TOPIC) {
-      if (isStaleUninstall(headerValue(req, "x-shopify-triggered-at"), store.claimedAt)) {
+      const triggeredAtHeader = headerValue(req, "x-shopify-triggered-at");
+      if (isStaleUninstall(triggeredAtHeader, store.claimedAt)) {
         await settle("ignored", "stale_uninstall");
         return res.status(200).json({ received: true, status: "ignored_stale" });
       }
+      const now = new Date();
+      // Shopify's own time, kept once per installation (uninstallTime.ts).
+      const uninstalledAt = recordedUninstallTime(shopifyTriggeredAt(triggeredAtHeader, now));
       await db.transaction(async (tx) => {
         await tx
           .update(shopifyConnectorStores)
-          .set({ status: "uninstalled", statusReason: "uninstalled", uninstalledAt: new Date(), lastWebhookAt: new Date() })
+          .set({ status: "uninstalled", statusReason: "uninstalled", uninstalledAt, lastWebhookAt: now })
           .where(
             and(
               eq(shopifyConnectorStores.id, store.id),
