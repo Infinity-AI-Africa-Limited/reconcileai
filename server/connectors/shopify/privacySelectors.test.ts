@@ -117,9 +117,13 @@ describe("customer privacy request admission", () => {
   });
 
   it("should admit malformed selector payloads only into a safe manual-review state", async () => {
+    // Nine digits, so no timestamp in the writes can contain it: a time has at
+    // most four digits in a row. The old id, 501, failed whenever a write's
+    // milliseconds read .501.
+    const orderId = 450789469;
     const validation = validateCustomerPrivacySelectors(
       "customers/redact",
-      { shop_id: 17, shop_domain: SHOP, orders_to_redact: [501] },
+      { shop_id: 17, shop_domain: SHOP, orders_to_redact: [orderId] },
       STORE,
     );
     if (validation.ok) throw new Error("fixture should fail validation");
@@ -147,7 +151,7 @@ describe("customer privacy request admission", () => {
       status: "processed",
       errorCode: "invalid_privacy_selectors",
     });
-    expect(fake.committedJson()).not.toContain("501");
+    expect(fake.committedJson()).not.toContain(String(orderId));
   });
 
   it("atomically admits valid customer redaction work with a store-local write fence", async () => {

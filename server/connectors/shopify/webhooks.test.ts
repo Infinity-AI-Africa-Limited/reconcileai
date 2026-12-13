@@ -423,11 +423,15 @@ describe("when a signed customer privacy delivery arrives", () => {
   it("should retain malformed payloads as manual review without selector material", async () => {
     const fake = scriptedDb({ select: { [STORES]: [[store], [{ status: "active" }]], [EVENTS]: [[{ status: "received" }]] } });
     state.db = fake.db;
+    // Nine digits, so no timestamp in the writes can contain it: a time has at
+    // most four digits in a row. The old id, 501, failed whenever a write's
+    // milliseconds read .501.
+    const orderId = 450789469;
 
     const res = await delivery("customers/redact", {
       shop_id: 17,
       shop_domain: SHOP,
-      orders_to_redact: [501],
+      orders_to_redact: [orderId],
     }).run();
 
     expect(res.statusCode).toBe(200);
@@ -438,7 +442,7 @@ describe("when a signed customer privacy delivery arrives", () => {
       subjectHash: null,
     });
     expect(fake.writes("insert", PRIVACY_SELECTORS)).toEqual([]);
-    expect(fake.committedJson()).not.toContain("501");
+    expect(fake.committedJson()).not.toContain(String(orderId));
   });
 });
 
