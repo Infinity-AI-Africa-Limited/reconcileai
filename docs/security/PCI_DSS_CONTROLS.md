@@ -49,7 +49,7 @@ PIN blocks, and never initiates card transactions.
 | Magic-link request (`auth.requestMagicLink`) | per-email 60s cooldown **plus** 10 req/15min per IP; response always generic (no enumeration/throttle signal) | `server/routers.ts` |
 | Magic-link consume (`GET /api/magic-login`) | 20 req/15min per IP | `server/_core/index.ts` |
 | Inbound CBS webhooks | HMAC-verified against raw body; idempotent on event id | `server/_core/index.ts` + `server/connectors/woodcore/webhooks.ts` |
-| Scheduled endpoints (`/api/scheduled/*`, `/api/woodcore/sync`) | shared-secret header (`x-sync-secret`) | `server/_core/index.ts` |
+| Scheduled endpoints (`/api/scheduled/*`, `/api/woodcore/sync`) | GitHub Actions OIDC token, or the shared-secret header (`x-sync-secret`, compared in constant time). `/api/scheduled/*` has ONE gate, registered before every route under it, so a new scheduled route cannot be added unauthenticated (`server/scheduledGate.test.ts`, since 2026-12-04; before that, four legacy routes checked only for a Manus platform header). `/api/woodcore/sync` checks in its own handlers | `server/_core/index.ts`, `server/_core/syncAuth.ts` |
 
 Limiter implementation: `server/rateLimiter.ts` (fixed-window, in-process — correct for
 the single-instance deployment; moves to Redis with the queue when horizontally scaled).

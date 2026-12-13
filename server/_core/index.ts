@@ -10,7 +10,7 @@ import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { assertResidencyStartupConfig, describeResidencyPosture } from "./egress";
 import { getLlmProviderInfo } from "./llm";
-import { authorizeSyncRequest, describeSyncAuthFailure, expectedSyncSecret } from "./syncAuth";
+import { authorizeSyncRequest, describeSyncAuthFailure, expectedSyncSecret, requireSyncAuthorization } from "./syncAuth";
 import { verifyGitHubOidcToken, describeOidcFailure } from "./githubOidc";
 import { getDb } from "../db";
 import { seedDefaultResolutionTemplates, seedNigerianExceptionDefaults } from "../seedResolutionTemplates";
@@ -228,6 +228,74 @@ async function startServer(app: express.Express, server: Server) {
     res.status(allOk ? 200 : 503).json(body);
   }));
 
+  // ── Scheduler authentication ───────────────────────────────────────────────
+  // Lets a scheduler (GitHub Actions, Railway Cron) or an operator trigger work
+  // without an authenticated session: every /api/scheduled/* route (through the
+  // gate below) and /api/woodcore/sync.
+  // Constant-time, and it LOGS why it refused. A bare 403 cannot distinguish a
+  // drifted caller secret from a server with no secret configured at all — that
+  // ambiguity is what left the Woodcore mirror sync failing silently for three
+  // days after the 2026-08-02 rotation. The response stays a uniform 403; only
+  // the log says which. See _core/syncAuth.ts.
+  //
+  // Two accepted paths, OIDC preferred: a `Authorization: Bearer <github oidc
+  // jwt>` minted per workflow run, or the legacy `x-sync-secret` (CRON_SECRET,
+  // falling back to JWT_SECRET). The secret stays because on-premise mode blocks
+  // the egress OIDC verification needs and Railway Cron cannot mint a token at
+  // all. See _core/githubOidc.ts.
+  const syncAuthorized = async (req: import("express").Request) => {
+    const bearer = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "") || null;
+    const result = await authorizeSyncRequest(
+      {
+        bearerToken: bearer,
+        secretHeader: req.headers["x-sync-secret"] as string | undefined,
+      },
+      {
+        expectedSecret: expectedSyncSecret(),
+        verifyOidc: async (token) => {
+          const outcome = await verifyGitHubOidcToken(token, {
+            audience: ENV.githubOidcAudience,
+            allowedRepositories: ENV.githubOidcRepositories.split(",").map((s) => s.trim()).filter(Boolean),
+            allowedRefs: ENV.githubOidcRefs.split(",").map((s) => s.trim()).filter(Boolean),
+          });
+          return outcome.ok
+            ? { ok: true as const, repository: outcome.repository }
+            : { ok: false as const, reason: outcome.reason, detail: describeOidcFailure(outcome.reason, outcome.detail) };
+        },
+      },
+    );
+    if (result.ok) {
+      // The rollout signal. Until this says github_oidc for the scheduled runs,
+      // OIDC is not carrying anything and the GitHub secrets cannot be deleted.
+      console.log(
+        `[syncAuth] authorized ${req.method} ${req.path} via ${result.via}${result.detail ? ` (${result.detail})` : ""}`,
+      );
+    } else {
+      console.warn(
+        `[syncAuth] refused ${req.method} ${req.path}: ${describeSyncAuthFailure(result.reason)}` +
+          (result.oidcDetail ? ` | oidc: ${result.oidcDetail}` : ""),
+      );
+    }
+    return result.ok;
+  };
+
+  // ── Scheduler gate: one check for every /api/scheduled/* route ────────────
+  // Registered before any route under the prefix, so a scheduled endpoint
+  // cannot exist without it, whichever file registers it. Four of these routes
+  // once trusted a Manus platform header (x-manus-cron-task-uid): Manus hosting
+  // set it at its own gateway, but on Railway nothing stands in front of the
+  // app, so any caller can send it. A header's presence is not authentication.
+  //
+  // `app.all` with a route path, not `app.use("/api/scheduled")`. A mounted
+  // middleware sees `req.path` with the prefix stripped, and both the syncAuth
+  // log line and asyncHandler's 503 mapping read `req.path`. Express's own
+  // matcher also keeps the gate exactly as case-insensitive as the routes it
+  // protects; a hand-written `startsWith` would let `/API/Scheduled/…` past the
+  // gate and into a route that still matches. If `syncAuthorized` throws, no
+  // handler runs and asyncHandler answers 503.
+  // Pinned by server/scheduledGate.test.ts.
+  app.all("/api/scheduled/*", asyncHandler(requireSyncAuthorization(syncAuthorized)));
+
   // ── Scheduled: weekly assessment digest ─────────────────────────────────
   app.post("/api/scheduled/weeklyAssessmentDigest", asyncHandler(async (req, res) => {
     try {
@@ -237,6 +305,7 @@ async function startServer(app: express.Express, server: Server) {
       const { complianceAssessments } = await import("../../drizzle/schema");
       const { sql: drizzleSql } = await import("drizzle-orm");
       const { notifyOwner } = await import("./notification");
+      const { PUBLIC_APP_ORIGIN } = await import("../routers/shared");
 
       const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
@@ -265,7 +334,7 @@ async function startServer(app: express.Express, server: Server) {
         `🚨 **High/Critical risk:** ${highRisk} institution${highRisk !== 1 ? "s" : ""}`,
         `📧 **Pending demo invites:** ${pendingInvites} (consented but not yet invited)`,
         "",
-        "View all assessments at reconcileai.vip/admin/assessments",
+        `View all assessments at ${PUBLIC_APP_ORIGIN}/admin/assessments`,
       ].join("\n");
 
       await notifyOwner({
@@ -286,9 +355,10 @@ async function startServer(app: express.Express, server: Server) {
   // ── Scheduled: weekly CFO channel metrics report ──────────────────────────
   app.post("/api/scheduled/weeklyChannelReport", asyncHandler(async (req, res) => {
     try {
-      // Authenticate the cron caller via task UID header (no §5c patches needed)
+      // The caller was authenticated by the scheduler gate. This header only
+      // SELECTS which schedule to run; it authorises nothing.
       const taskUid = req.headers["x-manus-cron-task-uid"] as string | undefined;
-      if (!taskUid) return res.status(403).json({ error: "cron-only" });
+      if (!taskUid) return res.status(400).json({ error: "missing x-manus-cron-task-uid" });
 
       // Look up the schedule row by task UID
       const schedule = await (await import("../db")).getCfoReportScheduleByTaskUid(taskUid);
@@ -302,7 +372,6 @@ async function startServer(app: express.Express, server: Server) {
       console.error("[weeklyChannelReport] error:", loggableError(err));
       res.status(500).json({
         error: errorSummary(err),
-        context: { url: req.url, taskUid: req.headers["x-manus-cron-task-uid"] },
         timestamp: new Date().toISOString(),
       });
     }
@@ -311,9 +380,6 @@ async function startServer(app: express.Express, server: Server) {
   // ── Scheduled: daily threshold breach check ─────────────────────────────
   app.post("/api/scheduled/channelThresholdCheck", asyncHandler(async (req, res) => {
     try {
-      const taskUid = req.headers["x-manus-cron-task-uid"] as string | undefined;
-      if (!taskUid) return res.status(403).json({ error: "cron-only" });
-
       // Run for all users who have alert settings configured
       const dbModule = await import("../db");
       const users = await dbModule.getAllUsers();
@@ -332,7 +398,6 @@ async function startServer(app: express.Express, server: Server) {
       console.error("[channelThresholdCheck] error:", loggableError(err));
       res.status(500).json({
         error: errorSummary(err),
-        context: { url: req.url, taskUid: req.headers["x-manus-cron-task-uid"] },
         timestamp: new Date().toISOString(),
       });
     }
@@ -343,9 +408,6 @@ async function startServer(app: express.Express, server: Server) {
   // Deletes CSV files from S3 whose age exceeds their configured retentionDays.
   app.post("/api/scheduled/s3CsvCleanup", asyncHandler(async (req, res) => {
     try {
-      const taskUid = req.headers["x-manus-cron-task-uid"] as string | undefined;
-      if (!taskUid) return res.status(403).json({ error: "cron-only" });
-
       const { purgeExpiredCsvExports } = await import("../s3CleanupService");
       const result = await purgeExpiredCsvExports();
 
@@ -355,7 +417,6 @@ async function startServer(app: express.Express, server: Server) {
       console.error("[s3CsvCleanup] error:", loggableError(err));
       res.status(500).json({
         error: errorSummary(err),
-        context: { url: req.url, taskUid: req.headers["x-manus-cron-task-uid"] },
         timestamp: new Date().toISOString(),
       });
     }
@@ -508,54 +569,8 @@ async function startServer(app: express.Express, server: Server) {
   // ── Woodcore live → mirror sync ────────────────────────────────────────────
   // POST /api/woodcore/sync  — start a full mirror refresh (async; poll GET for progress)
   // GET  /api/woodcore/sync  — current sync state
-  // Guarded by a shared secret (header x-sync-secret == CRON_SECRET, falling back
-  // to JWT_SECRET). Lets a scheduler (Railway Cron) or an operator trigger it
-  // without an authenticated session.
-  // Constant-time, and it LOGS why it refused. A bare 403 cannot distinguish a
-  // drifted caller secret from a server with no secret configured at all — that
-  // ambiguity is what left the Woodcore mirror sync failing silently for three
-  // days after the 2026-08-02 rotation. The response stays a uniform 403; only
-  // the log says which. See _core/syncAuth.ts.
-  //
-  // Two accepted paths, OIDC preferred: a `Authorization: Bearer <github oidc
-  // jwt>` minted per workflow run, or the legacy `x-sync-secret`. The secret
-  // stays because on-premise mode blocks the egress OIDC verification needs and
-  // Railway Cron cannot mint a token at all. See _core/githubOidc.ts.
-  const syncAuthorized = async (req: import("express").Request) => {
-    const bearer = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "") || null;
-    const result = await authorizeSyncRequest(
-      {
-        bearerToken: bearer,
-        secretHeader: req.headers["x-sync-secret"] as string | undefined,
-      },
-      {
-        expectedSecret: expectedSyncSecret(),
-        verifyOidc: async (token) => {
-          const outcome = await verifyGitHubOidcToken(token, {
-            audience: ENV.githubOidcAudience,
-            allowedRepositories: ENV.githubOidcRepositories.split(",").map((s) => s.trim()).filter(Boolean),
-            allowedRefs: ENV.githubOidcRefs.split(",").map((s) => s.trim()).filter(Boolean),
-          });
-          return outcome.ok
-            ? { ok: true as const, repository: outcome.repository }
-            : { ok: false as const, reason: outcome.reason, detail: describeOidcFailure(outcome.reason, outcome.detail) };
-        },
-      },
-    );
-    if (result.ok) {
-      // The rollout signal. Until this says github_oidc for the scheduled runs,
-      // OIDC is not carrying anything and the GitHub secrets cannot be deleted.
-      console.log(
-        `[syncAuth] authorized ${req.method} ${req.path} via ${result.via}${result.detail ? ` (${result.detail})` : ""}`,
-      );
-    } else {
-      console.warn(
-        `[syncAuth] refused ${req.method} ${req.path}: ${describeSyncAuthFailure(result.reason)}` +
-          (result.oidcDetail ? ` | oidc: ${result.oidcDetail}` : ""),
-      );
-    }
-    return result.ok;
-  };
+  // Outside /api/scheduled/, so the scheduler gate does not cover it: each
+  // handler calls syncAuthorized (defined with the gate, above) itself.
   app.post("/api/woodcore/sync", asyncHandler(async (req, res) => {
     if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { syncWoodcoreMirror, syncState } = await import("../woodcoreSync");
@@ -618,11 +633,11 @@ async function startServer(app: express.Express, server: Server) {
   }));
 
   // ── WoodCore connector: scheduled tick (daily batch sync + DLQ retries) ───
-  // POST /api/scheduled/woodcoreConnectorSync — guarded by x-sync-secret, same
-  // scheme as /api/woodcore/sync. Point a Railway/host cron at this hourly;
-  // each connector's own batchSyncHourUtc decides when it actually pulls.
-  app.post("/api/scheduled/woodcoreConnectorSync", asyncHandler(async (req, res) => {
-    if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
+  // POST /api/scheduled/woodcoreConnectorSync — authenticated by the scheduler
+  // gate (the same check /api/woodcore/sync makes itself). Point a Railway/host
+  // cron at this hourly; each connector's own batchSyncHourUtc decides when it
+  // actually pulls.
+  app.post("/api/scheduled/woodcoreConnectorSync", asyncHandler(async (_req, res) => {
     try {
       const { runConnectorTick } = await import("../connectors/woodcore");
       const result = await runConnectorTick();
@@ -663,21 +678,19 @@ async function startServer(app: express.Express, server: Server) {
   }));
 
   // ── SHOPLINE Scheduled Sync Handlers ────────────────────────────────────────
+  // All three are authenticated by the scheduler gate above.
   // POST /api/scheduled/shoplineSyncCycle — 15-min incremental sync for all stores
   app.post("/api/scheduled/shoplineSyncCycle", asyncHandler(async (req, res) => {
-    if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { handleShoplineSyncCycle } = await import("../connectors/shopline/scheduledSync");
     return handleShoplineSyncCycle(req, res);
   }));
   // POST /api/scheduled/shoplineDailyBatch — daily full 24h reconciliation
   app.post("/api/scheduled/shoplineDailyBatch", asyncHandler(async (req, res) => {
-    if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { handleShoplineDailyBatch } = await import("../connectors/shopline/scheduledSync");
     return handleShoplineDailyBatch(req, res);
   }));
   // POST /api/scheduled/shoplineWebhookReconciler — daily webhook health check
   app.post("/api/scheduled/shoplineWebhookReconciler", asyncHandler(async (req, res) => {
-    if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { handleShoplineWebhookReconciler } = await import("../connectors/shopline/scheduledSync");
     return handleShoplineWebhookReconciler(req, res);
   }));

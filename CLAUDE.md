@@ -2418,6 +2418,17 @@ decision and raise it again only on new evidence.
    > that *some* repository issued it; without the allow-list any GitHub user could trigger
    > a production sync. Unset **disables** OIDC — it never means "allow everyone".
    >
+   > **Every `/api/scheduled/*` route sits behind ONE gate (since 2026-12-04).**
+   > - It is registered in `_core/index.ts` before any route under the prefix. So a new
+   >   scheduled job is authenticated without anyone remembering to add a check.
+   > - Until then, four Manus-era routes relied on a Manus platform header,
+   >   `x-manus-cron-task-uid`. Manus hosting's gateway vouched for it; on Railway nothing
+   >   stands in front of the app. **A header's presence is not authentication.**
+   > - `server/scheduledGate.test.ts` fails CI on a scheduled route registered before the
+   >   gate, or in another file.
+   > - A scheduler route outside the prefix (`/api/woodcore/sync`) must still call
+   >   `syncAuthorized` itself.
+   >
    > Still open: Doppler/Vault for the wider estate (~40 env vars). OIDC solves the
    > schedulers, not `DATABASE_URL`, the Anthropic key, or the SHOPLINE app secret.
    >

@@ -6,6 +6,28 @@ Forbidden: `setInterval`, `node-cron`, or any in-process timer. Cloud Run termin
 
 > **You are working on a legacy project that pre-dates the Heartbeat scaffold.** The CLI (`manus-heartbeat bootstrap-legacy-project`) has just dropped this file plus `server/_core/heartbeat.ts` into the project. Two more local files (`server/_core/sdk.ts` + `server/_core/types/manusTypes.ts`) need a small patch before site-driven Heartbeat (§3) will compile — see §5c. Without those patches, sandbox-CLI Heartbeat (§4a) and AGENT cron (§4b) work as-is; only the §3 path is gated on §5c.
 
+> ⚠️ **ReconcileAI production note (2026-12-04): this file assumes Manus hosting. Production
+> runs on Railway, where no platform gateway stands in front of the app.** Manus hosting
+> admitted only cron callers to `/api/scheduled/*` and set `x-manus-cron-task-uid` itself.
+> On Railway any caller can send that header, so it proves nothing about who sent it.
+>
+> - Every `/api/scheduled/*` route sits behind ONE gate in `server/_core/index.ts`
+>   (`requireSyncAuthorization(syncAuthorized)`). The caller must present a GitHub Actions
+>   OIDC token, or an `x-sync-secret` matching `CRON_SECRET`. Anything else gets 403 before
+>   the handler runs, including a Manus cron that sends only its own header.
+> - Schedule production jobs from GitHub Actions with OIDC, as
+>   `.github/workflows/shopline-sync.yml` does. Never put `CRON_SECRET` in a Manus cron
+>   prompt, or anywhere outside Railway and GitHub's secret store (CLAUDE.md §18).
+> - Do not print a response body in a workflow's log. This repository is public, and anyone
+>   signed in to GitHub can read its Actions logs.
+> - The header may still SELECT which schedule runs (`weeklyChannelReport` does this). It
+>   never authorises anything, so do not copy the header checks in §3 and §4b as
+>   authentication.
+> - On a 500, return `errorSummary(err)` and a timestamp only. Return no stack and nothing
+>   read from the request: the body goes back to the caller, and a workflow log may print it.
+> - `server/scheduledGate.test.ts` fails CI if a scheduled route is registered before the
+>   gate, or in any other file.
+
 ---
 
 ## 1. Pick the right cron type
@@ -121,7 +143,7 @@ Use it when the work genuinely needs agent intelligence (deep research, content 
 
 If the AGENT cron needs to write back to **this** site, the only path in is the site's HTTP API:
 
-1. Add `/api/scheduled/<name>` as in §3 Step 2 (same auth, same handler shape) — requires §5c if you want `user.isCron`. Without §5c, you can read the trigger task UID from `req.headers["x-manus-cron-task-uid"]` instead and trust the platform gateway (which restricts `/api/scheduled/*` to cron callers only).
+1. Add `/api/scheduled/<name>` as in §3 Step 2 (same auth, same handler shape) — requires §5c if you want `user.isCron`. Without §5c, you can read the trigger task UID from `req.headers["x-manus-cron-task-uid"]` instead and trust the platform gateway (which restricts `/api/scheduled/*` to cron callers only). **Not on ReconcileAI's Railway deployment: there is no such gateway, so the header authorises nothing there (see the production note at the top of this file).**
 2. Save a checkpoint and ask the user to Deploy.
 3. In the cron prompt, instruct the agent to POST via `curl` (not python libs) using two auto-injected envs:
    - `$SCHEDULED_TASK_ENDPOINT_BASE` — base URL of this site

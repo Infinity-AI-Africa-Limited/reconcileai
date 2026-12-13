@@ -18,6 +18,7 @@
  * check".
  */
 import { timingSafeEqual } from "crypto";
+import type { NextFunction, Request, Response } from "express";
 import { ENV } from "./env";
 
 /**
@@ -133,4 +134,31 @@ export function describeSyncAuthFailure(reason: SyncAuthFailure): string {
     case "mismatch":
       return "x-sync-secret did not match; the caller's stored secret has probably drifted from CRON_SECRET (see the rotation runbook in CLAUDE.md §18)";
   }
+}
+
+/**
+ * Express middleware: answer a uniform 403, before any route handler runs, to
+ * every request the scheduler authorizer refuses.
+ *
+ * `_core/index.ts` mounts it once in front of the whole `/api/scheduled/*`
+ * prefix, so the check belongs to the prefix rather than to each route: a
+ * scheduled endpoint added later is covered without anyone remembering it.
+ * Until that gate existed, four scheduled routes were authenticated by nothing
+ * stronger than a header any caller can send.
+ *
+ * `authorize` is injected, for the same reason `expectedSecret` and
+ * `verifyOidc` are above: so this is testable without ENV or a network call.
+ * Fails closed. If `authorize` throws, `next()` is never reached, and
+ * `asyncHandler` answers 503 for a scheduled path.
+ */
+export function requireSyncAuthorization(
+  authorize: (req: Request) => Promise<boolean>,
+): (req: Request, res: Response, next: NextFunction) => Promise<void> {
+  return async (req, res, next) => {
+    if (!(await authorize(req))) {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+    next();
+  };
 }
