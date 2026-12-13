@@ -199,6 +199,9 @@ export const NAV_ITEMS: NavEntry[] = [
   { label: "Platform Analytics", path: "/admin/super-admin/analytics", group: "superAdmin", roles: ["super_admin"] },
   { label: "POC Hub", path: "/admin/poc", group: "superAdmin", roles: ["super_admin"] },
   { label: "Roadmap Access", path: "/admin/roadmap-access", group: "superAdmin", roles: ["super_admin"] },
+  // Shopify customer data requests and erasures that need a person. The owner's
+  // daily reminder links here (SHOPIFY_PRIVACY_STAFF_PAGE_PATH).
+  { label: "Shopify Privacy Requests", path: "/admin/shopify-privacy", group: "superAdmin", roles: ["super_admin"] },
 ];
 
 /**

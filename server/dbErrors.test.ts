@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DrizzleQueryError } from "drizzle-orm/errors";
-import { isDuplicateKeyError, isTransactionTooLargeError, loggableError } from "./dbErrors";
+import { isConcurrentWriteError, isDuplicateKeyError, isTransactionTooLargeError, loggableError } from "./dbErrors";
 
 /** A driver error shaped like mysql2's. */
 function driverError(code: string, errno: number, message: string): Error {
@@ -130,5 +130,42 @@ describe("when TiDB refuses a transaction as too large", () => {
     expect(isTransactionTooLargeError(tooLarge)).toBe(true);
     expect(isTransactionTooLargeError(Object.assign(new Error("dup"), { errno: 1062 }))).toBe(false);
     expect(isTransactionTooLargeError("8004")).toBe(false);
+  });
+});
+
+describe("isConcurrentWriteError", () => {
+  describe("when another transaction got in the way", () => {
+    it("should recognise a deadlock through drizzle's wrapper", () => {
+      const deadlock = driverError("ER_LOCK_DEADLOCK", 1213, "Deadlock found when trying to get lock; try restarting transaction");
+      expect(isConcurrentWriteError(wrappedByDrizzle(deadlock))).toBe(true);
+    });
+
+    it("should recognise a lock wait that timed out, and TiDB's write conflict by its errno", () => {
+      expect(isConcurrentWriteError(wrappedByDrizzle(driverError("ER_LOCK_WAIT_TIMEOUT", 1205, "Lock wait timeout exceeded")))).toBe(true);
+      // mysql2 has no name for TiDB's own codes, so only the errno is set.
+      const conflict = Object.assign(new Error("Write conflict, txnStartTS=1 [try again later]"), { errno: 9007 });
+      expect(isConcurrentWriteError(wrappedByDrizzle(conflict))).toBe(true);
+    });
+
+    it("should find it more than one wrapper deep", () => {
+      const inner = wrappedByDrizzle(driverError("ER_LOCK_DEADLOCK", 1213, "Deadlock found"));
+      expect(isConcurrentWriteError(Object.assign(new Error("transaction failed"), { cause: inner }))).toBe(true);
+    });
+  });
+
+  describe("when nothing else was involved", () => {
+    it("should not match a unique-key violation, a lost connection or a plain error", () => {
+      expect(isConcurrentWriteError(wrappedByDrizzle(driverError("ER_DUP_ENTRY", 1062, "Duplicate entry")))).toBe(false);
+      expect(isConcurrentWriteError(wrappedByDrizzle(driverError("ECONNRESET", -4077, "socket hang up")))).toBe(false);
+      expect(isConcurrentWriteError(new Error("Deadlock found when trying to get lock"))).toBe(false);
+    });
+
+    it("should tolerate values that are not errors, and a cyclic cause chain", () => {
+      expect(isConcurrentWriteError(undefined)).toBe(false);
+      expect(isConcurrentWriteError("ER_LOCK_DEADLOCK")).toBe(false);
+      const cyclic = new Error("a") as Error & { cause?: unknown };
+      cyclic.cause = cyclic;
+      expect(isConcurrentWriteError(cyclic)).toBe(false);
+    });
   });
 });

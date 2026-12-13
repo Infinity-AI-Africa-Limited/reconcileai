@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PrivacyArtifactIntegrityError,
   SHOPIFY_PRIVACY_ARTIFACT_DISCARDING,
+  SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS,
+  SHOPIFY_PRIVACY_UPLOAD_SETTLE_MS,
   ShopifyPrivacyJobNotClaimableError,
   authorizeAndReadPrivacyArtifact,
   canonicalShopifyOrderGid,
@@ -531,6 +533,54 @@ describe("Shopify data-request execution", () => {
     expect(persistedValues).not.toContain("secret-provider-error");
     expect(fake.writes("update", JOBS).at(-1)?.data).toMatchObject({ status: "failed_retryable", failureCode: "worker_failed" });
     expect(persistedValues).not.toContain("completed");
+  });
+
+  /**
+   * A staff retry removes a deleted export's record once every upload of it
+   * must have ended (privacyOperations.ts). That holds only if an upload cannot
+   * run on indefinitely.
+   */
+  describe("when an export upload hangs", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("should abandon it at the deadline and leave the job to try again", async () => {
+      vi.useFakeTimers();
+      const fake = baseWorkerScript({ select: { [JOBS]: [[JOB]], [REQUESTS]: [[{ id: 901 }]], [STORES]: [[STORE]], [USERS]: [[ADMIN]], [SELECTORS]: [SELECTOR_ROWS], [TXNS]: [[]], [ARTIFACTS]: [[], [artifactRow(0)]] } });
+      let signal: AbortSignal | undefined;
+      const putObject = vi.fn(
+        (_key: string, _bytes: unknown, _type?: string, options?: { abortSignal?: AbortSignal }) =>
+          new Promise<{ key: string }>((_resolve, reject) => {
+            signal = options?.abortSignal;
+            signal?.addEventListener("abort", () => reject(signal?.reason));
+          }),
+      );
+      const run = handleShopifyPrivacyJob(
+        { kind: "customer_request", jobId: 901 },
+        { ...workerDeps(fake, putObject) },
+      );
+      const settled = expect(run).rejects.toThrow("retry required");
+
+      await vi.advanceTimersByTimeAsync(SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS - 1);
+      expect(putObject).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await settled;
+      expect(signal?.aborted).toBe(true);
+      expect(fake.writes("update", JOBS).at(-1)?.data).toMatchObject({ status: "failed_retryable", failureCode: "worker_failed" });
+      expect(fake.writes("update", ARTIFACTS).filter((write) => rowOf(write)?.status === "ready")).toEqual([]);
+    });
+
+    it("should leave no timer running once an attempt has finished", async () => {
+      vi.useFakeTimers();
+      const fake = zeroRecordRun();
+      await handleShopifyPrivacyJob({ kind: "customer_request", jobId: 901 }, workerDeps(fake));
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("should wait out the deadline and a margin before an upload is counted as over", () => {
+      expect(SHOPIFY_PRIVACY_UPLOAD_SETTLE_MS).toBeGreaterThanOrEqual(SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS + 60_000);
+    });
   });
 });
 
