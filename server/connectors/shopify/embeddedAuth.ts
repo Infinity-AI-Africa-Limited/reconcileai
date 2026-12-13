@@ -5,6 +5,12 @@ import { shopifyConnectorStores } from "../../../drizzle/shopify_schema";
 import { ENV } from "../../_core/env";
 import { getDb } from "../../db";
 import { normalizeShopDomain } from "./auth";
+import {
+  authorizeShopifyCurrentStaff,
+  ShopifyCurrentStaffError,
+  type ShopifyCurrentStaffFreshness,
+  type ShopifyCurrentStaffReason,
+} from "./currentStaffAuthorization";
 
 export interface ShopifyEmbeddedContext {
   storeId: number;
@@ -26,6 +32,11 @@ export interface ShopifyEmbeddedContext {
 export interface VerifiedShopifyIdToken {
   shopDomain: string;
   shopifyUserId: string;
+  /**
+   * The token's signed `sid`: the staff member's App Bridge session. Used only
+   * to key a permission decision a read may reuse. Absent means none is reused.
+   */
+  sessionId?: string;
 }
 
 export type ShopifyEmbeddedAuthErrorCode =
@@ -38,6 +49,7 @@ export type ShopifyEmbeddedAuthErrorCode =
   | "CLAIMS_INVALID"
   | "SHOP_MISMATCH"
   | "STORE_UNAVAILABLE"
+  | "CURRENT_STAFF_PERMISSION_DENIED"
   | "SERVICE_UNAVAILABLE";
 
 /**
@@ -46,13 +58,27 @@ export type ShopifyEmbeddedAuthErrorCode =
  * deliberately not retained on this error.
  */
 export class ShopifyEmbeddedAuthError extends Error {
-  constructor(public readonly code: ShopifyEmbeddedAuthErrorCode) {
+  constructor(
+    public readonly code: ShopifyEmbeddedAuthErrorCode,
+    /** Static, loggable facts about a current-staff refusal; never provider text. */
+    public readonly detail?: ShopifyEmbeddedAuthFailureDetail,
+  ) {
     super(code);
     this.name = "ShopifyEmbeddedAuthError";
   }
 }
 
-export function shopifyEmbeddedAuthHttpStatus(error: ShopifyEmbeddedAuthError): 401 | 503 {
+export interface ShopifyEmbeddedAuthFailureDetail {
+  /** Which step of the current-staff check refused. */
+  reason?: ShopifyCurrentStaffReason;
+  /** The provider's HTTP status, when an HTTP status is what refused. */
+  providerStatus?: number;
+  /** The store the signed shop resolved to. */
+  storeId?: number;
+}
+
+export function shopifyEmbeddedAuthHttpStatus(error: ShopifyEmbeddedAuthError): 401 | 403 | 503 {
+  if (error.code === "CURRENT_STAFF_PERMISSION_DENIED") return 403;
   return error.code === "CONFIG_UNAVAILABLE" || error.code === "SERVICE_UNAVAILABLE" ? 503 : 401;
 }
 
@@ -68,6 +94,21 @@ export interface ShopifyIdTokenVerificationDeps {
 
 export interface ShopifyEmbeddedAuthDeps extends ShopifyIdTokenVerificationDeps {
   getDatabase?: () => Promise<Db | null>;
+  /** Test seam; production always performs online exchange and permission probe. */
+  authorizeCurrentStaff?: typeof authorizeShopifyCurrentStaff;
+}
+
+export interface ShopifyEmbeddedAuthOptions {
+  /**
+   * `live` unless the caller only reads: a read may rely on an allowed decision
+   * under a minute old (see `authorizeShopifyCurrentStaff`); a write never does.
+   */
+  freshness?: ShopifyCurrentStaffFreshness;
+}
+
+/** A signed `sid` worth keying on: a short string. Anything else keys nothing. */
+function sessionIdOf(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= 512 ? value : undefined;
 }
 
 function configuredValue(override: string | undefined, configured: string): string {
@@ -104,7 +145,7 @@ function httpsUrl(value: unknown): URL | null {
 }
 
 /**
- * Verify one App Bridge ID token and return only its authority-bearing identity.
+ * Verify one App Bridge ID token and return only its signed identity, NOT permissions.
  * This performs no provider call. Managed installation uses it before any store
  * exists; App Home then binds the same verified shop to an active store below.
  */
@@ -161,17 +202,19 @@ export async function verifyShopifyIdToken(
     throw new ShopifyEmbeddedAuthError("SHOP_MISMATCH");
   }
 
-  return { shopDomain: destinationShop, shopifyUserId };
+  const sessionId = sessionIdOf(payload.sid);
+  return sessionId ? { shopDomain: destinationShop, shopifyUserId, sessionId } : { shopDomain: destinationShop, shopifyUserId };
 }
 
 /**
- * Authenticate one Shopify App Bridge ID token and bind it to the active store
- * selected by its signed `dest`/`iss` claims. This performs no provider call and
- * keeps neither the bearer token nor its decoded claims after returning.
+ * Bind the signed identity to its active store, then authorize CURRENT staff
+ * order access with a fresh online session. Neither an ID token nor the store's
+ * offline credentials authorize embedded data access. Tokens never leave here.
  */
 export async function authenticateShopifyEmbeddedRequest(
   authorization: Request["headers"]["authorization"],
   deps: ShopifyEmbeddedAuthDeps = {},
+  options: ShopifyEmbeddedAuthOptions = {},
 ): Promise<ShopifyEmbeddedContext> {
   const verified = await verifyShopifyIdToken(authorization, deps);
 
@@ -183,6 +226,7 @@ export async function authenticateShopifyEmbeddedRequest(
   }
   if (!db) throw new ShopifyEmbeddedAuthError("SERVICE_UNAVAILABLE");
 
+  let storeId: number | undefined;
   try {
     const [store] = await db
       .select({
@@ -201,6 +245,15 @@ export async function authenticateShopifyEmbeddedRequest(
       )
       .limit(1);
     if (!store) throw new ShopifyEmbeddedAuthError("STORE_UNAVAILABLE");
+    if (store.shopDomain !== verified.shopDomain) throw new ShopifyEmbeddedAuthError("SHOP_MISMATCH");
+    storeId = store.storeId;
+    await (deps.authorizeCurrentStaff ?? authorizeShopifyCurrentStaff)({
+      identity: verified,
+      idToken: bearerToken(authorization),
+      clientId: configuredValue(deps.clientId, ENV.shopifyClientId),
+      clientSecret: configuredValue(deps.clientSecret, ENV.shopifyClientSecret),
+      freshness: options.freshness ?? "live",
+    });
     return {
       storeId: store.storeId,
       organizationId: store.organizationId,
@@ -211,6 +264,15 @@ export async function authenticateShopifyEmbeddedRequest(
     };
   } catch (error) {
     if (error instanceof ShopifyEmbeddedAuthError) throw error;
+    if (error instanceof ShopifyCurrentStaffError) {
+      const detail: ShopifyEmbeddedAuthFailureDetail = {};
+      if (storeId !== undefined) detail.storeId = storeId;
+      if (error.reason) detail.reason = error.reason;
+      if (error.providerStatus !== undefined) detail.providerStatus = error.providerStatus;
+      throw new ShopifyEmbeddedAuthError(error.code === "PERMISSION_DENIED"
+        ? "CURRENT_STAFF_PERMISSION_DENIED"
+        : error.code === "AUTHENTICATION_REQUIRED" ? "AUTHORIZATION_REQUIRED" : "SERVICE_UNAVAILABLE", detail);
+    }
     throw new ShopifyEmbeddedAuthError("SERVICE_UNAVAILABLE");
   }
 }

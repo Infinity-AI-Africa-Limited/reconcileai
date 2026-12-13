@@ -3,6 +3,8 @@ import superjson from "superjson";
 import type { AppRouter } from "../../../server/routers";
 import { SHOPIFY_APP_DISPLAY_NAME } from "./shopifyAppIdentity";
 import { shopifyInstallErrorMessage } from "./shopifyConnection";
+import type { ShopifyCase, ShopifyCaseListRequest, ShopifyCasePage } from "@shared/shopifyAppHomeCases";
+export type { ShopifyCase, ShopifyCaseListRequest, ShopifyCasePage } from "@shared/shopifyAppHomeCases";
 
 export type ShopifyAppBridgeContext = {
   store: {
@@ -103,13 +105,15 @@ const APP_BRIDGE_POLL_MS = 50;
 let bridgeReady: Promise<ShopifyAppBridgeApi> | null = null;
 
 export class ShopifyAppHomeClientError extends Error {
-  constructor(public readonly code: "CONFIGURATION_UNAVAILABLE" | "APP_BRIDGE_UNAVAILABLE" | "AUTHENTICATION_REQUIRED" | "INSTALLATION_IN_PROGRESS" | "REQUIRED_PERMISSIONS_NOT_GRANTED" | "STORE_ACTION_REQUIRED" | "ORDER_SYNC_REQUIRED" | "ACTIVE_ADMIN_REQUIRED" | "INVALID_REQUEST" | "SYNC_IN_PROGRESS" | "SERVICE_UNAVAILABLE" | "OWNERSHIP_VERIFICATION_REQUIRED" | "EMAIL_ALREADY_REGISTERED" | "REDACTION_IN_PROGRESS" | "MISSING_CONTACT_EMAIL" | "STORE_IDENTITY_CONFLICT") {
+  constructor(public readonly code: "NOT_FOUND" | "CONFIGURATION_UNAVAILABLE" | "APP_BRIDGE_UNAVAILABLE" | "AUTHENTICATION_REQUIRED" | "INSTALLATION_IN_PROGRESS" | "REQUIRED_PERMISSIONS_NOT_GRANTED" | "STORE_ACTION_REQUIRED" | "ORDER_SYNC_REQUIRED" | "ACTIVE_ADMIN_REQUIRED" | "INVALID_REQUEST" | "SYNC_IN_PROGRESS" | "SERVICE_UNAVAILABLE" | "OWNERSHIP_VERIFICATION_REQUIRED" | "EMAIL_ALREADY_REGISTERED" | "REDACTION_IN_PROGRESS" | "MISSING_CONTACT_EMAIL" | "STORE_IDENTITY_CONFLICT") {
     super(code);
     this.name = "ShopifyAppHomeClientError";
   }
 }
 
 const MESSAGE_CODES: Record<string, ShopifyAppHomeClientError["code"]> = {
+  not_found: "NOT_FOUND",
+  unavailable: "SERVICE_UNAVAILABLE",
   authentication_required: "AUTHENTICATION_REQUIRED",
   installation_in_progress: "INSTALLATION_IN_PROGRESS",
   required_permissions_not_granted: "REQUIRED_PERMISSIONS_NOT_GRANTED",
@@ -168,11 +172,45 @@ const embeddedClient = createTRPCClient<AppRouter>({
   ],
 });
 
+export type ShopifyAccessRefusalCode = Extract<
+  ShopifyAppHomeClientError["code"],
+  "AUTHENTICATION_REQUIRED" | "REQUIRED_PERMISSIONS_NOT_GRANTED"
+>;
+
+/**
+ * Whether a failure means this viewer may not see the store's data now: the
+ * Shopify session could not be verified, or Shopify says the staff member (or
+ * the app) has no order access. The server answers the current-staff check's
+ * refusals with the second (server/routers/shopifyAppHome.ts). Either way,
+ * nothing already on screen may stay there.
+ */
+export function isAccessRefusal(code: ShopifyAppHomeClientError["code"]): code is ShopifyAccessRefusalCode {
+  return code === "AUTHENTICATION_REQUIRED" || code === "REQUIRED_PERMISSIONS_NOT_GRANTED";
+}
+
+/** Ephemeral refusal signal only — no token, identity, data or persistent cache. */
+const accessRefusalListeners = new Set<(code: ShopifyAccessRefusalCode) => void>();
+/** Refusals heard so far, so a reply that set out before one can be recognised. */
+let accessRefusals = 0;
+let latestAccessRefusal: ShopifyAccessRefusalCode = "AUTHENTICATION_REQUIRED";
+
+/** Every caller holding store data subscribes, whichever call met the refusal. */
+export function subscribeShopifyAccessRefusal(listener: (code: ShopifyAccessRefusalCode) => void): () => void {
+  accessRefusalListeners.add(listener);
+  return () => { accessRefusalListeners.delete(listener); };
+}
+
 async function appHomeCall<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (error) {
-    throw new ShopifyAppHomeClientError(appHomeErrorCode(error));
+    const code = appHomeErrorCode(error);
+    if (isAccessRefusal(code)) {
+      accessRefusals++;
+      latestAccessRefusal = code;
+      for (const listener of accessRefusalListeners) listener(code);
+    }
+    throw new ShopifyAppHomeClientError(code);
   }
 }
 
@@ -276,7 +314,20 @@ export async function getShopifyAppBridge(): Promise<ShopifyAppBridgeApi> {
 }
 
 export async function loadShopifyAppHomeContext(): Promise<ShopifyAppBridgeContext> {
-  return appHomeCall(() => embeddedClient.shopifyAppHome.context.query());
+  const refusalsBefore = accessRefusals;
+  const context = await appHomeCall(() => embeddedClient.shopifyAppHome.context.query());
+  // A refusal heard while this read was in flight is newer than its answer:
+  // showing the answer would put the store back on screen after access ended.
+  if (accessRefusals !== refusalsBefore) throw new ShopifyAppHomeClientError(latestAccessRefusal);
+  return context;
+}
+
+/** Query-only, fresh token per request. The case selector conveys no authority. */
+export async function loadShopifyCases(input?: ShopifyCaseListRequest): Promise<ShopifyCasePage> {
+  return appHomeCall(() => embeddedClient.shopifyAppHome.exceptionList.query(input));
+}
+export async function loadShopifyCase(caseId: number): Promise<ShopifyCase> {
+  return appHomeCall(() => embeddedClient.shopifyAppHome.exceptionDetail.query({ caseId }));
 }
 
 /**
@@ -303,6 +354,8 @@ export function shopifyAppHomeErrorMessage(error: unknown): string {
     return `${SHOPIFY_APP_DISPLAY_NAME} could not load this Shopify workspace. Please try again.`;
   }
   switch (error.code) {
+    case "NOT_FOUND":
+      return "This case is not available in this Shopify workspace. Return to the list and refresh.";
     case "CONFIGURATION_UNAVAILABLE":
       return `The Shopify connection is not configured for this environment yet. Please contact ${SHOPIFY_APP_DISPLAY_NAME} support.`;
     case "APP_BRIDGE_UNAVAILABLE":
@@ -312,7 +365,9 @@ export function shopifyAppHomeErrorMessage(error: unknown): string {
     case "INSTALLATION_IN_PROGRESS":
       return "Another secure connection attempt is already in progress for this store. Wait a moment, then refresh this App Home.";
     case "REQUIRED_PERMISSIONS_NOT_GRANTED":
-      return "ReconcileAI Dev Store needs read-only order access to continue. Reopen the app from Shopify Admin and approve the requested permission.";
+      // Both causes arrive as this one code: the staff member's own permissions,
+      // or the app's approved access. Only the store owner can change either.
+      return `${SHOPIFY_APP_DISPLAY_NAME} needs read-only order access to continue. Check that your Shopify account has the Orders permission and that the app's order access is approved (the store owner can change both), then reopen the app from Shopify Admin.`;
     case "STORE_ACTION_REQUIRED":
       return `This store needs to be reconnected before ${SHOPIFY_APP_DISPLAY_NAME} can read order evidence.`;
     case "ORDER_SYNC_REQUIRED":
