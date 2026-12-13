@@ -33,6 +33,7 @@ import { processGdprRequest, verifyGdprSignature, type GdprKind } from "./gdpr";
 import { fetchStoreMetadata, registerWebhook as apiRegisterWebhook } from "./apiClient";
 import type { ShoplineApiOptions } from "./apiClient";
 import { loggableError } from "../../dbErrors";
+import { scopesToRecord } from "../../../shared/shoplineScopes";
 
 /**
  * Signature verification for SHOPLINE's OAuth GET routes (install + callback).
@@ -262,7 +263,8 @@ export function createShoplineRouter(): Router {
           domain: storeInfo.domain,
           currency: storeInfo.currency,
           ianaTimezone: storeInfo.iana_timezone,
-          grantedScopes: tokenResponse.scope,
+          // What SHOPLINE reported for this grant, or null when it reported none.
+          grantedScopes: scopesToRecord(tokenResponse.scope),
         },
         tokenResponse,
       });

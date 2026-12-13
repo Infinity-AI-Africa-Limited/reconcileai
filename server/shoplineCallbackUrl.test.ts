@@ -251,6 +251,38 @@ describe("when SHOPLINE sends the merchant back after a successful install", () 
   });
 });
 
+describe("when SHOPLINE's token response describes the grant", () => {
+  beforeEach(() => {
+    fetchStoreMetadata.mockResolvedValue({ id: "1785294964809", name: "ReconcileAI Dev Store", currency: "USD" });
+    onboardShoplineMerchant.mockResolvedValue({
+      organizationId: 60001,
+      organizationCode: "SL_RECONCILEAI_DEV",
+      slStoreId: 7,
+      isReconnection: true,
+    });
+  });
+
+  it("should record the scopes SHOPLINE reported for the grant", async () => {
+    exchangeCodeForToken.mockResolvedValue({ accessToken: "access-token", scope: " read_orders, read_payment ", expireTime: "" });
+
+    await callback(PROD_HEADERS, APP);
+
+    expect(onboardShoplineMerchant).toHaveBeenCalledWith(
+      expect.objectContaining({ store: expect.objectContaining({ grantedScopes: "read_orders,read_payment" }) }),
+    );
+  });
+
+  it("should record unknown, not the requested list, when SHOPLINE reports no scopes", async () => {
+    exchangeCodeForToken.mockResolvedValue({ accessToken: "access-token", expireTime: "" });
+
+    await callback(PROD_HEADERS, APP);
+
+    expect(onboardShoplineMerchant).toHaveBeenCalledWith(
+      expect.objectContaining({ store: expect.objectContaining({ grantedScopes: null }) }),
+    );
+  });
+});
+
 describe("when the install fails after SHOPLINE sends the merchant back", () => {
   it("should send them to THIS deployment's error page, well-formed", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});

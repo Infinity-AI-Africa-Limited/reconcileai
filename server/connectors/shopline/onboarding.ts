@@ -51,8 +51,12 @@ export interface ShoplineStoreInfo {
   currency?: string;
   /** IANA timezone */
   ianaTimezone?: string;
-  /** Granted scopes (comma-separated) */
-  grantedScopes?: string;
+  /**
+   * The scopes SHOPLINE reported for THIS grant (comma-separated, from
+   * `scopesToRecord`), or null when it reported none. Leave it undefined only
+   * when the caller is not passing a new grant's report at all.
+   */
+  grantedScopes?: string | null;
 }
 
 export interface OnboardShoplineMerchantInput {
@@ -99,6 +103,19 @@ export function deriveShoplineOrgCode(handle: string): string {
 }
 
 /**
+ * The scopes a reconnection records. A reinstall is a new grant, so what SHOPLINE
+ * reported for it, or unknown (null), replaces the previous grant's record:
+ * keeping the old scopes would describe a grant that no longer exists. Only a
+ * caller that passes no report at all (undefined) leaves the record as it was.
+ */
+export function scopesForReconnection(
+  reported: string | null | undefined,
+  previous: string | null,
+): string | null {
+  return reported === undefined ? previous : reported;
+}
+
+/**
  * Onboard a SHOPLINE merchant: fully automated, self-serve, zero-touch.
  *
  * Idempotent on store handle: if the store already exists and is active,
@@ -132,7 +149,7 @@ export async function onboardShoplineMerchant(
         domain: store.domain ?? existing.domain,
         currency: store.currency ?? existing.currency,
         ianaTimezone: store.ianaTimezone ?? existing.ianaTimezone,
-        grantedScopes: store.grantedScopes ?? existing.grantedScopes,
+        grantedScopes: scopesForReconnection(store.grantedScopes, existing.grantedScopes),
         uninstalledAt: null,
       })
       .where(eq(slConnectorStores.id, existing.id));
