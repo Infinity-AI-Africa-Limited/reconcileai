@@ -5,6 +5,17 @@ const sha1 = z.string().regex(/^[a-f0-9]{40}$/);
 const receiptRef = z.string().regex(/^PRV-[A-Z0-9-]{4,80}$/);
 const instant = z.string().datetime({ offset: false });
 
+const HOUR_MS = 60 * 60_000;
+/** Runtime observations older than this are not current. Our own proposed rule, not a Shopify requirement. */
+export const RUNTIME_OBSERVATION_MAX_AGE_MS = 24 * HOUR_MS;
+/**
+ * Owner decision (13 December 2026): a backup-and-restore drill counts for
+ * Release 1 only if its export finished within the last 30 days. It is counted
+ * from the export, the drill's earlier half, so the restore falls inside it too.
+ */
+export const RECOVERY_EVIDENCE_MAX_AGE_DAYS = 30;
+const RECOVERY_EVIDENCE_MAX_AGE_MS = RECOVERY_EVIDENCE_MAX_AGE_DAYS * 24 * HOUR_MS;
+
 export const SHOPIFY_RUNTIME_SCENARIOS = [
   "managed_install", "token_rotation_recovery", "session_identity",
   "current_staff_authorization", "staff_read_revocation_window",
@@ -23,6 +34,8 @@ const candidateSchema = z.object({
   noticeDigest: sha256,
   termsDigest: sha256,
   dpaDigest: sha256,
+  // The app's name in test mode (owner decision, 13 December 2026). The
+  // production name is a later owner decision, and a deliberate change here.
   app: z.literal("ReconcileAI Dev Store"),
   embedded: z.literal(true),
   scopes: z.tuple([z.literal("read_orders")]),
@@ -52,7 +65,9 @@ export const runtimeEvidenceSchema = z.object({
   activeTermsDigest: sha256,
   activeDpaDigest: sha256,
   twoStoreIsolationReceipt: receiptRef,
+  // The read-reuse window the owner must accept, and the receipt of that acceptance.
   readRevocationWindowAcceptedSeconds: z.literal(60),
+  readRevocationWindowAcceptanceReceipt: receiptRef,
   observations: z.array(observationSchema).max(SHOPIFY_RUNTIME_SCENARIOS.length),
 }).strict();
 
@@ -92,17 +107,56 @@ export type ShopifyGateCandidate = z.infer<typeof candidateSchema>;
 export type RuntimeEvidence = z.infer<typeof runtimeEvidenceSchema>;
 export type RecoveryEvidence = z.infer<typeof recoveryEvidenceSchema>;
 
+/** A record's receipt fields, read from its schema so that a new receipt field is covered without a list to update. */
+function receiptFields(shape: Record<string, z.ZodType>): readonly string[] {
+  return Object.keys(shape).filter((key) => {
+    const field = shape[key];
+    return field === receiptRef || (field instanceof z.ZodOptional && field.unwrap() === receiptRef);
+  });
+}
+export const RUNTIME_RECEIPT_FIELDS = receiptFields(runtimeEvidenceSchema.shape);
+export const OBSERVATION_RECEIPT_FIELDS = receiptFields(observationSchema.shape);
+export const RECOVERY_RECEIPT_FIELDS = receiptFields(recoveryEvidenceSchema.shape);
+
+/**
+ * Every receipt in one record must name a different item. One reference in two
+ * fields (an approver who is also the operator, one acceptance standing for
+ * two) is the only sign of missing separation that a structural check can see.
+ */
+function reusedReceipts(record: object, fields: readonly string[], where: string): string[] {
+  const values = record as Record<string, unknown>;
+  const firstField = new Map<string, string>();
+  const errors: string[] = [];
+  for (const field of fields) {
+    const value = values[field];
+    if (typeof value !== "string") continue; // An optional receipt left out.
+    const earlier = firstField.get(value);
+    if (earlier) errors.push(`RECEIPT_REUSED:${where}${earlier}=${field}`);
+    else firstField.set(value, field);
+  }
+  return errors;
+}
+
 export interface GateEvidenceResult {
   status: "INVALID" | "HELD" | "EVIDENCE_READY_FOR_PRIVATE_VERIFICATION";
   errors: string[];
+  /** The UTC time the evidence was judged against, or null when that time was unreadable. */
+  checkedAt: string | null;
   submissionAuthorized: false;
   productionActionAuthorized: false;
 }
 
-function result(errors: string[], invalid = false): GateEvidenceResult {
+function readableTime(now: Date): number | null {
+  if (!(now instanceof Date)) return null;
+  const time = now.getTime();
+  return Number.isFinite(time) ? time : null;
+}
+
+function result(errors: string[], time: number | null, invalid = false): GateEvidenceResult {
   return {
     status: invalid ? "INVALID" : errors.length ? "HELD" : "EVIDENCE_READY_FOR_PRIVATE_VERIFICATION",
     errors,
+    checkedAt: time === null ? null : new Date(time).toISOString(),
     submissionAuthorized: false,
     productionActionAuthorized: false,
   };
@@ -110,33 +164,38 @@ function result(errors: string[], invalid = false): GateEvidenceResult {
 
 /** Structural consistency only. Opaque receipts require separate trusted private verification. */
 export function checkRuntimeEvidence(raw: unknown, expected: ShopifyGateCandidate, now: Date): GateEvidenceResult {
+  const time = readableTime(now);
   const parsed = runtimeEvidenceSchema.safeParse(raw);
   const candidate = candidateSchema.safeParse(expected);
-  if (!parsed.success || !candidate.success || !Number.isFinite(now.getTime())) return result(["INVALID_RUNTIME_INPUT"], true);
+  if (!parsed.success || !candidate.success || time === null) return result(["INVALID_RUNTIME_INPUT"], time, true);
   const evidence = parsed.data;
+  const bound = candidate.data;
   const errors: string[] = [];
-  if (JSON.stringify(evidence.candidate) !== JSON.stringify(candidate.data)) errors.push("CANDIDATE_MISMATCH");
-  if (evidence.deployedSourceSha !== expected.sourceSha || evidence.deployedSourceTree !== expected.sourceTree) errors.push("DEPLOYED_SOURCE_MISMATCH");
-  if (evidence.activeBuildDigest !== expected.buildDigest) errors.push("BUILD_MISMATCH");
-  if (evidence.activeConfigurationDigest !== expected.configurationDigest) errors.push("CONFIGURATION_MISMATCH");
-  if (evidence.activeNoticeDigest !== expected.noticeDigest || evidence.activeTermsDigest !== expected.termsDigest || evidence.activeDpaDigest !== expected.dpaDigest) errors.push("PUBLISHED_DOCUMENT_MISMATCH");
+  if (JSON.stringify(evidence.candidate) !== JSON.stringify(bound)) errors.push("CANDIDATE_MISMATCH");
+  if (evidence.deployedSourceSha !== bound.sourceSha || evidence.deployedSourceTree !== bound.sourceTree) errors.push("DEPLOYED_SOURCE_MISMATCH");
+  if (evidence.activeBuildDigest !== bound.buildDigest) errors.push("BUILD_MISMATCH");
+  if (evidence.activeConfigurationDigest !== bound.configurationDigest) errors.push("CONFIGURATION_MISMATCH");
+  if (evidence.activeNoticeDigest !== bound.noticeDigest || evidence.activeTermsDigest !== bound.termsDigest || evidence.activeDpaDigest !== bound.dpaDigest) errors.push("PUBLISHED_DOCUMENT_MISMATCH");
+  errors.push(...reusedReceipts(evidence, RUNTIME_RECEIPT_FIELDS, ""));
   const seen = new Set<string>();
   for (const observation of evidence.observations) {
     if (seen.has(observation.scenario)) errors.push("DUPLICATE_SCENARIO");
     seen.add(observation.scenario);
     if (observation.status !== "PASS") errors.push(`SCENARIO_${observation.status}:${observation.scenario}`);
     if (observation.evidenceKind !== "AUTHORIZED_RUNTIME") errors.push(`SYNTHETIC_NOT_RUNTIME:${observation.scenario}`);
-    const age = now.getTime() - Date.parse(observation.observedAt);
-    if (age < 0 || age > 24 * 60 * 60_000) errors.push(`OBSERVATION_NOT_CURRENT:${observation.scenario}`);
+    errors.push(...reusedReceipts(observation, OBSERVATION_RECEIPT_FIELDS, `${observation.scenario}:`));
+    const age = time - Date.parse(observation.observedAt);
+    if (age < 0 || age > RUNTIME_OBSERVATION_MAX_AGE_MS) errors.push(`OBSERVATION_NOT_CURRENT:${observation.scenario}`);
   }
   if (seen.size !== SHOPIFY_RUNTIME_SCENARIOS.length) errors.push("INCOMPLETE_SCENARIOS");
-  return result(errors);
+  return result(errors, time);
 }
 
 /** No database or object content is accepted by this screened evidence contract. */
 export function checkRecoveryEvidence(raw: unknown, now: Date): GateEvidenceResult {
+  const time = readableTime(now);
   const parsed = recoveryEvidenceSchema.safeParse(raw);
-  if (!parsed.success || !Number.isFinite(now.getTime())) return result(["INVALID_RECOVERY_INPUT"], true);
+  if (!parsed.success || time === null) return result(["INVALID_RECOVERY_INPUT"], time, true);
   const evidence = parsed.data;
   const errors: string[] = [];
   if (evidence.evidenceKind !== "AUTHORIZED_PRIVATE_OPERATOR") errors.push("SYNTHETIC_NOT_PRODUCTION_RECOVERY");
@@ -147,9 +206,9 @@ export function checkRecoveryEvidence(raw: unknown, now: Date): GateEvidenceResu
   const exported = Date.parse(evidence.exportCompletedAt);
   const restored = Date.parse(evidence.restoreCompletedAt);
   const expires = Date.parse(evidence.portableCopyExpiresAt);
-  if (exported > now.getTime() || restored > now.getTime() || restored < exported) errors.push("RECOVERY_TIME_ORDER_INVALID");
-  if (expires <= now.getTime() || expires <= restored) errors.push("PORTABLE_COPY_EXPIRED");
-  if (evidence.sourceIdentityReceipt === evidence.isolatedTargetIdentityReceipt) errors.push("TARGET_NOT_DISTINCT");
-  if (evidence.ownerBackupAcceptanceReceipt === evidence.ownerRestoreAcceptanceReceipt) errors.push("SEPARATE_ACCEPTANCE_REQUIRED");
-  return result(errors);
+  if (exported > time || restored > time || restored < exported) errors.push("RECOVERY_TIME_ORDER_INVALID");
+  if (time - exported > RECOVERY_EVIDENCE_MAX_AGE_MS) errors.push("RECOVERY_EVIDENCE_STALE");
+  if (expires <= time || expires <= restored) errors.push("PORTABLE_COPY_EXPIRED");
+  errors.push(...reusedReceipts(evidence, RECOVERY_RECEIPT_FIELDS, ""));
+  return result(errors, time);
 }

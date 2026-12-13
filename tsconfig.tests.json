@@ -20,6 +20,7 @@
   "files": [
     ".github/scripts/startTestMysql.test.ts",
     "scripts/bootstrapAdminGuard.test.ts",
+    "scripts/check-shopify-gate-evidence.test.ts",
     "scripts/closeDuplicateRetailExceptions.test.ts",
     "client/src/lib/dailyControlPage.test.ts",
     "client/src/lib/exceptionWorkflowPresentation.test.ts",
@@ -193,6 +194,8 @@
     "server/outboundDestination.test.ts",
     "server/webhookDestination.db.test.ts",
     "tools/publicPolicyClaims.test.ts",
-    "tools/shopifyAppHomeHandoff.test.ts"
+    "tools/screenedJsonFile.test.ts",
+    "tools/shopifyAppHomeHandoff.test.ts",
+    "tools/shopifyGateEvidence.test.ts"
   ]
 }
