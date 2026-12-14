@@ -8,14 +8,17 @@ import {
   SHOPIFY_PRIVACY_CLOSE_OUTCOMES,
   SHOPIFY_PRIVACY_CLOSE_REFERENCE,
   SHOPIFY_PRIVACY_CLOSE_REFERENCE_RULE,
+  SHOPIFY_PRIVACY_DUE_SOON_DAYS,
   SHOPIFY_PRIVACY_OPERATOR_RETRY_NOTE,
   SHOPIFY_PRIVACY_PARKED_JOB_STATUSES,
   SHOPIFY_PRIVACY_REFUSALS,
   shopifyPrivacyCloseConsequence,
+  shopifyPrivacyUrgency,
   type ShopifyPrivacyCloseOutcome,
   type ShopifyPrivacyExportState,
   type ShopifyPrivacyGuidance,
   type ShopifyPrivacyTopic,
+  type ShopifyPrivacyUrgency,
   type ShopifyPrivacyVerdict,
 } from "@shared/shopifyPrivacyResolution";
 
@@ -41,7 +44,14 @@ export interface PrivacyDeskRow {
 
 /** How a request stands, in the words of its badge. */
 export type PrivacyDeskState = "needs_a_person" | "not_moving" | "sent_back" | "waiting_for_merchant" | "legal_hold";
-export type PrivacyDeskUrgency = "overdue" | "due_soon" | "on_time";
+export type PrivacyDeskUrgency = ShopifyPrivacyUrgency;
+
+/** Every request that needs attention, on any page, as the server counts them. */
+export interface PrivacyDeskTotals {
+  total: number;
+  overdue: number;
+  dueSoon: number;
+}
 
 export interface PrivacyDeskView {
   requestId: number;
@@ -93,9 +103,6 @@ const EXPORT_LABELS: Record<ShopifyPrivacyExportState, string> = {
   delivered: "Export downloaded by the merchant",
 };
 
-/** Within this many days of the deadline, a request is shown as due soon. */
-export const PRIVACY_DESK_DUE_SOON_DAYS = 7;
-
 /** Statuses a worker moves on from by itself. */
 const MOVING: ReadonlySet<string> = new Set(["received", "admitted", "processing", "failed_retryable"]);
 const PARKED: ReadonlySet<string> = new Set(SHOPIFY_PRIVACY_PARKED_JOB_STATUSES);
@@ -119,8 +126,8 @@ function deskState(row: Pick<PrivacyDeskRow, "requestStatus" | "jobStatus" | "re
  * overdue by 1 day, never by none.
  */
 export function privacyDeadlineLabel(daysLeft: number, overdue: boolean): { label: string; urgency: PrivacyDeskUrgency } {
-  if (overdue) return { label: `Overdue by ${plural(Math.max(1, -daysLeft), "day")}`, urgency: "overdue" };
-  const urgency = daysLeft <= PRIVACY_DESK_DUE_SOON_DAYS ? "due_soon" : "on_time";
+  const urgency = shopifyPrivacyUrgency({ daysLeft, overdue });
+  if (overdue) return { label: `Overdue by ${plural(Math.max(1, -daysLeft), "day")}`, urgency };
   if (daysLeft < 1) return { label: "Due within a day", urgency };
   return { label: `${plural(daysLeft, "day")} left`, urgency };
 }
@@ -148,23 +155,20 @@ export function describePrivacyDeskRequest(row: PrivacyDeskRow): PrivacyDeskView
   };
 }
 
-/** Counts for the line above the list. The server already sends the oldest first. */
-export function privacyDeskSummary(views: readonly PrivacyDeskView[]): { total: number; overdue: number; dueSoon: number } {
-  return {
-    total: views.length,
-    overdue: views.filter((view) => view.deadline.urgency === "overdue").length,
-    dueSoon: views.filter((view) => view.deadline.urgency === "due_soon").length,
-  };
-}
-
-/** The line above the list. */
-export function privacyDeskSummaryText(summary: { total: number; overdue: number; dueSoon: number }): string {
+/**
+ * The line above the list: every request that needs attention, counted across
+ * all pages, and which of them this page shows when they do not all fit on it.
+ */
+export function privacyDeskSummaryText(totals: PrivacyDeskTotals, page: { skipped: number; shown: number }): string {
   const parts = [
-    summary.overdue > 0 ? `${summary.overdue} overdue` : null,
-    summary.dueSoon > 0 ? `${summary.dueSoon} due within ${PRIVACY_DESK_DUE_SOON_DAYS} days` : null,
+    totals.overdue > 0 ? `${totals.overdue} overdue` : null,
+    totals.dueSoon > 0 ? `${totals.dueSoon} due within ${SHOPIFY_PRIVACY_DUE_SOON_DAYS} days` : null,
   ].filter((part): part is string => part !== null);
-  const head = `${plural(summary.total, "request")} ${summary.total === 1 ? "needs" : "need"} attention`;
-  return parts.length > 0 ? `${head}: ${parts.join(", ")}. Oldest first.` : `${head}. Oldest first.`;
+  const head = `${plural(totals.total, "request")} ${totals.total === 1 ? "needs" : "need"} attention`;
+  const counts = parts.length > 0 ? `${head}: ${parts.join(", ")}.` : `${head}.`;
+  if (page.shown === 0 || page.shown >= totals.total) return `${counts} Oldest first.`;
+  const first = page.skipped + 1;
+  return page.shown === 1 ? `${counts} Showing number ${first}.` : `${counts} Showing ${first}–${page.skipped + page.shown}, oldest first.`;
 }
 
 /** The two ways to close a request by hand, as the dialog offers them. */
@@ -210,9 +214,25 @@ export function closeToSend(
   return check.ready ? { requestId: draft.requestId, outcome: draft.outcome, reference: check.reference } : null;
 }
 
-/** The list without one request: a request staff close leaves the list. */
-export function withoutRequest<L extends { rows: readonly { requestId: number }[] }>(list: L, requestId: number): L {
-  return { ...list, rows: list.rows.filter((row) => row.requestId !== requestId) };
+type CountedRow = { requestId: number; daysLeft: number; overdue: boolean };
+
+/**
+ * The list without one request: a request staff close leaves the list, and
+ * the totals, at once. The server's next read replaces both.
+ */
+export function withoutRequest<L extends { rows: readonly CountedRow[]; totals: PrivacyDeskTotals }>(list: L, requestId: number): L {
+  const leaving = list.rows.find((row) => row.requestId === requestId);
+  if (!leaving) return list;
+  const urgency = shopifyPrivacyUrgency(leaving);
+  return {
+    ...list,
+    rows: list.rows.filter((row) => row.requestId !== requestId),
+    totals: {
+      total: Math.max(0, list.totals.total - 1),
+      overdue: Math.max(0, list.totals.overdue - (urgency === "overdue" ? 1 : 0)),
+      dueSoon: Math.max(0, list.totals.dueSoon - (urgency === "due_soon" ? 1 : 0)),
+    },
+  };
 }
 
 type HeldRow = { requestId: number; canRetry: ShopifyPrivacyVerdict; canClose: ShopifyPrivacyVerdict };

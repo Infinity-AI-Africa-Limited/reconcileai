@@ -24,7 +24,7 @@
  * Nothing here reads or returns request content: no selector, subject, payload
  * or customer identifier, only statuses, bounded codes and counts.
  */
-import { and, asc, eq, gt, inArray, lt, or } from "drizzle-orm";
+import { and, asc, count, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import { organizations } from "../../../drizzle/schema";
 import {
   shopifyConnectorStores,
@@ -48,6 +48,7 @@ import {
   shopifyPrivacyGuidance,
   shopifyPrivacyOperatorCloseNote,
   shopifyPrivacyReason,
+  shopifyPrivacyUrgencyBounds,
   type ShopifyPrivacyCloseOutcome,
   type ShopifyPrivacyExportState,
   type ShopifyPrivacyGuidance,
@@ -62,7 +63,7 @@ import { affectedRows } from "./tokenStore";
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
-/** The most requests the page lists at once, oldest first. */
+/** The most requests one page of the list holds, oldest first. */
 export const SHOPIFY_PRIVACY_STAFF_LIST_LIMIT = 200;
 
 /** One audit entity for every staff action on a request; the entity id is the request id. */
@@ -160,104 +161,158 @@ export interface ShopifyPrivacyStaffRow {
   guidance: ShopifyPrivacyGuidance;
 }
 
+/** Where a page starts: just after this request, in the list's order (oldest first). */
+export interface ShopifyPrivacyStaffCursor {
+  receivedAt: Date;
+  requestId: number;
+}
+
+export interface ShopifyPrivacyStaffPage {
+  /** Up to SHOPIFY_PRIVACY_STAFF_LIST_LIMIT requests, oldest first. */
+  rows: ShopifyPrivacyStaffRow[];
+  /** Every request that needs attention, on this page or any other. */
+  totals: { total: number; overdue: number; dueSoon: number };
+  /** How many of them come before this page. */
+  skipped: number;
+  /** Where the next page starts; null on the last page. */
+  next: ShopifyPrivacyStaffCursor | null;
+  checkedAt: Date;
+}
+
 /**
- * Every request the owner's reminder counts, oldest first: those a person must
- * act on, and those expected to move that have not moved for three days. The
- * selection is the reminder's own (privacyDeadlines.ts), so the email and the
- * page always name the same requests.
+ * Every request the owner's reminder counts, oldest first, a page at a time:
+ * those a person must act on, and those expected to move that have not moved
+ * for three days. The selection is the reminder's own (privacyDeadlines.ts),
+ * so the email and the page always name the same requests.
+ *
+ * Paged rather than capped, because some requests cannot be resolved from the
+ * page (a legal hold, a request whose merchant is gone): enough of those at the
+ * front of the queue would otherwise hide every newer request behind them. The
+ * totals count every page, and the page and its totals are read in one
+ * snapshot, so they always agree.
  *
  * Platform staff see every tenant's requests: this is the operator's queue, and
  * the router serves it to super admins only.
  */
 export async function listShopifyPrivacyRequestsForStaff(
+  options: { after?: ShopifyPrivacyStaffCursor; pageSize?: number } = {},
   deps: ShopifyPrivacyOperationDeps = {},
-): Promise<{ rows: ShopifyPrivacyStaffRow[]; truncated: boolean; checkedAt: Date }> {
+): Promise<ShopifyPrivacyStaffPage> {
   const db = await resolveDb(deps);
   const now = (deps.now ?? (() => new Date()))();
+  const pageSize = Math.min(Math.max(1, Math.floor(options.pageSize ?? SHOPIFY_PRIVACY_STAFF_LIST_LIMIT)), SHOPIFY_PRIVACY_STAFF_LIST_LIMIT);
+  const after = options.after;
   const stuckBefore = new Date(now.getTime() - SHOPIFY_PRIVACY_STUCK_AFTER_MS);
+  const receivedAt = shopifyPrivacyRequests.receivedAt;
+  // Bound as the column binds them, so each compares in the column's UTC terms.
+  const at = (date: Date) => sql.param(date, receivedAt);
+  const urgency = shopifyPrivacyUrgencyBounds(now);
+  const needsAttention = or(
+    inArray(shopifyPrivacyRequests.status, [...SHOPIFY_PRIVACY_STATUS_CLASSES.needsAPerson]),
+    and(inArray(shopifyPrivacyRequests.status, [...SHOPIFY_PRIVACY_STATUS_CLASSES.expectedToMove]), lt(receivedAt, stuckBefore)),
+  );
   const isTopic = (topic: ShopifyPrivacyTopic) => eq(shopifyPrivacyRequests.topic, topic);
-  const found = await db
-    .select({
-      requestId: shopifyPrivacyRequests.id,
-      topic: shopifyPrivacyRequests.topic,
-      requestStatus: shopifyPrivacyRequests.status,
-      admissionErrorCode: shopifyPrivacyRequests.admissionErrorCode,
-      completionNote: shopifyPrivacyRequests.completionNote,
-      receivedAt: shopifyPrivacyRequests.receivedAt,
-      organizationId: shopifyPrivacyRequests.organizationId,
-      storeId: shopifyPrivacyRequests.storeId,
-      organizationName: organizations.name,
-      deletionState: organizations.deletionState,
-      shopDomain: shopifyConnectorStores.shopDomain,
-      storeStatus: shopifyConnectorStores.status,
-      dataJobStatus: shopifyPrivacyDataRequestJobs.status,
-      dataJobFailure: shopifyPrivacyDataRequestJobs.failureCode,
-      dataJobAttempts: shopifyPrivacyDataRequestJobs.attempts,
-      redactJobStatus: shopifyPrivacyCustomerRedactionJobs.status,
-      redactJobFailure: shopifyPrivacyCustomerRedactionJobs.failureCode,
-      redactJobAttempts: shopifyPrivacyCustomerRedactionJobs.attempts,
-      shopJobStatus: shopifyShopRedactionJobs.status,
-      shopJobFailure: shopifyShopRedactionJobs.failureCode,
-      shopJobAttempts: shopifyShopRedactionJobs.attempts,
-      artifactStatus: shopifyPrivacyArtifacts.status,
-      artifactDelivery: shopifyPrivacyArtifacts.deliveryStatus,
-      artifactExpiresAt: shopifyPrivacyArtifacts.expiresAt,
-      artifactDeletedAt: shopifyPrivacyArtifacts.deletedAt,
-    })
-    .from(shopifyPrivacyRequests)
-    .leftJoin(organizations, eq(organizations.id, shopifyPrivacyRequests.organizationId))
-    .leftJoin(
-      shopifyConnectorStores,
-      and(
-        eq(shopifyConnectorStores.id, shopifyPrivacyRequests.storeId),
-        eq(shopifyConnectorStores.organizationId, shopifyPrivacyRequests.organizationId),
-      ),
-    )
-    .leftJoin(
-      shopifyPrivacyDataRequestJobs,
-      and(
-        isTopic("customers/data_request"),
-        eq(shopifyPrivacyDataRequestJobs.requestId, shopifyPrivacyRequests.id),
-        eq(shopifyPrivacyDataRequestJobs.organizationId, shopifyPrivacyRequests.organizationId),
-      ),
-    )
-    .leftJoin(
-      shopifyPrivacyCustomerRedactionJobs,
-      and(
-        isTopic("customers/redact"),
-        eq(shopifyPrivacyCustomerRedactionJobs.requestId, shopifyPrivacyRequests.id),
-        eq(shopifyPrivacyCustomerRedactionJobs.organizationId, shopifyPrivacyRequests.organizationId),
-      ),
-    )
-    .leftJoin(
-      shopifyShopRedactionJobs,
-      and(
-        isTopic("shop/redact"),
-        eq(shopifyShopRedactionJobs.privacyRequestId, shopifyPrivacyRequests.id),
-        eq(shopifyShopRedactionJobs.organizationId, shopifyPrivacyRequests.organizationId),
-      ),
-    )
-    .leftJoin(
-      shopifyPrivacyArtifacts,
-      and(
-        isTopic("customers/data_request"),
-        eq(shopifyPrivacyArtifacts.requestId, shopifyPrivacyRequests.id),
-        eq(shopifyPrivacyArtifacts.organizationId, shopifyPrivacyRequests.organizationId),
-      ),
-    )
-    .where(
-      or(
-        inArray(shopifyPrivacyRequests.status, [...SHOPIFY_PRIVACY_STATUS_CLASSES.needsAPerson]),
-        and(
-          inArray(shopifyPrivacyRequests.status, [...SHOPIFY_PRIVACY_STATUS_CLASSES.expectedToMove]),
-          lt(shopifyPrivacyRequests.receivedAt, stuckBefore),
-        ),
-      ),
-    )
-    .orderBy(asc(shopifyPrivacyRequests.receivedAt), asc(shopifyPrivacyRequests.id))
-    .limit(SHOPIFY_PRIVACY_STAFF_LIST_LIMIT + 1);
 
-  const rows = found.slice(0, SHOPIFY_PRIVACY_STAFF_LIST_LIMIT).map((row): ShopifyPrivacyStaffRow => {
+  const { counted, found } = await db.transaction(async (tx) => {
+    // Drizzle has no CASE builder; every operand is bound.
+    const [counted] = await tx
+      .select({
+        total: count(),
+        overdue: sql<number>`SUM(CASE WHEN ${receivedAt} < ${at(urgency.overdueBefore)} THEN 1 ELSE 0 END)`.mapWith(Number),
+        dueSoon: sql<number>`SUM(CASE WHEN ${receivedAt} >= ${at(urgency.overdueBefore)} AND ${receivedAt} < ${at(urgency.dueSoonBefore)} THEN 1 ELSE 0 END)`.mapWith(
+          Number,
+        ),
+        skipped: after
+          ? sql<number>`SUM(CASE WHEN ${receivedAt} < ${at(after.receivedAt)} OR (${receivedAt} = ${at(after.receivedAt)} AND ${shopifyPrivacyRequests.id} <= ${after.requestId}) THEN 1 ELSE 0 END)`.mapWith(
+              Number,
+            )
+          : sql<number>`0`.mapWith(Number),
+      })
+      .from(shopifyPrivacyRequests)
+      .where(needsAttention);
+    const found = await tx
+      .select({
+        requestId: shopifyPrivacyRequests.id,
+        topic: shopifyPrivacyRequests.topic,
+        requestStatus: shopifyPrivacyRequests.status,
+        admissionErrorCode: shopifyPrivacyRequests.admissionErrorCode,
+        completionNote: shopifyPrivacyRequests.completionNote,
+        receivedAt,
+        organizationId: shopifyPrivacyRequests.organizationId,
+        storeId: shopifyPrivacyRequests.storeId,
+        organizationName: organizations.name,
+        deletionState: organizations.deletionState,
+        shopDomain: shopifyConnectorStores.shopDomain,
+        storeStatus: shopifyConnectorStores.status,
+        dataJobStatus: shopifyPrivacyDataRequestJobs.status,
+        dataJobFailure: shopifyPrivacyDataRequestJobs.failureCode,
+        dataJobAttempts: shopifyPrivacyDataRequestJobs.attempts,
+        redactJobStatus: shopifyPrivacyCustomerRedactionJobs.status,
+        redactJobFailure: shopifyPrivacyCustomerRedactionJobs.failureCode,
+        redactJobAttempts: shopifyPrivacyCustomerRedactionJobs.attempts,
+        shopJobStatus: shopifyShopRedactionJobs.status,
+        shopJobFailure: shopifyShopRedactionJobs.failureCode,
+        shopJobAttempts: shopifyShopRedactionJobs.attempts,
+        artifactStatus: shopifyPrivacyArtifacts.status,
+        artifactDelivery: shopifyPrivacyArtifacts.deliveryStatus,
+        artifactExpiresAt: shopifyPrivacyArtifacts.expiresAt,
+        artifactDeletedAt: shopifyPrivacyArtifacts.deletedAt,
+      })
+      .from(shopifyPrivacyRequests)
+      .leftJoin(organizations, eq(organizations.id, shopifyPrivacyRequests.organizationId))
+      .leftJoin(
+        shopifyConnectorStores,
+        and(
+          eq(shopifyConnectorStores.id, shopifyPrivacyRequests.storeId),
+          eq(shopifyConnectorStores.organizationId, shopifyPrivacyRequests.organizationId),
+        ),
+      )
+      .leftJoin(
+        shopifyPrivacyDataRequestJobs,
+        and(
+          isTopic("customers/data_request"),
+          eq(shopifyPrivacyDataRequestJobs.requestId, shopifyPrivacyRequests.id),
+          eq(shopifyPrivacyDataRequestJobs.organizationId, shopifyPrivacyRequests.organizationId),
+        ),
+      )
+      .leftJoin(
+        shopifyPrivacyCustomerRedactionJobs,
+        and(
+          isTopic("customers/redact"),
+          eq(shopifyPrivacyCustomerRedactionJobs.requestId, shopifyPrivacyRequests.id),
+          eq(shopifyPrivacyCustomerRedactionJobs.organizationId, shopifyPrivacyRequests.organizationId),
+        ),
+      )
+      .leftJoin(
+        shopifyShopRedactionJobs,
+        and(
+          isTopic("shop/redact"),
+          eq(shopifyShopRedactionJobs.privacyRequestId, shopifyPrivacyRequests.id),
+          eq(shopifyShopRedactionJobs.organizationId, shopifyPrivacyRequests.organizationId),
+        ),
+      )
+      .leftJoin(
+        shopifyPrivacyArtifacts,
+        and(
+          isTopic("customers/data_request"),
+          eq(shopifyPrivacyArtifacts.requestId, shopifyPrivacyRequests.id),
+          eq(shopifyPrivacyArtifacts.organizationId, shopifyPrivacyRequests.organizationId),
+        ),
+      )
+      .where(
+        and(
+          needsAttention,
+          after
+            ? or(gt(receivedAt, after.receivedAt), and(eq(receivedAt, after.receivedAt), gt(shopifyPrivacyRequests.id, after.requestId)))
+            : undefined,
+        ),
+      )
+      .orderBy(asc(receivedAt), asc(shopifyPrivacyRequests.id))
+      .limit(pageSize + 1);
+    return { counted, found };
+  });
+
+  const rows = found.slice(0, pageSize).map((row): ShopifyPrivacyStaffRow => {
     const job =
       row.dataJobStatus !== null
         ? { status: row.dataJobStatus, failureCode: row.dataJobFailure, attempts: row.dataJobAttempts }
@@ -308,7 +363,15 @@ export async function listShopifyPrivacyRequestsForStaff(
       guidance: shopifyPrivacyGuidance(snapshot),
     };
   });
-  return { rows, truncated: found.length > SHOPIFY_PRIVACY_STAFF_LIST_LIMIT, checkedAt: now };
+  const last = rows.at(-1);
+  return {
+    rows,
+    // SUM over no rows is NULL.
+    totals: { total: counted?.total ?? 0, overdue: counted?.overdue || 0, dueSoon: counted?.dueSoon || 0 },
+    skipped: counted?.skipped || 0,
+    next: found.length > pageSize && last ? { receivedAt: last.receivedAt, requestId: last.requestId } : null,
+    checkedAt: now,
+  };
 }
 
 // ─── Locking one request ──────────────────────────────────────────────
@@ -831,6 +894,7 @@ export async function closeShopifyPrivacyRequest(
             eq(shopifyPrivacyArtifacts.requestId, locked.id),
             eq(shopifyPrivacyArtifacts.organizationId, locked.organizationId),
             eq(shopifyPrivacyArtifacts.storeId, locked.storeId),
+            eq(shopifyPrivacyArtifacts.objectKey, locked.artifact.objectKey),
             inArray(shopifyPrivacyArtifacts.status, ["writing", "ready"]),
             eq(shopifyPrivacyArtifacts.deliveryStatus, "pending"),
             gt(shopifyPrivacyArtifacts.expiresAt, SHOPIFY_PRIVACY_ARTIFACT_DISCARDING),

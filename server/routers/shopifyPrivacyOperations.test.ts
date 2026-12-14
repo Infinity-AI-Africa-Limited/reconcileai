@@ -63,7 +63,14 @@ async function refusal(run: () => Promise<unknown>): Promise<{ code: string | nu
   }
 }
 
-const EMPTY_LIST = { rows: [], truncated: false, checkedAt: new Date("2026-12-13T09:41:00Z") };
+const EMPTY_LIST = {
+  rows: [],
+  totals: { total: 0, overdue: 0, dueSoon: 0 },
+  skipped: 0,
+  next: null,
+  checkedAt: new Date("2026-12-13T09:41:00Z"),
+};
+const CURSOR = { receivedAt: new Date("2026-11-02T08:15:00.250Z"), requestId: 13 };
 const closeInput = { requestId: 12, outcome: "handled_outside_system" as const, reference: "ZD-4821" };
 
 beforeEach(() => {
@@ -93,6 +100,18 @@ describe("when the session is read-only", () => {
     expect((await refusal(() => reviewer.close(closeInput))).code).toBe("FORBIDDEN");
     expect(ops.retry).not.toHaveBeenCalled();
     expect(ops.close).not.toHaveBeenCalled();
+  });
+});
+
+describe("when platform staff read the list", () => {
+  it("should read the oldest requests when no page is named", async () => {
+    await expect(caller().list()).resolves.toEqual(EMPTY_LIST);
+    expect(ops.list).toHaveBeenCalledWith({ after: undefined });
+  });
+
+  it("should start the page exactly where the one before it ended", async () => {
+    await caller().list({ after: CURSOR });
+    expect(ops.list).toHaveBeenCalledWith({ after: CURSOR });
   });
 });
 
@@ -136,6 +155,26 @@ describe("when the input is wrong", () => {
       expect(answer.message).toContain(SHOPIFY_PRIVACY_CLOSE_REFERENCE_RULE);
     }
     expect(ops.close).not.toHaveBeenCalled();
+  });
+
+  it("should refuse a page start that is not a time and a request number", async () => {
+    const starts = [
+      { receivedAt: "2026-11-02T08:15:00Z", requestId: 13 },
+      { receivedAt: new Date("not a date"), requestId: 13 },
+      { receivedAt: CURSOR.receivedAt, requestId: 0 },
+      { receivedAt: CURSOR.receivedAt },
+    ];
+    for (const after of starts) {
+      expect((await refusal(() => caller().list({ after } as never))).code, JSON.stringify(after)).toBe("BAD_REQUEST");
+    }
+    expect(ops.list).not.toHaveBeenCalled();
+  });
+
+  it("should refuse a page size or a tenant on the list, so neither can be chosen by the caller", async () => {
+    for (const input of [{ pageSize: 5000 }, { organizationId: 42 }, { after: { ...CURSOR, organizationId: 42 } }]) {
+      expect((await refusal(() => caller().list(input as never))).code, JSON.stringify(input)).toBe("BAD_REQUEST");
+    }
+    expect(ops.list).not.toHaveBeenCalled();
   });
 
   it("should refuse a field it does not expect, such as a tenant to act for", async () => {

@@ -160,7 +160,7 @@ function DeskBody({ desk }: { desk: ShopifyPrivacyDesk }) {
       </Alert>
     );
   }
-  if (desk.requests.length === 0) {
+  if (desk.total === 0) {
     return (
       <p className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">
         Nothing needs attention: every request is complete or moving.
@@ -173,13 +173,38 @@ function DeskBody({ desk }: { desk: ShopifyPrivacyDesk }) {
         {desk.summary}
         {desk.checkedAt !== null ? ` Checked at ${desk.checkedAt.toLocaleTimeString()}.` : null}
       </p>
+      {desk.requests.length === 0 ? (
+        <p className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">
+          Nothing is left on this page. The remaining requests are on the other pages.
+        </p>
+      ) : null}
       {desk.requests.map((request) => (
         <RequestCard key={request.requestId} request={request} desk={desk} />
       ))}
-      {desk.truncated ? (
-        <p className="text-xs text-muted-foreground">
-          Only the oldest requests are shown. Act on these first; the rest appear as these are resolved.
-        </p>
+      <PageButtons desk={desk} />
+    </div>
+  );
+}
+
+/** Moving between pages of the list; shown only when there is more than one. */
+function PageButtons({ desk }: { desk: ShopifyPrivacyDesk }) {
+  if (!desk.paging.hasEarlier && !desk.paging.hasNext) return null;
+  // A new page starts at the top of the list, not where the buttons were.
+  const go = (move: () => void) => () => {
+    move();
+    window.scrollTo({ top: 0 });
+  };
+  return (
+    <div className="flex flex-wrap gap-2">
+      {desk.paging.hasEarlier ? (
+        <Button size="sm" variant="outline" onClick={go(desk.paging.oldest)}>
+          Back to the oldest
+        </Button>
+      ) : null}
+      {desk.paging.hasNext ? (
+        <Button size="sm" variant="outline" onClick={go(desk.paging.next)}>
+          Next page
+        </Button>
       ) : null}
     </div>
   );

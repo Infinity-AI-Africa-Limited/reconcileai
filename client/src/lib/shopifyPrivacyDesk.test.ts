@@ -22,7 +22,6 @@ import {
   describePrivacyDeskRequest,
   privacyDeadlineLabel,
   privacyDeskQueryOptions,
-  privacyDeskSummary,
   privacyDeskSummaryText,
   retryOutcomeMessage,
   withRequestInFlight,
@@ -151,16 +150,37 @@ describe("when the deadline approaches or passes", () => {
     expect(privacyDeadlineLabel(8, false)).toEqual({ label: "8 days left", urgency: "on_time" });
   });
 
-  it("should count what is overdue and what is due soon", () => {
-    const views = [row({ daysLeft: -2, overdue: true }), row({ daysLeft: 3 }), row({ daysLeft: 20 })].map(describePrivacyDeskRequest);
-    expect(privacyDeskSummary(views)).toEqual({ total: 3, overdue: 1, dueSoon: 1 });
-  });
-
   it("should say how many need attention, and only mention the counts that are not zero", () => {
-    expect(privacyDeskSummaryText({ total: 3, overdue: 1, dueSoon: 1 })).toBe(
+    expect(privacyDeskSummaryText({ total: 3, overdue: 1, dueSoon: 1 }, { skipped: 0, shown: 3 })).toBe(
       "3 requests need attention: 1 overdue, 1 due within 7 days. Oldest first.",
     );
-    expect(privacyDeskSummaryText({ total: 1, overdue: 0, dueSoon: 0 })).toBe("1 request needs attention. Oldest first.");
+    expect(privacyDeskSummaryText({ total: 1, overdue: 0, dueSoon: 0 }, { skipped: 0, shown: 1 })).toBe(
+      "1 request needs attention. Oldest first.",
+    );
+  });
+});
+
+describe("when the requests do not all fit on one page", () => {
+  it("should count every page, and say which requests this page shows", () => {
+    // The counts are the server's, across all pages, not this page's own.
+    expect(privacyDeskSummaryText({ total: 450, overdue: 230, dueSoon: 12 }, { skipped: 0, shown: 200 })).toBe(
+      "450 requests need attention: 230 overdue, 12 due within 7 days. Showing 1–200, oldest first.",
+    );
+    expect(privacyDeskSummaryText({ total: 450, overdue: 230, dueSoon: 12 }, { skipped: 400, shown: 50 })).toBe(
+      "450 requests need attention: 230 overdue, 12 due within 7 days. Showing 401–450, oldest first.",
+    );
+  });
+
+  it("should name the one request a page holds by its number", () => {
+    expect(privacyDeskSummaryText({ total: 201, overdue: 0, dueSoon: 0 }, { skipped: 200, shown: 1 })).toBe(
+      "201 requests need attention. Showing number 201.",
+    );
+  });
+
+  it("should not number a page that holds nothing, such as one emptied by closing its last request", () => {
+    expect(privacyDeskSummaryText({ total: 201, overdue: 0, dueSoon: 0 }, { skipped: 200, shown: 0 })).toBe(
+      "201 requests need attention. Oldest first.",
+    );
   });
 });
 
@@ -203,12 +223,37 @@ describe("when staff close a request by hand", () => {
     });
   });
 
+  function page(rows: PrivacyDeskRow[], totals = { total: 300, overdue: 40, dueSoon: 9 }) {
+    return { rows, totals, skipped: 0, next: null, checkedAt: new Date() };
+  }
+
   it("should take the closed request off the list at once, and only that one", () => {
-    const list = { rows: [row({ requestId: 12 }), row({ requestId: 13 })], truncated: false, checkedAt: new Date() };
+    const list = page([row({ requestId: 12 }), row({ requestId: 13 })]);
     const after = withoutRequest(list, 12);
     expect(after.rows.map((r) => r.requestId)).toEqual([13]);
     expect(after.checkedAt).toBe(list.checkedAt);
     expect(list.rows).toHaveLength(2);
+  });
+
+  it("should take it out of the totals too, from the count it was in", () => {
+    const list = page([
+      row({ requestId: 12, daysLeft: -3, overdue: true }),
+      row({ requestId: 13, daysLeft: 5 }),
+      row({ requestId: 14, daysLeft: 20 }),
+    ]);
+    expect(withoutRequest(list, 12).totals).toEqual({ total: 299, overdue: 39, dueSoon: 9 });
+    expect(withoutRequest(list, 13).totals).toEqual({ total: 299, overdue: 40, dueSoon: 8 });
+    expect(withoutRequest(list, 14).totals).toEqual({ total: 299, overdue: 40, dueSoon: 9 });
+  });
+
+  it("should change nothing for a request that is not on the page", () => {
+    const list = page([row({ requestId: 12 })]);
+    expect(withoutRequest(list, 99)).toBe(list);
+  });
+
+  it("should never count below zero, even if the totals were already stale", () => {
+    const list = page([row({ requestId: 12, daysLeft: -1, overdue: true })], { total: 0, overdue: 0, dueSoon: 0 });
+    expect(withoutRequest(list, 12).totals).toEqual({ total: 0, overdue: 0, dueSoon: 0 });
   });
 
   it("should confirm where the closure is recorded", () => {
@@ -218,7 +263,13 @@ describe("when staff close a request by hand", () => {
 
 describe("when a retry is on its way", () => {
   it("should hold both actions on that request, and change nothing else about it or the others", () => {
-    const list = { rows: [row({ requestId: 12 }), row({ requestId: 13 })], truncated: false, checkedAt: new Date() };
+    const list = {
+      rows: [row({ requestId: 12 }), row({ requestId: 13 })],
+      totals: { total: 2, overdue: 0, dueSoon: 0 },
+      skipped: 0,
+      next: null,
+      checkedAt: new Date(),
+    };
     const after = withRequestInFlight(list, 12);
     const held = { allowed: false, why: SHOPIFY_PRIVACY_REFUSALS.inProgress };
     expect(after.rows[0]).toEqual({ ...list.rows[0], canRetry: held, canClose: held });

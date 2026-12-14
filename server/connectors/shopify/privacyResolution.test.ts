@@ -10,6 +10,8 @@ import {
   canCloseShopifyPrivacyRequest,
   canRetryShopifyPrivacyRequest,
   SHOPIFY_PRIVACY_CLOSE_REFERENCE,
+  SHOPIFY_PRIVACY_DEADLINE_DAYS,
+  SHOPIFY_PRIVACY_DUE_SOON_DAYS,
   SHOPIFY_PRIVACY_KNOWN_REASONS,
   SHOPIFY_PRIVACY_OPERATOR_RETRY_NOTE,
   SHOPIFY_PRIVACY_REFUSALS,
@@ -17,6 +19,8 @@ import {
   shopifyPrivacyDeadline,
   shopifyPrivacyGuidance,
   shopifyPrivacyReason,
+  shopifyPrivacyUrgency,
+  shopifyPrivacyUrgencyBounds,
   type ShopifyPrivacyRequestSnapshot,
 } from "../../../shared/shopifyPrivacyResolution";
 
@@ -324,5 +328,52 @@ describe("when the deadline is worked out", () => {
   it("should count whole days left the same way before the deadline", () => {
     expect(shopifyPrivacyDeadline(received, new Date(received.getTime() + 20 * DAY + 60_000)).daysLeft).toBe(9);
     expect(shopifyPrivacyDeadline(received, new Date(received.getTime() + 30 * DAY - 1)).daysLeft).toBe(0);
+  });
+});
+
+describe("when the database counts requests by urgency", () => {
+  const DAY = 24 * 60 * 60_000;
+  // Not a round time, so no boundary falls on a whole second by accident.
+  const nows = [new Date("2026-12-13T18:43:20.517Z"), new Date("2027-03-01T00:00:00.000Z")];
+
+  /** The bucket a receipt time falls in by the bounds, as the server's count reads them. */
+  function byBounds(receivedAt: Date, now: Date) {
+    const { overdueBefore, dueSoonBefore } = shopifyPrivacyUrgencyBounds(now);
+    if (receivedAt < overdueBefore) return "overdue";
+    return receivedAt < dueSoonBefore ? "due_soon" : "on_time";
+  }
+
+  it("should put every request in the bucket the page shows it in, at and either side of each boundary", () => {
+    const nudges = [-DAY, -60_000, -1_000, -1, 0, 1, 1_000, 60_000, DAY];
+    for (const now of nows) {
+      const { overdueBefore, dueSoonBefore } = shopifyPrivacyUrgencyBounds(now);
+      for (const edge of [overdueBefore, dueSoonBefore]) {
+        for (const nudge of nudges) {
+          const receivedAt = new Date(edge.getTime() + nudge);
+          const shown = shopifyPrivacyUrgency(shopifyPrivacyDeadline(receivedAt, now));
+          expect(byBounds(receivedAt, now), `received ${receivedAt.toISOString()}, now ${now.toISOString()}`).toBe(shown);
+        }
+      }
+    }
+  });
+
+  it("should agree across the whole range a request can be in, an hour at a time", () => {
+    const now = nows[0];
+    for (let hoursAgo = 0; hoursAgo <= (SHOPIFY_PRIVACY_DEADLINE_DAYS + 20) * 24; hoursAgo += 1) {
+      const receivedAt = new Date(now.getTime() - hoursAgo * 3_600_000 - 7_919);
+      expect(byBounds(receivedAt, now)).toBe(shopifyPrivacyUrgency(shopifyPrivacyDeadline(receivedAt, now)));
+    }
+  });
+
+  it("should count a request due exactly now as due soon, and one due a moment ago as overdue", () => {
+    const now = nows[0];
+    const { overdueBefore, dueSoonBefore } = shopifyPrivacyUrgencyBounds(now);
+    expect(overdueBefore.getTime()).toBe(now.getTime() - SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY);
+    expect(byBounds(overdueBefore, now)).toBe("due_soon");
+    expect(byBounds(new Date(overdueBefore.getTime() - 1), now)).toBe("overdue");
+    // Due soon means at most DUE_SOON_DAYS whole days left.
+    expect(shopifyPrivacyDeadline(new Date(dueSoonBefore.getTime() - 1), now).daysLeft).toBe(SHOPIFY_PRIVACY_DUE_SOON_DAYS);
+    expect(shopifyPrivacyDeadline(dueSoonBefore, now).daysLeft).toBe(SHOPIFY_PRIVACY_DUE_SOON_DAYS + 1);
+    expect(byBounds(dueSoonBefore, now)).toBe("on_time");
   });
 });

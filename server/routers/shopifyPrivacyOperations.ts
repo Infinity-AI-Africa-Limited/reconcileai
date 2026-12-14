@@ -35,6 +35,8 @@ export const SHOPIFY_PRIVACY_CONCURRENT_CHANGE =
   "This request changed while you were acting on it. Refresh the page and try again.";
 
 const requestId = z.number().int().positive();
+/** Where a page of the list starts: the last request of the page before it. */
+const cursor = z.object({ receivedAt: z.date(), requestId }).strict();
 
 function actorOf(ctx: { user: { id: number } }): ShopifyPrivacyStaffActor {
   const { ip, ua } = getClientInfo(ctx);
@@ -66,8 +68,13 @@ async function answer<T>(action: "retry" | "close", id: number, work: () => Prom
 }
 
 export const shopifyPrivacyOperationsRouter = router({
-  /** Every request a person must act on, or that has not moved for three days, oldest first. */
-  list: superAdminProcedure.query(() => listShopifyPrivacyRequestsForStaff()),
+  /**
+   * One page of the requests a person must act on, or that have not moved for
+   * three days, oldest first, with totals that count every page.
+   */
+  list: superAdminProcedure
+    .input(z.object({ after: cursor.optional() }).strict().optional())
+    .query(({ input }) => listShopifyPrivacyRequestsForStaff({ after: input?.after })),
 
   /** Put a stopped request back in its worker's queue; the worker repeats every one of its checks. */
   retry: superAdminProcedure

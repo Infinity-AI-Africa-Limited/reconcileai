@@ -360,3 +360,30 @@ export function shopifyPrivacyDeadline(receivedAt: Date, now: Date): { dueAt: Da
   const daysLeft = overdue ? 0 - Math.floor(-msLeft / DAY_MS) : Math.floor(msLeft / DAY_MS);
   return { dueAt, daysLeft, overdue };
 }
+
+/** Within this many whole days of its deadline, a request is due soon. */
+export const SHOPIFY_PRIVACY_DUE_SOON_DAYS = 7;
+
+export type ShopifyPrivacyUrgency = "overdue" | "due_soon" | "on_time";
+
+/** How urgent a request is, from its deadline (shopifyPrivacyDeadline). */
+export function shopifyPrivacyUrgency(deadline: { daysLeft: number; overdue: boolean }): ShopifyPrivacyUrgency {
+  if (deadline.overdue) return "overdue";
+  return deadline.daysLeft <= SHOPIFY_PRIVACY_DUE_SOON_DAYS ? "due_soon" : "on_time";
+}
+
+/**
+ * The same urgency as receipt times, so the database can count requests by it:
+ * one received before `overdueBefore` is overdue, and one received from then
+ * until `dueSoonBefore` is due soon. They agree with shopifyPrivacyDeadline and
+ * shopifyPrivacyUrgency at every instant (privacyResolution.test.ts).
+ */
+export function shopifyPrivacyUrgencyBounds(now: Date): { overdueBefore: Date; dueSoonBefore: Date } {
+  // Overdue: due strictly before now. Due soon: fewer than DUE_SOON_DAYS + 1
+  // whole days left, that is, due less than that many days from now.
+  const overdueBefore = new Date(now.getTime() - SHOPIFY_PRIVACY_DEADLINE_DAYS * DAY_MS);
+  return {
+    overdueBefore,
+    dueSoonBefore: new Date(overdueBefore.getTime() + (SHOPIFY_PRIVACY_DUE_SOON_DAYS + 1) * DAY_MS),
+  };
+}

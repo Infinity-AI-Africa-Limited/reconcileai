@@ -8,6 +8,7 @@
  * with a storage fake that refuses any object this file did not create: it can
  * then never mark another test's export deleted.
  */
+import { createHash } from "node:crypto";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 import type { Pool } from "mysql2/promise";
@@ -27,10 +28,15 @@ import {
 import { SHOPIFY_PRIVACY_REFUSALS } from "../../../shared/shopifyPrivacyResolution";
 import { classifyDatabaseTarget } from "../../dbTarget";
 import { createAppPool } from "../../dbSession";
+import { inRolledBackSnapshot } from "../../dbSnapshot.testkit";
 import { handleShopifyCustomerRedactionJob } from "./customerRedaction";
+import { findShopifyPrivacyRequestsNeedingAttention } from "./privacyDeadlines";
 import {
+  authorizeAndReadPrivacyArtifact,
   cleanupExpiredShopifyPrivacyArtifacts,
+  confirmPrivacyArtifactDelivery,
   handleShopifyPrivacyJob,
+  loadPrivacyArtifactForDownload,
   SHOPIFY_PRIVACY_ARTIFACT_DISCARDING,
   SHOPIFY_PRIVACY_UPLOAD_SETTLE_MS,
 } from "./privacyCompletion";
@@ -42,6 +48,7 @@ import {
   SHOPIFY_PRIVACY_AUDIT_ENTITY,
   ShopifyPrivacyOperationError,
   type ShopifyPrivacyStaffActor,
+  type ShopifyPrivacyStaffCursor,
 } from "./privacyOperations";
 import { handleShopifyShopRedactionJob } from "./shopRedaction";
 
@@ -395,7 +402,7 @@ describe.runIf(localDatabase)("when staff resolve stopped Shopify privacy reques
         startedAt: at(-DAY),
       });
 
-      const page = await listShopifyPrivacyRequestsForStaff(deps());
+      const page = await listShopifyPrivacyRequestsForStaff({}, deps());
       const ours = new Map(page.rows.filter((row) => [parked, quarantined, stuck, fresh, done, erasure].includes(row.requestId)).map((row) => [row.requestId, row]));
 
       expect([...ours.keys()].sort((a, b) => a - b)).toEqual([parked, quarantined, stuck, erasure].sort((a, b) => a - b));
@@ -445,7 +452,7 @@ describe.runIf(localDatabase)("when staff resolve stopped Shopify privacy reques
         .from(shopifyPrivacyRequests)
         .where(eq(shopifyPrivacyRequests.id, requestId));
 
-      const row = (await listShopifyPrivacyRequestsForStaff(deps())).rows.find((each) => each.requestId === requestId);
+      const row = (await listShopifyPrivacyRequestsForStaff({}, deps())).rows.find((each) => each.requestId === requestId);
 
       expect(Object.keys(row ?? {}).sort()).toEqual(
         [
@@ -471,6 +478,135 @@ describe.runIf(localDatabase)("when staff resolve stopped Shopify privacy reques
       const serialized = JSON.stringify(row);
       expect(serialized).not.toContain(requestHash);
       expect(serialized).not.toContain("enc-customer");
+    });
+  });
+
+  describe("when more requests need attention than one page holds", () => {
+    type Handle = typeof db;
+    // The list counts every tenant's requests, and other test files write and
+    // delete them while this one runs, so each test reads one snapshot.
+    const inSnapshot = <T,>(work: (tx: Handle) => Promise<T>) => inRolledBackSnapshot(db, work);
+
+    async function requestIn(
+      tx: Handle,
+      tenant: Tenant,
+      receivedAt: Date,
+      status: (typeof shopifyPrivacyRequests.$inferInsert)["status"] = "manual_review",
+    ) {
+      const requestId = insertId(
+        await tx.insert(shopifyPrivacyRequests).values({
+          organizationId: tenant.organizationId,
+          storeId: tenant.storeId,
+          topic: "customers/data_request",
+          requestHash: `receipt_${tag()}`,
+          status,
+          receivedAt,
+        }),
+      );
+      if (status === "manual_review" || status === "blocked_legal_retention") {
+        await tx.insert(shopifyPrivacyDataRequestJobs).values({
+          requestId,
+          organizationId: tenant.organizationId,
+          storeId: tenant.storeId,
+          status,
+          failureCode: status === "manual_review" ? "merchant_admin_unavailable" : null,
+          attempts: 1,
+          lastCheckpoint: status,
+        });
+      }
+      return requestId;
+    }
+
+    const list = (tx: Handle, options: { after?: ShopifyPrivacyStaffCursor; pageSize?: number }) =>
+      listShopifyPrivacyRequestsForStaff(options, { db: tx as never, now: () => NOW });
+
+    it("should reach every request a page at a time, however many that cannot be acted on are ahead of it", async () => {
+      const tenant = await seedTenant();
+      // Earlier than any other test's requests, so these lead the queue.
+      const FRONT = new Date("1987-03-04T05:06:07.000Z");
+      const second = (n: number) => new Date(FRONT.getTime() + n * 1000);
+
+      const walked = await inSnapshot(async (tx) => {
+        // Three legal holds first: nothing on the page can move them.
+        const held = [
+          await requestIn(tx, tenant, second(0), "blocked_legal_retention"),
+          await requestIn(tx, tenant, second(1), "blocked_legal_retention"),
+          await requestIn(tx, tenant, second(1), "blocked_legal_retention"),
+        ];
+        // Behind them, requests staff can act on; the first shares the holds'
+        // receipt time, so the first page ends between requests received together.
+        const actionable = [
+          await requestIn(tx, tenant, second(1)),
+          await requestIn(tx, tenant, second(2)),
+          await requestIn(tx, tenant, second(3)),
+          await requestIn(tx, tenant, second(3)),
+        ];
+        // Start just before these, wherever older requests may sit.
+        const start = { receivedAt: second(-1), requestId: 0 };
+        const first = await list(tx, { after: start, pageSize: 3 });
+        const secondPage = await list(tx, { after: first.next ?? undefined, pageSize: 3 });
+        const third = await list(tx, { after: secondPage.next ?? undefined, pageSize: 3 });
+        return { held, actionable, pages: [first, secondPage, third] };
+      });
+
+      const [first, secondPage, third] = walked.pages;
+      const [a1, a2, a3, a4] = walked.actionable;
+      expect(first.rows.map((row) => row.requestId)).toEqual(walked.held);
+      for (const row of first.rows) {
+        expect(row.canRetry).toEqual({ allowed: false, why: SHOPIFY_PRIVACY_REFUSALS.legalHold });
+        expect(row.canClose).toEqual({ allowed: false, why: SHOPIFY_PRIVACY_REFUSALS.legalHold });
+      }
+      expect(first.next).toEqual({ receivedAt: second(1), requestId: walked.held[2] });
+
+      // The request behind the holds is reachable, and can be acted on.
+      expect(secondPage.rows.map((row) => row.requestId)).toEqual([a1, a2, a3]);
+      expect(secondPage.rows[0]).toMatchObject({ canRetry: { allowed: true }, canClose: { allowed: true } });
+      expect(secondPage.next).toEqual({ receivedAt: second(3), requestId: a3 });
+      expect(third.rows[0]?.requestId).toBe(a4);
+
+      // Every page counts the same requests, and numbers its own.
+      expect(secondPage.totals).toEqual(first.totals);
+      expect(third.totals).toEqual(first.totals);
+      expect(secondPage.skipped - first.skipped).toBe(3);
+      expect(third.skipped - first.skipped).toBe(6);
+    });
+
+    it("should count every request that needs attention by urgency, whichever page it is on, as the owner's reminder does", async () => {
+      const tenant = await seedTenant();
+      const ago = (ms: number) => new Date(NOW.getTime() - ms);
+      const counted = await inSnapshot(async (tx) => {
+        const before = await list(tx, { pageSize: 1 });
+        const reminderBefore = await findShopifyPrivacyRequestsNeedingAttention(tx as never, NOW);
+        // Overdue: due a second ago, and due decades ago.
+        await requestIn(tx, tenant, ago(30 * DAY + 1000));
+        await requestIn(tx, tenant, new Date("1987-03-04T05:06:07.000Z"));
+        // Due soon: due this very moment, and with 7 days and 23:59:59 left.
+        await requestIn(tx, tenant, ago(30 * DAY));
+        await requestIn(tx, tenant, ago(22 * DAY + 1000));
+        // On time: 8 whole days left; and one stuck for 4 days, 26 days left.
+        await requestIn(tx, tenant, ago(22 * DAY));
+        await requestIn(tx, tenant, ago(4 * DAY), "received");
+        // Not counted: moving for a day, and complete.
+        await requestIn(tx, tenant, ago(DAY), "received");
+        await requestIn(tx, tenant, LONG_AGO, "completed");
+        const after = await list(tx, { pageSize: 1 });
+        const later = await list(tx, { pageSize: 1, after: after.next ?? undefined });
+        const reminderAfter = await findShopifyPrivacyRequestsNeedingAttention(tx as never, NOW);
+        return { before, after, later, reminderBefore, reminderAfter };
+      });
+
+      const added = (field: "total" | "overdue" | "dueSoon") => counted.after.totals[field] - counted.before.totals[field];
+      expect(added("total")).toBe(6);
+      expect(added("overdue")).toBe(2);
+      expect(added("dueSoon")).toBe(2);
+      expect(counted.later.totals).toEqual(counted.after.totals);
+
+      // The page and the email count the same requests.
+      const sum = (groups: { requests: number; overdue: number }[], field: "requests" | "overdue") =>
+        groups.reduce((total, group) => total + Number(group[field]), 0);
+      expect(sum(counted.reminderAfter, "requests")).toBe(counted.after.totals.total);
+      expect(sum(counted.reminderAfter, "overdue")).toBe(counted.after.totals.overdue);
+      expect(sum(counted.reminderBefore, "requests")).toBe(counted.before.totals.total);
     });
   });
 
@@ -671,7 +807,7 @@ describe.runIf(localDatabase)("when staff resolve stopped Shopify privacy reques
       expect(await artifactOf(requestId)).toMatchObject({ status: "deleted" });
       expect(await dataJob(requestId)).toMatchObject({ status: "manual_review" });
       expect(await auditsOf(requestId)).toEqual([]);
-      const listed = (await listShopifyPrivacyRequestsForStaff(deps())).rows.find((row) => row.requestId === requestId);
+      const listed = (await listShopifyPrivacyRequestsForStaff({}, deps())).rows.find((row) => row.requestId === requestId);
       expect(listed?.exportState).toBe("being_deleted");
 
       const settled = { db: db as never, now: () => new Date(deletedAt.getTime() + SHOPIFY_PRIVACY_UPLOAD_SETTLE_MS) };
@@ -715,6 +851,87 @@ describe.runIf(localDatabase)("when staff resolve stopped Shopify privacy reques
       ).rejects.toThrow("retry required");
 
       expect(await artifactOf(requestId)).toMatchObject({ objectKey: newKey, status: "writing", sha256: null });
+    });
+
+    /**
+     * A download of the old export that is still reading from storage when
+     * staff replace the export must not mark the new one served, or delivered.
+     * If it did, the new export expiring unread would be reported as served but
+     * never confirmed, for a file nobody downloaded (Greptile, #272).
+     */
+    it("should never let a slow download of the old export mark the new one served or delivered", async () => {
+      const tenant = await seedTenant();
+      const requestId = await seedRequest(tenant, "customers/data_request", { status: "awaiting_delivery" });
+      await seedCustomerJob(tenant, requestId, "customers/data_request", { status: "awaiting_delivery" });
+      await seedSelector(tenant, requestId, "customer", 0, "enc-customer");
+      const oldKey = await seedArtifact(tenant, requestId, { status: "ready", expiresAt: at(3 * DAY) });
+      const oldBytes = Buffer.from('{"rehearsal":"the old export"}');
+      await db
+        .update(shopifyPrivacyArtifacts)
+        .set({ sha256: createHash("sha256").update(oldBytes).digest("hex"), sizeBytes: oldBytes.length })
+        .where(eq(shopifyPrivacyArtifacts.requestId, requestId));
+      const old = await loadPrivacyArtifactForDownload(db as never, (await artifactOf(requestId)).publicId);
+      if (!old) throw new Error("the old export should be on offer");
+      const merchant = { id: tenant.adminId, organizationId: tenant.organizationId, role: "admin", isActive: true };
+      const sweep = (now: Date) =>
+        cleanupExpiredShopifyPrivacyArtifacts({
+          db: db as never,
+          now: () => now,
+          deleteObject: async (key: string) => {
+            if (!ourObjects.has(key)) throw new Error("not this test's object");
+          },
+        });
+
+      // The merchant starts downloading the old export, and the read is slow.
+      let finishRead: (bytes: Buffer) => void = () => undefined;
+      const reading = new Promise<Buffer>((resolve) => {
+        finishRead = resolve;
+      });
+      const download = authorizeAndReadPrivacyArtifact({
+        db: db as never,
+        actor: merchant,
+        artifact: old,
+        now: NOW,
+        readObject: async () => reading,
+        audit: (async () => 1) as never,
+      });
+
+      // Meanwhile the export expires and the sweep deletes it, staff retry, and
+      // the worker builds a new export under a new name.
+      await db
+        .update(shopifyPrivacyArtifacts)
+        .set({ expiresAt: SHOPIFY_PRIVACY_ARTIFACT_DISCARDING })
+        .where(eq(shopifyPrivacyArtifacts.requestId, requestId));
+      await sweep(SHOPIFY_PRIVACY_ARTIFACT_DISCARDING);
+      expect(await dataJob(requestId)).toMatchObject({ status: "manual_review", failureCode: "artifact_expired" });
+      expect(await retryShopifyPrivacyRequest({ requestId, actor: staff }, deps())).toEqual({ outcome: "retried" });
+      await handleShopifyPrivacyJob(
+        { kind: "customer_request", jobId: requestId },
+        { db: db as never, now: () => NOW, uuid, decrypt, putObject: async (key: string) => (ourObjects.add(key), { key }) },
+      );
+      const fresh = await artifactOf(requestId);
+      expect(fresh).toMatchObject({ status: "ready", deliveryStatus: "pending", downloadedAt: null });
+      expect(fresh.objectKey).not.toBe(oldKey);
+
+      // The old download finishes. The merchant gets the file they asked for,
+      // but the new export is not marked served...
+      finishRead(oldBytes);
+      expect((await download)?.bytes.equals(oldBytes)).toBe(true);
+      expect(await artifactOf(requestId)).toMatchObject({ objectKey: fresh.objectKey, downloadedAt: null });
+      // ...and confirming the old download does not deliver it.
+      expect(await confirmPrivacyArtifactDelivery(db as never, old, tenant.adminId, NOW)).toBe("not_confirmed");
+      expect(await artifactOf(requestId)).toMatchObject({ deliveryStatus: "pending", downloadedAt: null });
+      expect(await dataJob(requestId)).toMatchObject({ status: "awaiting_delivery" });
+      expect(await requestRow(requestId)).toMatchObject({ status: "awaiting_delivery" });
+      expect(await selectorsOf(requestId)).toHaveLength(1);
+
+      // So when the new export expires unread, it is reported as never downloaded.
+      await db
+        .update(shopifyPrivacyArtifacts)
+        .set({ expiresAt: SHOPIFY_PRIVACY_ARTIFACT_DISCARDING })
+        .where(eq(shopifyPrivacyArtifacts.requestId, requestId));
+      await sweep(SHOPIFY_PRIVACY_ARTIFACT_DISCARDING);
+      expect(await dataJob(requestId)).toMatchObject({ status: "manual_review", failureCode: "artifact_expired" });
     });
   });
 

@@ -5,14 +5,16 @@
  * The overdue count compares in SQL against a cutoff the query sends, so only a
  * real engine can show the cutoff is encoded in the column's UTC terms and the
  * grouping counts what it should. Measured as deltas around this test's own
- * rows, so other rows in the table cannot disturb it.
+ * rows, read in one snapshot that is then rolled back: other test files write
+ * and delete requests in this table while this one runs, and in the snapshot
+ * none of that can join or leave the count.
  */
-import { inArray } from "drizzle-orm";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 import type { Pool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
 import { createAppPool } from "../../dbSession";
+import { inRolledBackSnapshot } from "../../dbSnapshot.testkit";
 import { classifyDatabaseTarget } from "../../dbTarget";
 import { findShopifyPrivacyRequestsNeedingAttention, type ShopifyPrivacyAttentionGroup } from "./privacyDeadlines";
 
@@ -28,7 +30,6 @@ function tally(groups: ShopifyPrivacyAttentionGroup[]) {
 describe.runIf(localDatabase)("when privacy requests are counted in MySQL", () => {
   let pool: Pool;
   let db: MySql2Database;
-  const ids: number[] = [];
   const hash = (n: number) => `${"d".repeat(56)}${String(Math.floor(Math.random() * 1e8) + n).padStart(8, "0")}`;
 
   beforeAll(async () => {
@@ -39,12 +40,10 @@ describe.runIf(localDatabase)("when privacy requests are counted in MySQL", () =
 
   afterAll(async () => {
     if (!db) return;
-    if (ids.length) await db.delete(shopifyPrivacyRequests).where(inArray(shopifyPrivacyRequests.id, ids));
     await pool.end();
   });
 
   it("should count those needing a person and those stuck, and which are overdue", async () => {
-    const before = tally(await findShopifyPrivacyRequestsNeedingAttention(db as never, NOW));
     const rows = [
       // Needs a person: one overdue (31 days), one not (29 days).
       { topic: "shop/redact" as const, status: "manual_review" as const, receivedAt: new Date(NOW.getTime() - 31 * DAY) },
@@ -58,17 +57,20 @@ describe.runIf(localDatabase)("when privacy requests are counted in MySQL", () =
       // Done: never counted.
       { topic: "customers/data_request" as const, status: "completed" as const, receivedAt: new Date(NOW.getTime() - 40 * DAY) },
     ];
-    for (const [index, row] of rows.entries()) {
-      const [result] = await db.insert(shopifyPrivacyRequests).values({
-        storeId: 900_000_000 + index,
-        organizationId: 900_000_000,
-        requestHash: hash(index),
-        ...row,
-      });
-      ids.push(Number((result as { insertId: number }).insertId));
-    }
+    const { before, after } = await inRolledBackSnapshot(db, async (tx) => {
+      const before = tally(await findShopifyPrivacyRequestsNeedingAttention(tx as never, NOW));
+      for (const [index, row] of rows.entries()) {
+        await tx.insert(shopifyPrivacyRequests).values({
+          storeId: 900_000_000 + index,
+          organizationId: 900_000_000,
+          requestHash: hash(index),
+          ...row,
+        });
+      }
+      const after = tally(await findShopifyPrivacyRequestsNeedingAttention(tx as never, NOW));
+      return { before, after };
+    });
 
-    const after = tally(await findShopifyPrivacyRequestsNeedingAttention(db as never, NOW));
     const delta = (key: string, field: "requests" | "overdue") =>
       (after.get(key)?.[field] ?? 0) - (before.get(key)?.[field] ?? 0);
 

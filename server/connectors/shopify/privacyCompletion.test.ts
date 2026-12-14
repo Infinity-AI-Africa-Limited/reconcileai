@@ -755,7 +755,7 @@ describe("privacy artifact authorization and lifecycle", () => {
       ]);
     });
 
-    it("should record that the export was served before handing out any byte, while it is still pending", async () => {
+    it("should record that this export was served before handing out any byte, while it is still pending", async () => {
       const fake = scriptedDb();
       await authorizeAndReadPrivacyArtifact({
         db: fake.db as never, actor, artifact: stored, now: NOW,
@@ -763,7 +763,8 @@ describe("privacy artifact authorization and lifecycle", () => {
       });
 
       const served = fake.writes("update", ARTIFACTS)[0];
-      expect(served?.where?.params).toEqual([901, 42, 7, "ready", "pending"]);
+      // Named by its object key: a newer export of the same request is not marked.
+      expect(served?.where?.params).toEqual([901, 42, 7, stored.objectKey, "ready", "pending"]);
     });
 
     it("should serve nothing when the record of serving cannot be written", async () => {
@@ -801,7 +802,7 @@ describe("privacy artifact authorization and lifecycle", () => {
       const accepted = fake.writes("update", ARTIFACTS)[0];
       expect(accepted?.data).toMatchObject({ deliveryStatus: "acknowledged", downloadedAt: NOW });
       // Only an artifact still ready and still pending delivery is accepted.
-      expect(accepted?.where?.params).toEqual(expect.arrayContaining([901, 42, 7, 9, "ready", "pending"]));
+      expect(accepted?.where?.params).toEqual(expect.arrayContaining([901, 42, 7, artifact.objectKey, 9, "ready", "pending"]));
       expect(fake.writes("delete", SELECTORS)[0]?.where?.params).toEqual(expect.arrayContaining([901, 42]));
       expect(fake.writes("update", JOBS).at(-1)?.data).toMatchObject({ status: "completed", selectorDestroyedAt: NOW });
       expect(fake.writes("update", REQUESTS).at(-1)?.data).toMatchObject({ status: "completed", completedAt: NOW });
@@ -838,7 +839,7 @@ describe("privacy artifact authorization and lifecycle", () => {
   });
 
   describe("when the confirmation after a finished download fails", () => {
-    const target = { requestId: 901, organizationId: 42, storeId: 7 };
+    const target = { requestId: 901, organizationId: 42, storeId: 7, objectKey: artifact.objectKey };
 
     it("should retry a write that threw, and stop at the first answer", async () => {
       const confirm = vi.fn()

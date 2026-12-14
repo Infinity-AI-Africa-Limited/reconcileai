@@ -1363,6 +1363,13 @@ class DeliveryNotConfirmedError extends Error {
 export type PrivacyDeliveryOutcome = "completed" | "already_completed" | "not_confirmed";
 
 /**
+ * The export whose bytes were sent: its request and, by its object key, which
+ * export of that request. A staff retry can give a request a new export, so the
+ * request alone does not say which one was delivered.
+ */
+export type ServedPrivacyArtifact = Pick<AuthorizedPrivacyArtifact, "requestId" | "organizationId" | "storeId" | "objectKey">;
+
+/**
  * Record that the artifact was DELIVERED — called only after its bytes were
  * written to the network in full — then destroy the selectors and complete
  * the request.
@@ -1374,7 +1381,7 @@ export type PrivacyDeliveryOutcome = "completed" | "already_completed" | "not_co
  */
 export async function confirmPrivacyArtifactDelivery(
   db: Db,
-  artifact: AuthorizedPrivacyArtifact,
+  artifact: ServedPrivacyArtifact,
   actorId: number,
   now: Date,
 ): Promise<PrivacyDeliveryOutcome> {
@@ -1529,6 +1536,12 @@ export async function authorizeAndReadPrivacyArtifact(
         eq(shopifyPrivacyArtifacts.requestId, deps.artifact.requestId),
         eq(shopifyPrivacyArtifacts.organizationId, deps.artifact.organizationId),
         eq(shopifyPrivacyArtifacts.storeId, deps.artifact.storeId),
+        // The export being served. A slow download of an old export can finish
+        // after a staff retry has replaced its record with a new one
+        // (privacyOperations.ts). The new export was handed to nobody, and
+        // marking it served would make expiry report it as served but never
+        // confirmed.
+        eq(shopifyPrivacyArtifacts.objectKey, deps.artifact.objectKey),
         eq(shopifyPrivacyArtifacts.status, "ready"),
         eq(shopifyPrivacyArtifacts.deliveryStatus, "pending"),
       ),
@@ -1552,7 +1565,7 @@ const DELIVERY_CONFIRMATION_BACKOFF_MS = 500;
  */
 export async function confirmPrivacyArtifactDeliveryWithRetry(
   db: Db,
-  artifact: Pick<AuthorizedPrivacyArtifact, "requestId" | "organizationId" | "storeId">,
+  artifact: ServedPrivacyArtifact,
   actorId: number,
   now: Date,
   deps: { confirm?: typeof confirmPrivacyArtifactDelivery; backoffMs?: number } = {},
@@ -1562,7 +1575,7 @@ export async function confirmPrivacyArtifactDeliveryWithRetry(
   let lastError: unknown;
   for (let attempt = 1; attempt <= DELIVERY_CONFIRMATION_ATTEMPTS; attempt += 1) {
     try {
-      return await confirm(db, artifact as AuthorizedPrivacyArtifact, actorId, now);
+      return await confirm(db, artifact, actorId, now);
     } catch (error) {
       lastError = error;
       if (attempt < DELIVERY_CONFIRMATION_ATTEMPTS) {
