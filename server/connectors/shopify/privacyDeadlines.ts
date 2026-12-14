@@ -15,15 +15,17 @@
  */
 import { and, count, inArray, lt, min, or, sql } from "drizzle-orm";
 import { shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
+import { ENV } from "../../_core/env";
 import { notifyOwner } from "../../_core/notification";
 import { getDb } from "../../db";
+import { SHOPIFY_PRIVACY_DEADLINE_DAYS, SHOPIFY_PRIVACY_STAFF_PAGE_PATH } from "../../../shared/shopifyPrivacyResolution";
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
 const DAY_MS = 24 * 60 * 60_000;
 
-/** Shopify's limit for completing a compliance request. */
-export const SHOPIFY_PRIVACY_DEADLINE_DAYS = 30;
+/** Shopify's limit for completing a compliance request; one source, shared with the staff page. */
+export { SHOPIFY_PRIVACY_DEADLINE_DAYS };
 /** A request expected to move on that has not done so within this long is reported as stuck. */
 export const SHOPIFY_PRIVACY_STUCK_AFTER_MS = 3 * DAY_MS;
 /** How often the requests are counted, and how often the owner is emailed. */
@@ -96,10 +98,17 @@ function day(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
+/** Where the email sends the reader: the staff page, as a full link when the app's address is configured. */
+export function shopifyPrivacyStaffPageLink(appUrl: string = ENV.appUrl): string {
+  const origin = appUrl.trim().replace(/\/+$/, "");
+  return origin ? `${origin}${SHOPIFY_PRIVACY_STAFF_PAGE_PATH}` : `${SHOPIFY_PRIVACY_STAFF_PAGE_PATH} in ReconcileAI`;
+}
+
 /** The owner's message, or null when nothing needs attention. Pure. */
 export function describeShopifyPrivacyAttention(
   groups: ShopifyPrivacyAttentionGroup[],
   now: Date,
+  appUrl: string = ENV.appUrl,
 ): { title: string; content: string; requests: number; overdue: number } | null {
   if (groups.length === 0) return null;
   const requests = groups.reduce((sum, group) => sum + group.requests, 0);
@@ -123,7 +132,7 @@ export function describeShopifyPrivacyAttention(
       ...lines,
       "",
       "Shop redaction completes through a guarded durable worker; jobs that cannot pass its safety checks need manual review.",
-      "Details are in the shopify_privacy_requests table and its job tables.",
+      `Each one, with what it means and what to do, is on the Shopify privacy requests page, where staff can retry or close it: ${shopifyPrivacyStaffPageLink(appUrl)}`,
     ].join("\n"),
     requests,
     overdue,

@@ -41,6 +41,32 @@ export const SHOPIFY_PRIVACY_LEASE_MS = 5 * 60_000;
 export const SHOPIFY_PRIVACY_ARTIFACT_TTL_MS = 7 * 24 * 60 * 60_000;
 
 /**
+ * The longest an export upload may run, counted from before the read that
+ * finds its export still to be written. An upload past it is abandoned, and
+ * the job tries again.
+ *
+ * Without a bound, an upload could land at any time after its export was
+ * deleted, including after a staff retry removed the export's record to build
+ * a new one. Nothing would then ever delete that object.
+ */
+export const SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS = 60_000;
+
+/**
+ * How long after an export's object was deleted every upload of it has landed
+ * or been abandoned. The deadline, plus a margin for clock differences between
+ * instances and for storage committing a body that arrived just before the
+ * abort. A staff retry removes a deleted export's record only after this.
+ */
+export const SHOPIFY_PRIVACY_UPLOAD_SETTLE_MS = SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS + 2 * 60_000;
+
+class PrivacyUploadDeadlineError extends Error {
+  constructor() {
+    super("privacy_upload_deadline_exceeded");
+    this.name = "PrivacyUploadDeadlineError";
+  }
+}
+
+/**
  * The expiry of an export that is being DISCARDED: long past on every clock.
  *
  * Workers compare expiries with the time they started, and a stale worker (its
@@ -820,6 +846,10 @@ export async function handleShopifyPrivacyJob(
     return;
   }
 
+  // Bounds this attempt's upload (SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS). Armed
+  // just before the export is read, so the bound covers that read and the upload.
+  const upload = new AbortController();
+  let uploadDeadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const [request] = await db
       .select({ id: shopifyPrivacyRequests.id })
@@ -928,6 +958,7 @@ export async function handleShopifyPrivacyJob(
     }
     const evidenceRows = storedRows.map(({ internalTransactionId: _id, hasRawData: _raw, matchId: _match, ...row }) => row);
 
+    uploadDeadline = setTimeout(() => upload.abort(new PrivacyUploadDeadlineError()), SHOPIFY_PRIVACY_UPLOAD_DEADLINE_MS);
     let [artifact] = await db
       .select()
       .from(shopifyPrivacyArtifacts)
@@ -1002,7 +1033,10 @@ export async function handleShopifyPrivacyJob(
         return;
       }
     } else {
-      await (deps.putObject ?? storagePutPrivate)(artifact.objectKey, bytes, "application/json");
+      upload.signal.throwIfAborted();
+      await (deps.putObject ?? storagePutPrivate)(artifact.objectKey, bytes, "application/json", {
+        abortSignal: upload.signal,
+      });
       const readyWrite = await db
         .update(shopifyPrivacyArtifacts)
         .set({ status: "ready", sha256: digest, sizeBytes: bytes.length })
@@ -1011,6 +1045,11 @@ export async function handleShopifyPrivacyJob(
             eq(shopifyPrivacyArtifacts.requestId, job.requestId),
             eq(shopifyPrivacyArtifacts.organizationId, job.organizationId),
             eq(shopifyPrivacyArtifacts.storeId, job.storeId),
+            // This upload's export, not a newer one: a staff retry replaces a
+            // deleted export's record with a new one under a new object key
+            // (privacyOperations.ts), and a late upload must not mark that one
+            // ready with this upload's digest.
+            eq(shopifyPrivacyArtifacts.objectKey, artifact.objectKey),
             eq(shopifyPrivacyArtifacts.status, "writing"),
             // Not a row made due while this upload ran: another worker may be
             // deleting its object this moment, and `ready` over a deleted
@@ -1094,6 +1133,8 @@ export async function handleShopifyPrivacyJob(
     }
     const outcome = await setFailure(db, job, "worker_failed", now);
     if (outcome === "retry") throw new Error("Shopify privacy job retry required");
+  } finally {
+    clearTimeout(uploadDeadline);
   }
 }
 
@@ -1196,6 +1237,7 @@ async function discardUndeliveredArtifact(
           eq(shopifyPrivacyArtifacts.requestId, job.requestId),
           eq(shopifyPrivacyArtifacts.organizationId, job.organizationId),
           eq(shopifyPrivacyArtifacts.storeId, job.storeId),
+          eq(shopifyPrivacyArtifacts.objectKey, artifact.objectKey),
           eq(shopifyPrivacyArtifacts.status, artifact.status),
           eq(shopifyPrivacyArtifacts.deliveryStatus, "pending"),
         ),
@@ -1321,6 +1363,13 @@ class DeliveryNotConfirmedError extends Error {
 export type PrivacyDeliveryOutcome = "completed" | "already_completed" | "not_confirmed";
 
 /**
+ * The export whose bytes were sent: its request and, by its object key, which
+ * export of that request. A staff retry can give a request a new export, so the
+ * request alone does not say which one was delivered.
+ */
+export type ServedPrivacyArtifact = Pick<AuthorizedPrivacyArtifact, "requestId" | "organizationId" | "storeId" | "objectKey">;
+
+/**
  * Record that the artifact was DELIVERED — called only after its bytes were
  * written to the network in full — then destroy the selectors and complete
  * the request.
@@ -1332,7 +1381,7 @@ export type PrivacyDeliveryOutcome = "completed" | "already_completed" | "not_co
  */
 export async function confirmPrivacyArtifactDelivery(
   db: Db,
-  artifact: AuthorizedPrivacyArtifact,
+  artifact: ServedPrivacyArtifact,
   actorId: number,
   now: Date,
 ): Promise<PrivacyDeliveryOutcome> {
@@ -1346,6 +1395,10 @@ export async function confirmPrivacyArtifactDelivery(
             eq(shopifyPrivacyArtifacts.requestId, artifact.requestId),
             eq(shopifyPrivacyArtifacts.organizationId, artifact.organizationId),
             eq(shopifyPrivacyArtifacts.storeId, artifact.storeId),
+            // The export whose bytes were served. After a staff retry the
+            // request's record names a newer export; delivering an old one must
+            // not be recorded as delivering that.
+            eq(shopifyPrivacyArtifacts.objectKey, artifact.objectKey),
             eq(shopifyPrivacyArtifacts.recipientUserId, actorId),
             eq(shopifyPrivacyArtifacts.status, "ready"),
             eq(shopifyPrivacyArtifacts.deliveryStatus, "pending"),
@@ -1360,6 +1413,7 @@ export async function confirmPrivacyArtifactDelivery(
               eq(shopifyPrivacyArtifacts.requestId, artifact.requestId),
               eq(shopifyPrivacyArtifacts.organizationId, artifact.organizationId),
               eq(shopifyPrivacyArtifacts.storeId, artifact.storeId),
+              eq(shopifyPrivacyArtifacts.objectKey, artifact.objectKey),
             ),
           )
           .limit(1);
@@ -1482,6 +1536,12 @@ export async function authorizeAndReadPrivacyArtifact(
         eq(shopifyPrivacyArtifacts.requestId, deps.artifact.requestId),
         eq(shopifyPrivacyArtifacts.organizationId, deps.artifact.organizationId),
         eq(shopifyPrivacyArtifacts.storeId, deps.artifact.storeId),
+        // The export being served. A slow download of an old export can finish
+        // after a staff retry has replaced its record with a new one
+        // (privacyOperations.ts). The new export was handed to nobody, and
+        // marking it served would make expiry report it as served but never
+        // confirmed.
+        eq(shopifyPrivacyArtifacts.objectKey, deps.artifact.objectKey),
         eq(shopifyPrivacyArtifacts.status, "ready"),
         eq(shopifyPrivacyArtifacts.deliveryStatus, "pending"),
       ),
@@ -1505,7 +1565,7 @@ const DELIVERY_CONFIRMATION_BACKOFF_MS = 500;
  */
 export async function confirmPrivacyArtifactDeliveryWithRetry(
   db: Db,
-  artifact: Pick<AuthorizedPrivacyArtifact, "requestId" | "organizationId" | "storeId">,
+  artifact: ServedPrivacyArtifact,
   actorId: number,
   now: Date,
   deps: { confirm?: typeof confirmPrivacyArtifactDelivery; backoffMs?: number } = {},
@@ -1515,7 +1575,7 @@ export async function confirmPrivacyArtifactDeliveryWithRetry(
   let lastError: unknown;
   for (let attempt = 1; attempt <= DELIVERY_CONFIRMATION_ATTEMPTS; attempt += 1) {
     try {
-      return await confirm(db, artifact as AuthorizedPrivacyArtifact, actorId, now);
+      return await confirm(db, artifact, actorId, now);
     } catch (error) {
       lastError = error;
       if (attempt < DELIVERY_CONFIRMATION_ATTEMPTS) {
@@ -1574,6 +1634,9 @@ export async function cleanupExpiredShopifyPrivacyArtifacts(
             eq(shopifyPrivacyArtifacts.requestId, row.requestId),
             eq(shopifyPrivacyArtifacts.organizationId, row.organizationId),
             eq(shopifyPrivacyArtifacts.storeId, row.storeId),
+            // The export whose object was just deleted, not a newer one a staff
+            // retry has since put in its place.
+            eq(shopifyPrivacyArtifacts.objectKey, row.objectKey),
             eq(shopifyPrivacyArtifacts.status, row.status),
           ),
         );

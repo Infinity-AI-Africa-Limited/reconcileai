@@ -175,6 +175,7 @@ export async function storagePutPrivate(
   relKey: string,
   data: Buffer | Uint8Array | string,
   contentType = "application/octet-stream",
+  options: { abortSignal?: AbortSignal } = {},
 ): Promise<{ key: string }> {
   const { s3, bucket } = getClient();
   const key = normalizeKey(relKey);
@@ -186,6 +187,7 @@ export async function storagePutPrivate(
       ContentType: contentType,
       CacheControl: "no-store",
     }),
+    { abortSignal: options.abortSignal },
   );
   return { key };
 }

@@ -96,6 +96,16 @@ describe("when the owner's message is written", () => {
     expect(message?.title).toBe("Shopify privacy requests need action: 1");
     expect(Object.keys(group()).sort()).toEqual(["oldestReceivedAt", "overdue", "requests", "status", "topic"]);
   });
+
+  it("should send the reader to the staff page, as a full link when the app's address is set", () => {
+    expect(describeShopifyPrivacyAttention([group()], NOW, "https://app.example.com/")?.content).toContain(
+      "where staff can retry or close it: https://app.example.com/admin/shopify-privacy",
+    );
+    expect(describeShopifyPrivacyAttention([group()], NOW, "")?.content).toContain(
+      "where staff can retry or close it: /admin/shopify-privacy in ReconcileAI",
+    );
+    expect(describeShopifyPrivacyAttention([group()], NOW, "")?.content).not.toContain("shopify_privacy_requests table");
+  });
 });
 
 describe("when the deadline check runs", () => {

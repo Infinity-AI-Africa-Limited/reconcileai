@@ -32,6 +32,31 @@ export function isTransactionTooLargeError(error: unknown): boolean {
   return false;
 }
 
+/** MySQL and TiDB: this transaction was chosen as a deadlock's victim. */
+const ER_LOCK_DEADLOCK = 1213;
+/** MySQL and TiDB: a row lock was not granted within the lock wait timeout. */
+const ER_LOCK_WAIT_TIMEOUT = 1205;
+/** TiDB's "Write conflict" (ErrWriteConflict), from an optimistic commit. */
+const TIDB_WRITE_CONFLICT = 9007;
+
+/**
+ * True when the error, or anything it wraps, says another transaction got in
+ * the way: a deadlock, a lock wait that timed out, or TiDB's write conflict.
+ * None is about the work itself. Once the transaction it struck has rolled
+ * back, the same work may be tried again.
+ */
+export function isConcurrentWriteError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current; depth += 1) {
+    if (typeof current !== "object") return false;
+    const { code, errno, cause } = current as { code?: unknown; errno?: unknown; cause?: unknown };
+    if (code === "ER_LOCK_DEADLOCK" || code === "ER_LOCK_WAIT_TIMEOUT") return true;
+    if (errno === ER_LOCK_DEADLOCK || errno === ER_LOCK_WAIT_TIMEOUT || errno === TIDB_WRITE_CONFLICT) return true;
+    current = cause;
+  }
+  return false;
+}
+
 /** True when the error, or anything it wraps, is a unique-key violation. */
 export function isDuplicateKeyError(error: unknown): boolean {
   let current: unknown = error;
