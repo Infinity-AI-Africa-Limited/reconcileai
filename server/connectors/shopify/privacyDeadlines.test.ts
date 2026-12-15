@@ -3,18 +3,15 @@ import { sql, type SQL } from "drizzle-orm";
 import { shopifyPrivacyRequests } from "../../../drizzle/shopify_schema";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  checkShopifyPrivacyDeadlines,
+  checkShopifyPrivacyDeadlinesOncePerDay,
   SHOPIFY_PRIVACY_STATUS_CLASSES,
   describeShopifyPrivacyAttention,
-  resetShopifyPrivacyDeadlineThrottle,
-  runShopifyPrivacyDeadlineCheck,
-  SHOPIFY_PRIVACY_DEADLINE_CHECK_MS,
-  SHOPIFY_PRIVACY_DEADLINE_NOTIFY_MS,
   type ShopifyPrivacyAttentionGroup,
 } from "./privacyDeadlines";
-import { scriptedDb } from "./scriptedDb.testkit";
+import { rowOf, scriptedDb } from "./scriptedDb.testkit";
 
 const REQUESTS = "shopify_privacy_requests";
+const LEASES = "scheduled_work_leases";
 const NOW = new Date("2026-10-05T12:00:00.000Z");
 const DAY = 24 * 60 * 60_000;
 
@@ -30,15 +27,15 @@ function group(overrides: Partial<ShopifyPrivacyAttentionGroup> = {}): ShopifyPr
 }
 
 beforeEach(() => {
-  resetShopifyPrivacyDeadlineThrottle();
   vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 afterEach(() => vi.restoreAllMocks());
 
 describe("when the privacy requests are counted", () => {
   it("should ask for those needing a person, and those stuck for over three days, with Shopify's 30-day cutoff", async () => {
     const fake = scriptedDb({ select: { [REQUESTS]: [[]] } });
-    await checkShopifyPrivacyDeadlines({ email: false }, { db: fake.db as never, now: () => NOW });
+    await checkShopifyPrivacyDeadlinesOncePerDay({ db: fake.db as never, now: () => NOW });
 
     const where = fake.ops.find((op) => op.kind === "select" && op.table === REQUESTS)?.where;
     expect(where?.params).toEqual([
@@ -98,62 +95,70 @@ describe("when the owner's message is written", () => {
   });
 });
 
-describe("when the deadline check runs", () => {
+describe("when the deadline check finds requests needing attention", () => {
+  // The claim's own module runs for real here, over the scripted database, so
+  // these assert what each step of the claim sends. The branches where a step
+  // fails are in privacyReminderClaim.test.ts; the race the claim exists for is
+  // proven on real MySQL in privacyReminderOncePerDay.db.test.ts.
   function due(rows: ShopifyPrivacyAttentionGroup[]) {
-    return scriptedDb({ select: { [REQUESTS]: [rows, rows, rows, rows, rows] } });
+    return scriptedDb({ select: { [REQUESTS]: [rows] } });
   }
 
-  it("should log the counts and email the owner when asked to", async () => {
+  it("should log the counts, claim today's UTC date for 30 minutes, email, then keep the claim for two days", async () => {
+    const fake = due([group({ overdue: 1 })]);
     const notify = vi.fn(async () => true);
-    const result = await checkShopifyPrivacyDeadlines({ email: true }, { db: due([group({ overdue: 1 })]).db as never, now: () => NOW, notify });
-    expect(result).toEqual({ requests: 1, overdue: 1, notified: true });
+
+    const result = await checkShopifyPrivacyDeadlinesOncePerDay({ db: fake.db as never, now: () => NOW, notify });
+
+    expect(result).toEqual({ claimed: true, requests: 1, overdue: 1, notified: true });
     expect(notify).toHaveBeenCalledTimes(1);
     expect(console.error).toHaveBeenCalledWith(expect.any(String), { code: "shopify_privacy_overdue", requests: 1, overdue: 1 });
+    const [claim] = fake.writes("insert", LEASES);
+    expect(rowOf(claim)).toMatchObject({
+      workKey: "shopify:privacy-reminder:2026-10-05",
+      expiresAt: new Date(NOW.getTime() + 30 * 60_000),
+    });
+    const [kept] = fake.writes("update", LEASES);
+    expect(rowOf(kept)).toEqual({ expiresAt: new Date(NOW.getTime() + 2 * DAY) });
+    // Kept only while it is still this run's claim.
+    expect(kept?.where?.params).toEqual(["shopify:privacy-reminder:2026-10-05", rowOf(claim)?.leaseId]);
   });
 
-  it("should not fail when the email cannot be sent", async () => {
+  it("should then delete only this reminder's claims that expired over a day ago", async () => {
+    const fake = due([group()]);
+
+    await checkShopifyPrivacyDeadlinesOncePerDay({ db: fake.db as never, now: () => NOW, notify: async () => true });
+
+    const [cleanup] = fake.writes("delete", LEASES);
+    expect(cleanup?.where?.sql).toContain(" like ");
+    expect(cleanup?.where?.params).toEqual(["2026-10-04 12:00:00.000", "shopify:privacy-reminder:%"]);
+  });
+
+  it("should give the day back, by this run's claim only, when the email cannot be sent", async () => {
+    const fake = due([group()]);
     const notify = vi.fn(async () => { throw new Error("resend down"); });
-    const result = await checkShopifyPrivacyDeadlines({ email: true }, { db: due([group()]).db as never, now: () => NOW, notify });
-    expect(result.notified).toBe(false);
+
+    const result = await checkShopifyPrivacyDeadlinesOncePerDay({ db: fake.db as never, now: () => NOW, notify });
+
+    expect(result).toEqual({ claimed: true, requests: 1, overdue: 0, notified: false });
+    const [claim] = fake.writes("insert", LEASES);
+    const deletes = fake.writes("delete", LEASES);
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]?.where?.params).toEqual(["shopify:privacy-reminder:2026-10-05", rowOf(claim)?.leaseId]);
+    expect(fake.writes("update", LEASES)).toEqual([]);
+    expect(console.error).toHaveBeenCalledWith(expect.any(String), { code: "shopify_privacy_reminder_not_sent", requests: 1 });
   });
+});
 
-  it("should count at most hourly and email at most daily, retrying an email that was not sent", async () => {
-    const fake = due([group()]);
+describe("when the deadline check finds nothing needing attention", () => {
+  it("should neither claim the day nor email, so a request that needs a person later today is still emailed", async () => {
+    const fake = scriptedDb({ select: { [REQUESTS]: [[]] } });
     const notify = vi.fn(async () => true);
-    let clock = NOW.getTime();
-    const deps = { db: fake.db as never, now: () => new Date(clock), notify };
 
-    await runShopifyPrivacyDeadlineCheck(deps);
-    expect(notify).toHaveBeenCalledTimes(1);
+    const result = await checkShopifyPrivacyDeadlinesOncePerDay({ db: fake.db as never, now: () => NOW, notify });
 
-    clock += SHOPIFY_PRIVACY_DEADLINE_CHECK_MS - 1;
-    await runShopifyPrivacyDeadlineCheck(deps); // inside the hour: not even counted
-    expect(fake.ops.filter((op) => op.table === REQUESTS)).toHaveLength(1);
-
-    clock += 1;
-    await runShopifyPrivacyDeadlineCheck(deps); // counted again, but no second email today
-    expect(fake.ops.filter((op) => op.table === REQUESTS)).toHaveLength(2);
-    expect(notify).toHaveBeenCalledTimes(1);
-
-    clock = NOW.getTime() + SHOPIFY_PRIVACY_DEADLINE_NOTIFY_MS;
-    notify.mockResolvedValueOnce(false); // the day's email fails…
-    await runShopifyPrivacyDeadlineCheck(deps);
-    clock += SHOPIFY_PRIVACY_DEADLINE_CHECK_MS;
-    await runShopifyPrivacyDeadlineCheck(deps); // …and is retried at the next hourly check
-    expect(notify).toHaveBeenCalledTimes(3);
-  });
-
-  it("should count again at the next sweep when a count fails, not an hour later", async () => {
-    const fake = due([group()]);
-    const notify = vi.fn(async () => true);
-    let clock = NOW.getTime();
-    await expect(runShopifyPrivacyDeadlineCheck({ db: null, now: () => new Date(clock), notify })).rejects.toThrow(
-      "Database unavailable",
-    );
-
-    clock += 30_000; // the privacy sweep's next pass
-    await runShopifyPrivacyDeadlineCheck({ db: fake.db as never, now: () => new Date(clock), notify });
-    expect(fake.ops.filter((op) => op.table === REQUESTS)).toHaveLength(1);
-    expect(notify).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ claimed: false, requests: 0, overdue: 0, notified: false });
+    expect(notify).not.toHaveBeenCalled();
+    expect(fake.ops.filter((op) => op.table === LEASES)).toEqual([]);
   });
 });
