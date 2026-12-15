@@ -8,8 +8,18 @@
  * moment, exactly one gets it, whether the lease is new or has expired.
  *
  * Other test files share this table and run beside this one. This file's keys
- * carry a per-run suffix, and its cleanup case uses dates no other file's rows
- * or cleanups reach (see that case).
+ * start with a per-run prefix. Every cleanup, here and in the code the other
+ * files test, deletes only the keys under one prefix: deleteExpiredWorkLeases
+ * has no other form. So no file's cleanup reaches another file's rows, however
+ * their synthetic dates compare.
+ *
+ * Until December 2026 one cleanup deleted every kind: SHOPLINE's daily
+ * reminder's, which in its test (gdprReminderOncePerDay.db.test.ts, June 1975)
+ * reached every lease that expired before mid-June 1975. Every other file
+ * sharing the table had to date its rows later. A second cleanup of that kind
+ * could have had no safe dates at all: whichever of the two ran in the later
+ * era deleted the other's live claims mid-test, and both reminder tests assert
+ * that a live claim refuses a second email.
  */
 import crypto from "node:crypto";
 import { eq, inArray, like } from "drizzle-orm";
@@ -126,11 +136,9 @@ describe.runIf(localDatabase)("when scheduled work leases are taken in MySQL", (
   });
 
   describe("when expired leases are cleaned up", () => {
-    it("should delete those that expired before the cutoff and keep the rest", async () => {
-      // Dates chosen so no other file's rows or cleanups interfere. The GDPR
-      // reminder test cleans up before 1975, so it may delete `old` first; the
-      // assertion is by key, not by count, for that reason. No cleanup anywhere
-      // reaches 2037, and this file's cutoff (1971) reaches no other file's rows.
+    it("should delete this kind's leases that expired before the cutoff and keep the rest", async () => {
+      // Every other row under this file's prefix expires around the real now,
+      // and no other file's cleanup can reach these, so the count is exact.
       const old = key("expired-1970");
       const live = key("expires-2037");
       await (db as unknown as MySql2Database).insert(scheduledWorkLeases).values([
@@ -138,13 +146,53 @@ describe.runIf(localDatabase)("when scheduled work leases are taken in MySQL", (
         { workKey: live, leaseId: "live", expiresAt: new Date("2037-06-01T00:00:00Z") },
       ]);
 
-      await deleteExpiredWorkLeases(db, new Date("1971-01-01T00:00:00Z"));
+      expect(await deleteExpiredWorkLeases(db, new Date("1971-01-01T00:00:00Z"), prefix)).toBe(1);
 
       const left = await (db as unknown as MySql2Database)
         .select({ workKey: scheduledWorkLeases.workKey })
         .from(scheduledWorkLeases)
         .where(inArray(scheduledWorkLeases.workKey, [old, live]));
       expect(left.map((row) => row.workKey)).toEqual([live]);
+    });
+
+    it("should delete under a key prefix only, taking `%` and `_` in it literally", async () => {
+      // No other cleanup can reach these rows (see the header), and this file's
+      // first one is over before 2001, so the count is exact.
+      const expired = new Date("2001-06-01T00:00:00Z");
+      const scoped = key("scoped_%:");
+      const rows = {
+        inside: `${scoped}expired`,
+        insideLive: `${scoped}live`,
+        outside: key("other:expired"),
+        // Each matches the prefix only if `_` or `%` in it acts as a wildcard.
+        underscoreMatchesAnything: key("scopedX%:expired"),
+        percentMatchesAnything: key("scoped_XYZ:expired"),
+      };
+      await (db as unknown as MySql2Database).insert(scheduledWorkLeases).values([
+        { workKey: rows.inside, leaseId: "inside", expiresAt: expired },
+        { workKey: rows.insideLive, leaseId: "inside-live", expiresAt: new Date("2037-06-01T00:00:00Z") },
+        { workKey: rows.outside, leaseId: "outside", expiresAt: expired },
+        { workKey: rows.underscoreMatchesAnything, leaseId: "underscore", expiresAt: expired },
+        { workKey: rows.percentMatchesAnything, leaseId: "percent", expiresAt: expired },
+      ]);
+
+      const deleted = await deleteExpiredWorkLeases(db, new Date("2002-01-01T00:00:00Z"), scoped);
+
+      expect(deleted).toBe(1);
+      const left = await (db as unknown as MySql2Database)
+        .select({ workKey: scheduledWorkLeases.workKey })
+        .from(scheduledWorkLeases)
+        .where(inArray(scheduledWorkLeases.workKey, Object.values(rows)));
+      expect(left.map((row) => row.workKey).sort()).toEqual(
+        [rows.insideLive, rows.outside, rows.underscoreMatchesAnything, rows.percentMatchesAnything].sort(),
+      );
+    });
+
+    it("should refuse an empty prefix, which would delete every kind's", async () => {
+      // The cutoff is the epoch, which no TIMESTAMP precedes: were the empty
+      // prefix let through, the statement would still delete nothing of the
+      // other files running beside this one.
+      await expect(deleteExpiredWorkLeases(db, new Date(0), "")).rejects.toThrow(/needs a key prefix/);
     });
   });
 });

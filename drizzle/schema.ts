@@ -2649,13 +2649,17 @@ export type InsertPlatformAuditLog = typeof platformAuditLogs.$inferInsert;
  *
  * Since December 2026 the server runs the SHOPLINE daily batch and webhook
  * check on its own schedule, and the scheduler workflow still calls the same
- * handlers. So two runs can overlap. Two uses:
+ * handlers. So two runs can overlap. Three uses:
  * - A store's webhook check holds `shopline:webhooks:store:<id>` while it lists
  *   the store's subscriptions and registers what is missing. Two checks that
  *   both listed before either registered would register a topic twice, and
  *   SHOPLINE would then deliver each of its events twice.
  * - The daily GDPR reminder takes `shopline:gdpr-reminder:<UTC day>`, and keeps
  *   it once the email is sent, so the owner gets one reminder a day.
+ * - The Shopify privacy-deadline email takes `shopify:privacy-reminder:<UTC day>`
+ *   when a request needs attention, and keeps it once the email is sent. Every
+ *   process counts the requests hourly, so without it every instance, and every
+ *   restart, would email the owner again.
  *
  * A lease that expires is taken over by the next claimant, so a process that
  * dies holding one blocks nothing for longer than its time to live.

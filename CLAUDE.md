@@ -2440,6 +2440,43 @@ Railway PR or staging environment copies them.
 - Moving production off Railway's `production` environment turns every gated
   timer off. Each logs why it did not start.
 
+**The Shopify privacy-deadline email goes out at most once per UTC day (since
+December 2026).** The privacy recovery loop counts the Shopify privacy requests
+that need a person, or have stopped moving, hourly in each process, and logs
+them every time (`shopify_privacy_overdue`, `shopify_privacy_needs_action`).
+Only the owner's email is limited, by a claim on the UTC day in
+`scheduled_work_leases` (`checkShopifyPrivacyDeadlinesOncePerDay`,
+`connectors/shopify/privacyDeadlines.ts`):
+
+- **Taken only when something needs attention**, and kept once the email is sent.
+  Unlike SHOPLINE's reminder (§2B.7), nothing emails a Shopify request when it
+  arrives, so a day with nothing to report claims nothing, and a request that
+  needs a person later that day is still emailed.
+- **Given back when the email is not sent**, so the next hourly check, in any
+  process, tries again (`shopify_privacy_reminder_not_sent`).
+- Until this change each process remembered only its own email: every instance
+  sent one a day, and every restart or deploy sent another.
+  `privacyReminderOncePerDay.db.test.ts` runs two checks at once on real MySQL;
+  without the claim, the owner gets two emails.
+- **Not exactly once**, in the same two cases as SHOPLINE's reminder: search the
+  log for `shopify_privacy_reminder_keep_failed` and
+  `shopify_privacy_reminder_claim_lost`.
+- **Every process that runs the check against production's database shares
+  the claim.** A laptop or staging copy holding production's `.env` that sends
+  first, wherever its own settings send email, leaves production sending none
+  that day. One that cannot send gives the day back. The check runs only inside
+  the privacy recovery loop, so whether such a copy runs it at all is that
+  loop's gate (above).
+- **Each daily reminder's cleanup deletes only its own expired claims**
+  (`shopify:privacy-reminder:`, `shopline:gdpr-reminder:`).
+  `deleteExpiredWorkLeases` requires a key prefix and refuses an empty one.
+  - Until December 2026 SHOPLINE's deleted every kind, so a test sharing the
+    table on synthetic dates had to date its rows after mid-June 1975. Run
+    beside SHOPLINE's test, an unscoped Shopify cleanup deleted that test's live
+    claims in 20 runs of 20.
+  - A store's webhook lease needs no cleanup: its key is per store, and the
+    store's next check reuses the row.
+
 ---
 
 ## 13. Prototype Gaps — Now Mostly Closed

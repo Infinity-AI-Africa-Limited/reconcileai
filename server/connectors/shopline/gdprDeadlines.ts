@@ -156,9 +156,12 @@ export const SHOPLINE_GDPR_REMINDER_SENDING_MS = 30 * 60_000;
  */
 export const SHOPLINE_GDPR_REMINDER_KEPT_MS = 2 * DAY_MS;
 
+/** Every claim on a day's reminder starts with this, and the cleanup below deletes only those. */
+export const SHOPLINE_GDPR_REMINDER_KEY_PREFIX = "shopline:gdpr-reminder:";
+
 /** The claim on one UTC day's reminder. */
 export function shoplineGdprReminderKey(now: Date): string {
-  return `shopline:gdpr-reminder:${day(now)}`;
+  return `${SHOPLINE_GDPR_REMINDER_KEY_PREFIX}${day(now)}`;
 }
 
 /**
@@ -249,13 +252,18 @@ export async function checkShoplineGdprDeadlinesOncePerDay(
       code: "shopline_gdpr_reminder_claim_lost",
     });
   }
-  // Once a day is often enough to keep the table small.
-  await deleteExpiredWorkLeases(db, new Date(now.getTime() - DAY_MS)).catch((error: unknown) => {
-    console.warn("[shopline-gdpr] could not delete expired work leases", {
-      code: "scheduled_work_lease_cleanup_failed",
-      ...loggableError(error),
-    });
-  });
+  // Once a day is often enough to keep the table small. Only this reminder's
+  // own claims: every kind of lease cleans up its own (scheduledWorkLease.ts),
+  // so this reaches neither the webhook leases nor the rows of tests that share
+  // the table on synthetic dates.
+  await deleteExpiredWorkLeases(db, new Date(now.getTime() - DAY_MS), SHOPLINE_GDPR_REMINDER_KEY_PREFIX).catch(
+    (error: unknown) => {
+      console.warn("[shopline-gdpr] could not delete expired work leases", {
+        code: "scheduled_work_lease_cleanup_failed",
+        ...loggableError(error),
+      });
+    },
+  );
   return { claimed: true, ...result };
 }
 

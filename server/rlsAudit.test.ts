@@ -256,9 +256,10 @@ const CLASSIFICATION: Record<string, TenancyClass> = {
   // Holds a lease id and expiry only; no tenant data, and it exists before any tenant does.
   shopify_install_leases: "global",
   // Platform leases on scheduled work (server/scheduledWorkLease.ts): one SHOPLINE
-  // store's webhook check at a time, and one GDPR reminder per UTC day. A key
-  // names the work (an internal store id at most), a lease id and an expiry;
-  // no tenant data, and the platform's schedules, not a tenant, own each row.
+  // store's webhook check at a time, one SHOPLINE GDPR reminder and one Shopify
+  // privacy-deadline email per UTC day. A key names the work (an internal store
+  // id at most), a lease id and an expiry; no tenant data, and the platform's
+  // schedules, not a tenant, own each row.
   scheduled_work_leases: "global",
 
   // Tenant infrastructure (this hardening work)
