@@ -713,14 +713,16 @@ The rules now:
     day after this deploys: until then syncs still file copies, and it refuses
     while any copy it would dismiss is under 24 hours old.
 
-> ⏭ **Owed once, after this merges: re-read the October 2026 outage.** SHOPLINE
-> syncs failed from 2026-10-26 08:07 UTC until 2026-10-29, and the code running
-> at recovery moved every store's watermark past the gap, which migration 0118
-> copies into `syncedThroughAt`. Run `SHOPLINE scheduled sync` with target
-> `syncCycle` and `catch_up_from` = `2026-10-26T02:35:00Z` (just before the last
-> green run, 02:40 UTC), then check each store's `steps` and `caughtUp`.
-> `catch_up_from` refuses anything over 90 days old, so this must happen
-> **before 2027-01-24**. Delete this note once it has run.
+> ✅ **The October 2026 outage was re-read on 2026-12-14** (workflow run
+> 49359821979, `catch_up_from` = `2026-10-26T02:35:00Z`, just before the last
+> green run). Both stores were rewound and walked forward. Both were caught up
+> by the second poll after it, and no step failed.
+> - The walk fetched 7 orders, all for `slapptest`, between 27 October and
+>   18 November. It found no payments or payouts and raised no exceptions.
+> - **Whether any of the 7 were new is not known.** The poll reports orders
+>   fetched, not orders newly recorded, and ingest skips the ones it already
+>   holds. That store's order rows created on 2026-12-14 between 18:26 and
+>   18:28 UTC would answer it.
 
 ### 2B.8 Frontend Pages
 
