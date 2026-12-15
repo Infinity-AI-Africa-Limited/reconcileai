@@ -663,7 +663,9 @@ async function startServer(app: express.Express, server: Server) {
   }));
 
   // ── SHOPLINE Scheduled Sync Handlers ────────────────────────────────────────
-  // POST /api/scheduled/shoplineSyncCycle — 15-min incremental sync for all stores
+  // POST /api/scheduled/shoplineSyncCycle — an operator's manual run of the
+  // 15-minute poll, answered with its per-store report. The server schedules
+  // the poll itself (connectors/shopline/scheduledPoll.ts).
   app.post("/api/scheduled/shoplineSyncCycle", asyncHandler(async (req, res) => {
     if (!(await syncAuthorized(req))) return res.status(403).json({ error: "forbidden" });
     const { handleShoplineSyncCycle } = await import("../connectors/shopline/scheduledSync");
@@ -845,6 +847,15 @@ async function startServer(app: express.Express, server: Server) {
   runBackgroundWork(() => import("../connectors/shopline/realtimeSync")
     .then((r) => r.startShoplineRealtimeWorker())
     .catch((e) => console.error("[boot] SHOPLINE realtime worker unavailable:", loggableError(e))));
+
+  // The SHOPLINE 15-minute poll, the safety net behind its webhooks. The server
+  // schedules it: GitHub's cron, which used to, delivered a fraction of its
+  // ticks. With Redis it is one chain of delayed jobs that every instance shares,
+  // never two polls at once; without, a timer in this process. Starts only when
+  // SHOPLINE app credentials are configured; awaits no Redis connection.
+  runBackgroundWork(() => import("../connectors/shopline/scheduledPoll")
+    .then((p) => { p.startShoplinePollLoop(); })
+    .catch((e) => console.error("[boot] SHOPLINE scheduled poll unavailable:", loggableError(e))));
 
   // Outbound webhook deliveries and Shopify manual syncs retained in Redis
   // through a restart resume now, not when the next one is dispatched or

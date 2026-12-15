@@ -18,7 +18,13 @@ vi.mock("../db", () => ({
   createAuditLog: vi.fn(async () => {}),
 }));
 vi.mock("../_core/env", () => ({
-  ENV: { appUrl: "", shopifyClientId: "test-only-id", shopifyClientSecret: "test-only-secret" },
+  ENV: {
+    appUrl: "",
+    shopifyClientId: "test-only-id",
+    shopifyClientSecret: "test-only-secret",
+    shoplineAppKey: "test-only-key",
+    shoplineAppSecret: "test-only-secret",
+  },
 }));
 vi.mock("../_core/notification", () => ({ notifyOwner: vi.fn(async () => {}) }));
 vi.mock("../emailReportService", () => ({ sendReconciliationReport: vi.fn(async () => {}) }));
@@ -44,6 +50,7 @@ vi.mock("../connectors/shopify/privacyDeadlines", () => ({ runShopifyPrivacyDead
 vi.mock("../connectors/shopify/evidenceRetention", () => ({ runShopifyScopeAEvidenceRetentionIfDue: deps.retention }));
 vi.mock("../connectors/shopify/syncOrchestrator", () => ({ runShopifyOrderSyncToNow: vi.fn() }));
 vi.mock("../connectors/shopify/storeClassification", () => ({ recheckShopifyStoreClassifications: vi.fn() }));
+vi.mock("../connectors/shopline/scheduledSync", () => ({ runShoplinePoll: vi.fn() }));
 
 const PRODUCTION = { NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "production" };
 
@@ -57,10 +64,11 @@ async function loadProducers() {
   const demo = await import("../demoTimelineRoll");
   const privacy = await import("../connectors/shopify/privacyQueue");
   const backstop = await import("../connectors/shopify/orderBackstop");
-  return { ...lifecycle, scheduler, sftp, bucket, sla, due, demo, privacy, backstop };
+  const shoplinePoll = await import("../connectors/shopline/scheduledPoll");
+  return { ...lifecycle, scheduler, sftp, bucket, sla, due, demo, privacy, backstop, shoplinePoll };
 }
 type Producers = Awaited<ReturnType<typeof loadProducers>>;
-type ProducerName = "scheduler" | "sftp" | "bucket" | "sla" | "due" | "demo" | "privacy" | "backstop";
+type ProducerName = "scheduler" | "sftp" | "bucket" | "sla" | "due" | "demo" | "privacy" | "backstop" | "shoplinePoll";
 
 function start(producers: Producers, name: ProducerName, run: () => Promise<unknown> = async () => {}) {
   switch (name) {
@@ -72,14 +80,17 @@ function start(producers: Producers, name: ProducerName, run: () => Promise<unkn
     case "demo": return producers.demo.startDemoTimelineRoll(PRODUCTION);
     case "privacy": return producers.privacy.startShopifyPrivacyRecoveryLoop(1_000);
     case "backstop": return producers.backstop.startShopifyOrderBackstopLoop({ run, firstDelayMs: 1_000, intervalMs: 1_000 });
+    case "shoplinePoll": return producers.shoplinePoll.startShoplinePollLoop({ tick: run, firstDelayMs: 1_000, intervalMs: 1_000 });
   }
 }
 
-const producers: ProducerName[] = ["scheduler", "sftp", "bucket", "sla", "due", "demo", "privacy", "backstop"];
+const producers: ProducerName[] = ["scheduler", "sftp", "bucket", "sla", "due", "demo", "privacy", "backstop", "shoplinePoll"];
+/** Producers whose first run waits on a delay, before their recurring timer exists. */
+const delayedStart: ProducerName[] = ["demo", "backstop", "shoplinePoll"];
 const immediateProducers: ProducerName[] = ["scheduler", "sftp", "sla", "due", "privacy"];
 const triggerMs: Record<ProducerName, number> = {
   scheduler: 1_000, sftp: 60_000, bucket: 60_000, sla: 60_000,
-  due: 1_000, demo: 60_000, privacy: 1_000, backstop: 1_000,
+  due: 1_000, demo: 60_000, privacy: 1_000, backstop: 1_000, shoplinePoll: 1_000,
 };
 
 function controlled() {
@@ -91,7 +102,7 @@ function controlled() {
 function holdNextCallback(name: ProducerName, pending: Promise<void>) {
   if (name === "scheduler") deps.getDueScheduledTasks.mockImplementationOnce(async () => { await pending; return []; });
   else if (name === "privacy") deps.dispatch.mockImplementationOnce(() => pending);
-  else if (name !== "backstop") deps.getDb.mockImplementationOnce(async () => { await pending; return null; });
+  else if (name !== "backstop" && name !== "shoplinePoll") deps.getDb.mockImplementationOnce(async () => { await pending; return null; });
 }
 
 beforeEach(() => {
@@ -142,7 +153,7 @@ describe("when producer modules are imported", () => {
 });
 
 describe("when producer startup arrives after the maintenance fence", () => {
-  it("should refuse all eight hooks even when their stop registration arrives late", async () => {
+  it("should refuse every hook even when their stop registration arrives late", async () => {
     const lifecycle = await import("./lifecycle");
     lifecycle.applicationLifecycle.beginDrain();
     const loaded = await loadProducers();
@@ -159,7 +170,7 @@ describe("when producer startup arrives after the maintenance fence", () => {
 });
 
 describe("when all producers are stopped for maintenance", () => {
-  it("should clear every recurring timer and all initial demo/backstop delays, including repeated starts", async () => {
+  it("should clear every recurring timer and every initial delay, including repeated starts", async () => {
     const loaded = await loadProducers();
     const run = vi.fn(async () => {});
     for (const name of producers) start(loaded, name, run);
@@ -186,7 +197,7 @@ describe.each(producers)("when a queued %s trigger fires after the maintenance f
     const run = vi.fn(async () => {});
     start(loaded, name, run);
     await vi.advanceTimersByTimeAsync(0);
-    const callback = name === "demo" || name === "backstop"
+    const callback = delayedStart.includes(name)
       ? delays.mock.calls[0]?.[0]
       : intervals.mock.calls[0]?.[0];
     expect(typeof callback).toBe("function");
@@ -270,11 +281,11 @@ describe("when an admitted scheduler tick is waiting to retry", () => {
   });
 });
 
-describe("when the first Shopify backstop callback initiates drain", () => {
+describe.each(["backstop", "shoplinePoll"] as const)("when the first %s callback initiates drain", name => {
   it("should not create its recurring interval after the stop callback has already run", async () => {
     const loaded = await loadProducers();
     const run = vi.fn(async () => { loaded.applicationLifecycle.beginDrain(); });
-    start(loaded, "backstop", run);
+    start(loaded, name, run);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(run).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
