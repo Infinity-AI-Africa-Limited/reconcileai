@@ -4,6 +4,7 @@ import { getDb } from "./db";
 import { loggableError } from "./dbErrors";
 import { recordElapsedDeadline } from "./exceptionWorkflowDeadline";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
+import { deployedProductionServiceOrOnPremise } from "./deployedService";
 
 export { DUE_DATE_ELAPSED_NOTE } from "./exceptionWorkflowDeadline";
 
@@ -64,11 +65,21 @@ const LOCKED_WORKFLOW_FIELDS = {
   status: exceptionWorkflows.status,
 } as const;
 
-/** A timer runs only in the actual production service; the data state is recoverable across a restart. */
+/**
+ * Where the monitor runs: the deployed production service or a bank's
+ * on-premise install (deployedService.ts). The data state is recoverable across
+ * a restart, so a process that does not run it loses nothing.
+ *
+ * Until December 2026 this asked only for NODE_ENV=production, which `pnpm
+ * start` sets on any machine and a Railway PR or staging environment copies.
+ * Either, holding production's DATABASE_URL, would have escalated production's
+ * overdue exceptions, and withdrawn approvals the customer's rules void, from
+ * unmerged code.
+ */
 export function dueMonitorEnabledHere(env: NodeJS.ProcessEnv = process.env): { enabled: boolean; reason: string } {
-  if (env.VITEST) return { enabled: false, reason: "test process" };
-  if (env.NODE_ENV !== "production") return { enabled: false, reason: "not a production service" };
-  return { enabled: true, reason: "production service" };
+  const here = deployedProductionServiceOrOnPremise(env);
+  if (!here.deployed) return { enabled: false, reason: here.reason };
+  return { enabled: true, reason: "production service or on-premise install" };
 }
 
 async function expireOne(

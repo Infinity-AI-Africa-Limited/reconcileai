@@ -34,6 +34,7 @@ import { normalizeOrigin } from "@shared/appOrigin";
 import { ENV } from "./_core/env";
 import { loggableError } from "./dbErrors";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
+import { deployedProductionServiceOrOnPremise } from "./deployedService";
 
 // SLA thresholds in hours
 const SLA_WARNING_THRESHOLD = 20; // Yellow alert
@@ -321,9 +322,19 @@ applicationLifecycle.registerStop(() => {
 /**
  * Start SLA monitoring with periodic checks
  * @param intervalMinutes How often to check for SLA breaches (default: 60 minutes)
+ *
+ * Only in the deployed production service or a bank's on-premise install
+ * (deployedService.ts). Anywhere else, a laptop whose `.env` names production's
+ * database or a Railway PR environment that copied it, it would email the owner
+ * about production's tenants from unmerged code, beside production's own alert.
  */
-export function startSLAMonitoring(intervalMinutes: number = 60): NodeJS.Timeout | null {
+export function startSLAMonitoring(intervalMinutes: number = 60, env: NodeJS.ProcessEnv = process.env): NodeJS.Timeout | null {
   if (!applicationLifecycle.isAcceptingWork()) return null;
+  const here = deployedProductionServiceOrOnPremise(env);
+  if (!here.deployed) {
+    if (!env.VITEST) console.log(`[SLA Monitor] not started: ${here.reason}`);
+    return null;
+  }
   console.log(`[SLA Monitor] Starting with ${intervalMinutes}-minute interval`);
 
   // Run immediately on start

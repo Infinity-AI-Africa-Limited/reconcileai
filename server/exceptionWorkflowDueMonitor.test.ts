@@ -212,19 +212,48 @@ describe("when a sweep is limited to one tenant", () => {
 });
 
 describe("when the due monitor is started", () => {
-  it("should run only in the deployed production service", () => {
-    expect(dueMonitorEnabledHere({ VITEST: "true", NODE_ENV: "production" })).toEqual({ enabled: false, reason: "test process" });
-    expect(dueMonitorEnabledHere({ NODE_ENV: "development" })).toEqual({ enabled: false, reason: "not a production service" });
-    expect(dueMonitorEnabledHere({ NODE_ENV: "production" })).toEqual({ enabled: true, reason: "production service" });
+  const ENABLED = { enabled: true, reason: "production service or on-premise install" };
+
+  it("should run in the deployed production service and in an on-premise install", () => {
+    expect(dueMonitorEnabledHere({ NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "production" })).toEqual(ENABLED);
+    expect(dueMonitorEnabledHere({ NODE_ENV: "production", DEPLOYMENT_MODE: "on_premise" })).toEqual(ENABLED);
   });
 
-  it("should not create a timer in a test or development process", () => {
+  it("should not run elsewhere, even where NODE_ENV is production", () => {
+    // `pnpm start` sets NODE_ENV=production on any machine, and a Railway PR
+    // or staging environment copies it. Either can hold production's
+    // DATABASE_URL, and the monitor escalates overdue exceptions and can
+    // withdraw their approvals.
+    for (const env of [
+      { NODE_ENV: "production" },
+      { NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "pr-251" },
+      { NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "staging" },
+      { NODE_ENV: "development" },
+    ]) {
+      expect(dueMonitorEnabledHere(env)).toEqual({
+        enabled: false,
+        reason: expect.stringContaining("not the deployed production service"),
+      });
+    }
+    expect(dueMonitorEnabledHere({ VITEST: "true", NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "production" }))
+      .toEqual({ enabled: false, reason: "under test" });
+  });
+
+  it("should not create a timer in a test, development or PR process", () => {
     vi.useFakeTimers();
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       expect(startExceptionWorkflowDueMonitor({ VITEST: "true", NODE_ENV: "production" })).toBeNull();
       expect(startExceptionWorkflowDueMonitor({ NODE_ENV: "development" })).toBeNull();
+      expect(startExceptionWorkflowDueMonitor({ NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "pr-251", VITEST: "true" })).toBeNull();
       expect(vi.getTimerCount()).toBe(0);
+      // Only the process that is not a test run says why.
+      expect(logged).toHaveBeenCalledTimes(1);
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringMatching(/^\[exception-workflow-due-monitor\] not started: not the deployed production service/),
+      );
     } finally {
+      logged.mockRestore();
       vi.useRealTimers();
     }
   });

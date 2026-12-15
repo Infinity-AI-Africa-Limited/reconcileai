@@ -100,6 +100,11 @@ In `on_premise` mode:
 - The server **refuses to start** if it detects a leaky config (Forge key set, or an external
   `DIRECT_LLM_API_URL`). The enforced posture is logged at boot and exposed via
   `system.residencyStatus` (an "On-Premise · Egress Blocked" badge appears in the app header).
+- **Background loops** run only in the built server (`NODE_ENV=production`, which the Docker
+  image sets): the scheduler, SFTP and bucket polling, SLA alerts and the exception-workflow
+  due monitor. The Shopify loops, the SHOPLINE schedules and the demo timeline roll never run
+  on premise, and a dev server (`pnpm dev`) in on_premise mode runs none of them. Each logs
+  `not started:` and why (`server/deployedService.ts`).
 
 The egress guard lives in `server/_core/egress.ts`; every outbound call site routes through it.
 

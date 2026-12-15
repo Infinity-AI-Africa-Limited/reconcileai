@@ -2303,22 +2303,57 @@ The BullMQ path activates the moment `REDIS_URL` is provisioned, with no code ch
 **Production has it (confirmed 2026-10-06; `/api/health` → `durability: "confirmed"`).** Keep
 it: the Shopify connector requires it (§10), and so does running more than one instance.
 
-**A timer that acts on production data by itself runs only in the deployed
-production service.** Gate it with `deployedProductionService`
-(`server/deployedService.ts`): `NODE_ENV` and `RAILWAY_ENVIRONMENT_NAME` both
-`production`, never under test or on premise, no override. Credentials prove
-nothing about where a process runs: a laptop's `.env` holds production's, and a
-Railway PR or staging environment copies them.
+**A timer that acts on production data by itself runs only where that
+database is its own.** Credentials prove nothing about where a process runs: a
+laptop's `.env` holds production's, and a Railway PR or staging environment
+copies them. So `server/deployedService.ts` holds three allow-lists, with no
+override, and each gated loop logs why it did not run (`not started:`, or
+`not seeded:` for the template seeds).
 
-- Gated: the demo timeline roll, and the SHOPLINE poll, daily batch and webhook
-  reconciler (§2B.7). The three SHOPLINE schedules share `server/scheduledChain.ts`,
-  which applies the gate; a new scheduled job built on it inherits the gate.
-- **Not yet gated (December 2026):** the Shopify order backstop and the Shopify
-  privacy recovery loop. They are gated on credentials or nothing.
-  - The BullMQ workers would take production's jobs in any environment that
-    shares production's Redis.
-- Moving production off Railway's `production` environment turns every gated
-  timer off. Each logs why it did not start.
+| Rule | Runs in | Gates |
+|---|---|---|
+| `deployedProductionService` | The deployed service: `NODE_ENV` and `RAILWAY_ENVIRONMENT_NAME` both `production`. Never under test or on premise | The platform's own work: the demo timeline roll; the SHOPLINE poll, daily batch and webhook reconciler (§2B.7), which share `server/scheduledChain.ts`, so a schedule built on it inherits the gate; the Shopify order backstop and privacy recovery loop. A bank's install has no Shopify or SHOPLINE store |
+| `deployedProductionServiceOrOnPremise` | That service, or an on-premise install's built server (`DEPLOYMENT_MODE=on_premise` with `NODE_ENV=production`) | The product's loops, which a bank's own install needs: the scheduler, SFTP and bucket polling, SLA alerts, the exception-workflow due monitor |
+| `databaseOwnedHere` | Either of those, or a database on this machine (loopback, `host.docker.internal`) | First-boot defaults: the global template seeds (`seedGlobalDefaultsAtBoot`) and the guest-demo prewarm |
+
+- **Why the product loops need it.** A due scheduled task's run advances its
+  `nextRunAt`. SFTP polling archives or deletes each file it ingests on the
+  tenant's server, and bucket polling does when the source says to. The due
+  monitor escalates overdue exceptions and can withdraw their approvals, and the
+  SLA monitor emails the owner. Started elsewhere against production's
+  database, each takes production's work and does it from unmerged code. Until
+  December 2026 the due monitor asked only for `NODE_ENV=production`, which
+  `pnpm start` sets on any machine.
+- A Railway PR environment with a database of its own gets no seeds and no
+  prewarm: nothing proves that database is not production's. The first guest
+  sign-in seeds the demo there.
+- **`server/deployedServiceLoops.test.ts` ratchets it.** Every file that calls
+  `setInterval` is listed with the gate it calls, or why it needs none. Only
+  their own module and SHOPLINE onboarding may name a template seed. So a new
+  loop fails CI until someone decides where it runs. It does not see a
+  `setTimeout` chain or a BullMQ delayed-job chain.
+- **Not gated, by decision: the BullMQ workers.** `createQueue` builds a worker
+  for every queue, at boot and on first enqueue, and development and on-premise
+  installs need them, so a boot gate would close one path of several. The
+  control is an owner-side rule: **no non-production environment holds
+  production's `REDIS_URL` or `DATABASE_URL`.**
+  - A worker on production's Redis takes production's jobs, and its environment
+    can enqueue into them. Whether Railway PR environments copy production's
+    `REDIS_URL` is not verified from the repository.
+  - The same rule is the only control on request-driven writes: a dev server
+    pointed at production writes there on every request it serves.
+  - A per-environment queue prefix was rejected: renaming an environment would
+    strand the jobs Redis holds, GDPR privacy jobs among them.
+- **Moving production off Railway's `production` environment turns off every
+  loop above**, scheduled reconciliations, SFTP ingestion and Shopify privacy
+  dispatch among them. So does running a deployment that is neither (a second
+  cloud deployment, say). After any change to the service's environment, search
+  its boot log for `not started:` and `not seeded:`.
+  - That production's environment is named `production` is not verified from
+    the repository. The demo timeline roll checks the name first, so its boot
+    log answers it. `[demo-timeline] rolling …`, or `not started: switched off
+    by DEMO_TIMELINE_ROLL_MINUTES`, means it is. `not started: not the deployed
+    production service (…)` means it is not, and names what it saw.
 
 ---
 

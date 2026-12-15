@@ -17,6 +17,7 @@ import { organizations, users } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
 import { seedDemoData } from "./demoSeedEngine";
 import { loggableError } from "./dbErrors";
+import { databaseOwnedHere } from "./deployedService";
 
 export const DEMO_PREWARM_OPEN_ID = "demo_prewarm_shared_user_v1";
 /** Stable code for the organisation every guest-demo account belongs to. */
@@ -147,9 +148,23 @@ export async function ensureGuestDemoSeeded(userId: number, organizationId: numb
 /**
  * Ensure the shared demo user exists and has seeded data.
  * Safe to call multiple times — idempotent after first success.
+ *
+ * It runs only where this process's database is provably its own
+ * (`databaseOwnedHere`, deployedService.ts): the deployed production service,
+ * an on-premise install, or a database on this machine. On a laptop whose
+ * `.env` names production's database, or in a Railway PR environment that
+ * copied it, a boot would otherwise create production's guest-demo
+ * organisation and user, and seed its demo data, from unmerged code. Where it
+ * does not run, the first guest sign-in seeds the demo tenant instead
+ * (routers/authGuestSession.ts).
  */
-export async function prewarmDemoUser(): Promise<void> {
+export async function prewarmDemoUser(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (_prewarmComplete || _prewarmInProgress) return;
+  const here = databaseOwnedHere(env);
+  if (!here.owned) {
+    if (!env.VITEST) console.log(`[Prewarm] not started: ${here.reason}`);
+    return;
+  }
   _prewarmInProgress = true;
 
   try {

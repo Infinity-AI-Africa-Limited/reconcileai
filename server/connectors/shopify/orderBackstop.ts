@@ -28,6 +28,7 @@ import { singleFlight } from "../../singleFlight";
 import { recheckShopifyStoreClassifications } from "./storeClassification";
 import { runShopifyOrderSyncToNow } from "./syncOrchestrator";
 import { applicationLifecycle, runBackgroundWork } from "../../maintenance/lifecycle";
+import { deployedProductionService } from "../../deployedService";
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
 
@@ -178,16 +179,36 @@ applicationLifecycle.registerStop(stopShopifyOrderBackstopLoop);
 /**
  * Start the backstop once per process. Returns whether it is running.
  *
- * Not started without Shopify app credentials: no store can have been installed,
- * and every sync would fail refreshing its token. The first tick waits a jittered
+ * Only in the deployed production service (deployedService.ts). A laptop whose
+ * `.env` names production's database, or a Railway PR environment that copied
+ * production's variables, can hold the Shopify app's credentials too. Gated on
+ * those alone, it would sync production's stores from unmerged code. A bank's
+ * on-premise install has no Shopify store, and egress there is blocked.
+ *
+ * Nor without Shopify app credentials: no store can have been installed, and
+ * every sync would fail refreshing its token. The first tick waits a jittered
  * minute or two, so a deploy is not met by a burst of syncs and several
  * instances do not tick in step.
  */
 export function startShopifyOrderBackstopLoop(
-  options: { intervalMs?: number; firstDelayMs?: number; run?: () => Promise<unknown> } = {},
+  options: {
+    intervalMs?: number;
+    firstDelayMs?: number;
+    run?: () => Promise<unknown>;
+    /** Where this process runs: the real environment by default. */
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): boolean {
   if (!applicationLifecycle.isAcceptingWork()) return false;
   if (backstopTimer || firstRun) return true;
+  const env = options.env ?? process.env;
+  const here = deployedProductionService(env);
+  if (!here.deployed) {
+    if (!env.VITEST) {
+      console.log(`[shopify-backstop] not started: ${here.reason}`, { code: "shopify_backstop_disabled" });
+    }
+    return false;
+  }
   if (!ENV.shopifyClientId || !ENV.shopifyClientSecret) {
     console.log("[shopify-backstop] not started: Shopify app credentials are not configured", {
       code: "shopify_backstop_disabled",

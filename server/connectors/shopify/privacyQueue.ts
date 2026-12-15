@@ -12,6 +12,7 @@ import { handleShopifyShopRedactionJob } from "./shopRedaction";
 import { runShopifyPrivacyDeadlineCheck } from "./privacyDeadlines";
 import { runShopifyScopeAEvidenceRetentionIfDue } from "./evidenceRetention";
 import { applicationLifecycle, runBackgroundWork } from "../../maintenance/lifecycle";
+import { deployedProductionService } from "../../deployedService";
 
 /** Queue-name prefix per job kind: a job id is unique only within its own table. */
 export function shopifyPrivacyJobPrefix(kind: ShopifyPrivacyQueuePayload["kind"]): string {
@@ -132,15 +133,35 @@ export async function runShopifyPrivacyRecoverySweep(deps: {
   }
 }
 
-/** Start one process-local DB recovery scanner; correctness remains in the DB claims. */
-export function startShopifyPrivacyRecoveryLoop(intervalMs = 30_000): void {
-  if (!applicationLifecycle.isAcceptingWork()) return;
-  if (recoveryTimer) return;
+/**
+ * Start one process-local DB recovery scanner; correctness remains in the DB
+ * claims. Answers whether it runs in this process.
+ *
+ * Only in the deployed production service (deployedService.ts). Each sweep
+ * dispatches the privacy outbox, deletes expired artifacts, purges expired
+ * evidence and reports deadlines. On a laptop whose `.env` names production's
+ * database, or in a Railway PR environment that copied production's variables,
+ * it would claim production's privacy requests for that process's own queue,
+ * whose worker runs unmerged code (production re-arms a stranded dispatch only
+ * after its lease), and delete and purge production's data from that code. A
+ * bank's on-premise install has no Shopify store, and egress there is blocked.
+ */
+export function startShopifyPrivacyRecoveryLoop(intervalMs = 30_000, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!applicationLifecycle.isAcceptingWork()) return false;
+  if (recoveryTimer) return true;
+  const here = deployedProductionService(env);
+  if (!here.deployed) {
+    if (!env.VITEST) {
+      console.log(`[shopify-privacy] recovery loop not started: ${here.reason}`, { code: "shopify_privacy_recovery_disabled" });
+    }
+    return false;
+  }
   const sweep = singleFlight(() => runShopifyPrivacyRecoverySweep());
   runBackgroundWork(() => sweep());
-  if (!applicationLifecycle.isAcceptingWork()) return;
+  if (!applicationLifecycle.isAcceptingWork()) return false;
   recoveryTimer = setInterval(() => runBackgroundWork(() => sweep()), intervalMs);
   recoveryTimer.unref?.();
+  return true;
 }
 
 /** Stop future sweeps only. The immediate dispatch has no timer; active work stays tracked. */

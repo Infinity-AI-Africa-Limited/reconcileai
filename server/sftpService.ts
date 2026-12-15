@@ -8,6 +8,7 @@ import { parseTabularFile } from "./ingest/fileParser";
 import { loggableError } from "./dbErrors";
 import { errorSummary } from "./errorText";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
+import { deployedProductionServiceOrOnPremise } from "./deployedService";
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -424,21 +425,37 @@ export async function pollSftpCredentials() {
   }
 }
 
-export function startSftpPolling() {
-  if (!applicationLifecycle.isAcceptingWork()) return;
+/**
+ * Start polling. Answers whether it runs in this process.
+ *
+ * Only in the deployed production service or a bank's on-premise install
+ * (deployedService.ts). A processed file is archived or deleted on the
+ * tenant's SFTP server, so a poller anywhere else, on a laptop whose `.env`
+ * names production's database or in a Railway PR environment that copied it,
+ * would take a bank's files off its server and ingest them from unmerged code.
+ * Production would never see them.
+ */
+export function startSftpPolling(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!applicationLifecycle.isAcceptingWork()) return false;
+  const here = deployedProductionServiceOrOnPremise(env);
+  if (!here.deployed) {
+    if (!env.VITEST) console.log(`[SFTP Polling] not started: ${here.reason}`);
+    return false;
+  }
   if (pollingInterval) {
     console.log("[SFTP Polling] Already running");
-    return;
+    return true;
   }
-  
+
   console.log(`[SFTP Polling] Starting with ${POLLING_CHECK_INTERVAL}ms interval`);
-  
+
   // Initial poll
   runBackgroundWork(() => pollSftpCredentials());
-  
+
   // Set up recurring poll
-  if (!applicationLifecycle.isAcceptingWork()) return;
+  if (!applicationLifecycle.isAcceptingWork()) return false;
   pollingInterval = setInterval(() => runBackgroundWork(() => pollSftpCredentials()), POLLING_CHECK_INTERVAL);
+  return true;
 }
 
 export function stopSftpPolling() {
