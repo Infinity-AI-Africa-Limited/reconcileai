@@ -1,7 +1,6 @@
 name: SHOPLINE scheduled sync
 
-# Drives the SHOPLINE scheduled handlers on the Railway server: two on a
-# schedule, and any of the three by hand (see below). These
+# Drives the three SHOPLINE scheduled handlers on the Railway server. These
 # endpoints have existed since Phase 1 and are documented in CLAUDE.md §2B.7 as
 # the "safety net" behind real-time webhook reconciliation — but nothing ever
 # called them, so the safety net did not exist in practice. When the in-process
@@ -17,20 +16,15 @@ name: SHOPLINE scheduled sync
 #      SHOPLINE_SYNC_SECRET is the legacy name, still read as a fallback but
 #      IGNORED whenever CRON_SECRET exists. Delete it once CRON_SECRET works.
 #
-# The 15-minute poll is no longer triggered from here. The server schedules it
-# itself (server/connectors/shopline/scheduledPoll.ts), because GitHub delivered
-# a fraction of this workflow's schedule: 29 scheduled runs in the 7 days to
-# 2026-12-14, its three schedules together, against about 700 asked for, with a
-# median gap of 6.2 hours and a longest of 12.9. GitHub's scheduler is
-# best-effort, and these runs were a 15-minute safety net in name only.
-#
-# What stays here: an operator's manual run of any handler (a syncCycle run
-# answers with the full per-store report, and takes catch_up_from), the daily
-# batch, and the webhook-subscription check. Both crons below are subject to the
-# same unreliability; move them to the server too if their timing ever matters.
+# Note on cadence: GitHub's scheduler is best-effort and routinely runs late
+# under load, so "*/15" is a floor, not a guarantee. It is adequate as a
+# catch-up net behind real-time webhooks. If the recovery window ever needs to
+# be tight, move these to Railway Cron (same endpoints, same header) or to
+# BullMQ once REDIS_URL is provisioned — see CLAUDE.md §10.
 
 on:
   schedule:
+    - cron: "*/15 * * * *" # incremental catch-up sync
     - cron: "0 3 * * *" # daily full 24h reconciliation
     - cron: "0 */6 * * *" # webhook subscription health check
   workflow_dispatch:
@@ -51,9 +45,7 @@ on:
         default: ""
         type: string
 
-# A long daily batch must not overlap a sync cycle run from here. (The
-# server's own poll is not in this group; a pass over a store is serialised by
-# the store's row lock whichever trigger started it.)
+# A long daily batch must not overlap the 15-minute cycle.
 concurrency:
   group: shopline-sync
   cancel-in-progress: false
@@ -87,6 +79,7 @@ jobs:
           case "${{ github.event.schedule }}" in
             "0 3 * * *")    handler=shoplineDailyBatch ;;
             "0 */6 * * *")  handler=shoplineWebhookReconciler ;;
+            "*/15 * * * *") handler=shoplineSyncCycle ;;
             *)
               # Manual run (no github.event.schedule) — use the chosen input.
               case "${{ inputs.target }}" in

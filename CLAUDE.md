@@ -649,58 +649,11 @@ HTTP layer has already acked 200, so SHOPLINE's 5-second budget is untouched.
 The scheduled handlers remain as the **safety net** for missed or dropped
 deliveries (SHOPLINE explicitly does not guarantee webhook delivery):
 
-| Handler | Trigger | Interval | Purpose |
-|---|---|---|---|
-| 15-minute polling | **The server** (`scheduledPoll.ts`) | 15 min after the previous poll ended | Catch-up from each store's watermark to now, walking a long gap forward a day per step |
-| Daily batch sync | GitHub cron `0 3 * * *` | Once daily, best-effort | Re-read of the last 24h for every active store. **Not** an outage catch-up |
-| Webhook subscription reconciler | GitHub cron `0 */6 * * *` | Every 6 hours, best-effort | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
-
-**The server schedules the 15-minute poll (since 2026-12-15).** Until then only
-a GitHub Actions cron (`*/15` in `.github/workflows/shopline-sync.yml`) ran it,
-and GitHub delivered a fraction of it. Measured over the 7 days to 2026-12-14:
-- 29 scheduled runs of that workflow, its three schedules together, against
-  about 700 asked for;
-- a median gap of 6.2 hours, and a longest of 12.9.
-
-So the safety net ran a few times a day, not every 15 minutes.
-
-How it runs now (`server/connectors/shopline/scheduledPoll.ts`):
-- **With Redis**, as one chain of delayed jobs on the `shopline-poll` BullMQ
-  queue that every instance shares.
-  - Each poll, as it ends, asks for the next one 15 minutes later.
-  - Every request carries one coalesce key (`shopline-poll`), so the cluster
-    holds at most one waiting and one running poll, and never runs two at once.
-    A request made during a run becomes its one follow-up, created when the run
-    ends.
-  - Every instance also asks every 15 minutes. While the chain is alive those
-    requests are absorbed, so none can shorten the schedule. If the chain was
-    lost, the next request restores it.
-  - **An instance that cannot reach Redis polls by itself instead.** The poll is
-    the safety net for the realtime syncs, which need Redis too, so it must not
-    stop with them. Several instances may then poll at once. That is safe,
-    because every pass over a store is serialised by the store's row lock.
-- **Without Redis**, as a timer in the process, which is then the whole
-  deployment. Not the in-process queue: its perpetual waiting entry would fail
-  every shutdown.
-- It starts at boot only when `SHOPLINE_APP_KEY` and `SHOPLINE_APP_SECRET` are
-  set.
-- The cross-instance rule is proven against a real BullMQ in
-  `server/shoplinePoll.redis.test.ts`. **CI has no Redis, so CI skips that
-  test**, as it skips the realtime one. Run it locally against a disposable
-  Redis; its header says how.
-- The workflow's `*/15` cron is gone. A manual `syncCycle` run still polls by
-  hand and answers with the per-store report. It may overlap a scheduled poll,
-  which is safe for the same reason.
-
-> ⏭ **Owed after the first deploy: confirm the cadence in production.** None of
-> this has run in production yet. The first poll comes 16 to 17 minutes after
-> the first boot (a jittered first request, then one interval). Then check:
-> - Railway logs show one `[shopline-poll] ran` line about every 15 minutes for
->   the whole cluster, with `trigger: "queue"`.
-> - `/api/health` lists `shopline-poll` under `checks.queue.queues`, with a
->   growing `completed` count and an `active` count never above 1.
->
-> Replace this note with the measured cadence once confirmed.
+| Handler | Interval | Purpose |
+|---|---|---|
+| 15-minute polling | Every 15 min | Catch-up from each store's watermark to now, walking a long gap forward a day per step |
+| Daily batch sync | Once daily | Re-read of the last 24h for every active store. **Not** an outage catch-up |
+| Webhook subscription reconciler | Every 6 hours | Verify webhook subscriptions still active (SHOPLINE deletes after 19 failures) |
 
 **The catch-up watermark is `sl_connector_stores.syncedThroughAt`, not
 `lastSyncAt` (since 2026-10-27, migration 0118).** `lastSyncAt` is "the last sync
@@ -760,11 +713,14 @@ The rules now:
     day after this deploys: until then syncs still file copies, and it refuses
     while any copy it would dismiss is under 24 hours old.
 
-> ✅ **The October 2026 outage was re-read on 2026-12-14** (workflow run
-> 49359821979, `catch_up_from` = `2026-10-26T02:35:00Z`, just before the last
-> green run). Both stores were rewound and walked forward, and both were caught
-> up by the second poll after it. 7 orders the platform did not hold were
-> ingested; 0 payments, 0 payouts, 0 new exceptions, 0 failed stores.
+> ⏭ **Owed once, after this merges: re-read the October 2026 outage.** SHOPLINE
+> syncs failed from 2026-10-26 08:07 UTC until 2026-10-29, and the code running
+> at recovery moved every store's watermark past the gap, which migration 0118
+> copies into `syncedThroughAt`. Run `SHOPLINE scheduled sync` with target
+> `syncCycle` and `catch_up_from` = `2026-10-26T02:35:00Z` (just before the last
+> green run, 02:40 UTC), then check each store's `steps` and `caughtUp`.
+> `catch_up_from` refuses anything over 90 days old, so this must happen
+> **before 2027-01-24**. Delete this note once it has run.
 
 ### 2B.8 Frontend Pages
 
