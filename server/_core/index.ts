@@ -13,7 +13,7 @@ import { getLlmProviderInfo } from "./llm";
 import { authorizeSyncRequest, describeSyncAuthFailure, expectedSyncSecret } from "./syncAuth";
 import { verifyGitHubOidcToken, describeOidcFailure } from "./githubOidc";
 import { getDb } from "../db";
-import { seedDefaultResolutionTemplates, seedNigerianExceptionDefaults } from "../seedResolutionTemplates";
+import { seedGlobalDefaultsAtBoot } from "../seedResolutionTemplates";
 import { sql } from "drizzle-orm";
 import { checkStorageHealth } from "../storageHealth";
 import { sdk } from "./sdk";
@@ -880,28 +880,12 @@ async function startServer(app: express.Express, server: Server) {
     .then((m) => m.startShopifyManualSyncWorker())
     .catch((e) => console.error("[boot] Shopify manual sync worker unavailable:", loggableError(e))));
 
-  // Seed global default resolution templates (idempotent; fire-and-forget so a
-  // DB hiccup never blocks startup or the healthcheck).
-  runBackgroundWork(() => seedDefaultResolutionTemplates()
-    .then((r) => { if (r.inserted > 0) console.log(`[seed] inserted ${r.inserted} default resolution template(s)`); })
-    .catch((e) => console.error("[seed] resolution templates failed:", loggableError(e))));
-
-  // Seed Nigerian payment channel exception templates (idempotent; fire-and-forget).
-  runBackgroundWork(() => seedNigerianExceptionDefaults()
-    .then((r) => { if (r.inserted > 0) console.log(`[seed] inserted ${r.inserted} Nigerian channel exception template(s)`); })
-    .catch((e) => console.error("[seed] Nigerian exception templates failed:", loggableError(e))));
-
-  // Seed retail / e-commerce (SHOPLINE vertical) exception templates (idempotent).
-  runBackgroundWork(() => import("../seedResolutionTemplates")
-    .then((m) => m.seedRetailExceptionDefaults())
-    .then((r) => { if (r.inserted > 0) console.log(`[seed] inserted ${r.inserted} retail exception template(s)`); })
-    .catch((e) => console.error("[seed] retail exception templates failed:", loggableError(e))));
-
-  // Seed Uganda market-pack exception templates (BoU framework; idempotent).
-  runBackgroundWork(() => import("../seedResolutionTemplates")
-    .then((m) => m.seedUgandaExceptionDefaults())
-    .then((r) => { if (r.inserted > 0) console.log(`[seed] inserted ${r.inserted} Uganda exception template(s)`); })
-    .catch((e) => console.error("[seed] Uganda exception templates failed:", loggableError(e))));
+  // Seed the global default resolution templates every tenant is shown: the
+  // generic set, then the Nigerian channel, retail and Uganda packs (idempotent;
+  // fire-and-forget so a DB hiccup never blocks startup or the healthcheck).
+  // Only where this process's database is its own: seedGlobalDefaultsAtBoot.
+  runBackgroundWork(() => seedGlobalDefaultsAtBoot()
+    .catch((e) => console.error("[seed] global default templates failed:", loggableError(e))));
 
   const preferredPort = parseInt(process.env.PORT || "3000");
   const port = await findAvailablePort(preferredPort);

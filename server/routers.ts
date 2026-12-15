@@ -7393,6 +7393,9 @@ async function runReconciliation(
 }
 
 // ─── Start Services on Server Boot ──────────────────────────────────
+// Each starts only where it may act on this database by itself, and logs why
+// not: the production service, and the product loops on premise too
+// (deployedService.ts).
 // Check for due tasks every 60 seconds
 startScheduler(60000);
 // Start SFTP polling service
@@ -7403,14 +7406,16 @@ startBucketPolling();
 // Start SLA monitoring service (check every 60 minutes)
 startSLAMonitoring(60);
 // Record missed material-exception deadlines with durable evidence. It is an
-// application-owned control and starts only in the production service.
+// application-owned control and starts only in the production service or an
+// on-premise install.
 startExceptionWorkflowDueMonitor();
 // Keep the two demo tenants' timelines current (hourly; allow-listed by code,
 // refuses anything that is not a demo tenant). Runs ONLY in the deployed
 // production service — never under `pnpm dev`, whose .env may name production.
 startDemoTimelineRoll();
-// Pre-warm the shared demo user so the first guest gets instant data
-// Runs asynchronously — does not block server startup
+// Pre-warm the shared demo user so the first guest gets instant data, where
+// this process's database is its own. Runs asynchronously — does not block
+// server startup
 deferBackgroundWork(() => {
   return prewarmDemoUser().catch((err) =>
     console.error("[Boot] prewarmDemoUser failed:", loggableError(err))

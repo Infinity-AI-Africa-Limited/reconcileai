@@ -36,6 +36,7 @@ import { parseTabularFile } from "./ingest/fileParser";
 import { loggableError } from "./dbErrors";
 import { errorSummary } from "./errorText";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
+import { deployedProductionServiceOrOnPremise } from "./deployedService";
 
 export { encryptCredential, decryptCredential };
 
@@ -351,14 +352,30 @@ export async function pollBucketSources(): Promise<{ polled: number; ingested: n
   return { polled, ingested };
 }
 
-export function startBucketPolling(): void {
-  if (!applicationLifecycle.isAcceptingWork()) return;
-  if (pollingInterval) return;
+/**
+ * Start polling. Answers whether it runs in this process.
+ *
+ * Only in the deployed production service or a bank's on-premise install
+ * (deployedService.ts), for the reason SFTP polling is. A poller on a laptop
+ * whose `.env` names production's database, or in a Railway PR environment
+ * that copied it, would ingest the tenant's files into production from
+ * unmerged code, and archive or delete them in the tenant's bucket where the
+ * source says to.
+ */
+export function startBucketPolling(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!applicationLifecycle.isAcceptingWork()) return false;
+  const here = deployedProductionServiceOrOnPremise(env);
+  if (!here.deployed) {
+    if (!env.VITEST) console.info(`[BucketIngestion] not started: ${here.reason}`);
+    return false;
+  }
+  if (pollingInterval) return true;
   console.info("[BucketIngestion] Starting with 60000ms interval");
   pollingInterval = setInterval(() => {
     runBackgroundWork(() => pollBucketSources());
   }, POLLING_CHECK_INTERVAL);
   pollingInterval.unref?.();
+  return true;
 }
 
 export function stopBucketPolling(): void {

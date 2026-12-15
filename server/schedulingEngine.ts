@@ -9,6 +9,7 @@ import { isTenantId } from "@shared/tenantId";
 import { loggableError } from "./dbErrors";
 import { stackFrames, errorSummary } from "./errorText";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
+import { deployedProductionServiceOrOnPremise } from "./deployedService";
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -351,16 +352,32 @@ export async function schedulerTick(): Promise<void> {
   }
 }
 
-export function startScheduler(intervalMs: number = 60000): void {
-  if (!applicationLifecycle.isAcceptingWork()) return;
+/**
+ * Start the scheduler. Answers whether it runs in this process.
+ *
+ * Only in the deployed production service or a bank's on-premise install
+ * (deployedService.ts). A due task's run advances its `nextRunAt`, so a
+ * scheduler anywhere else, on a laptop whose `.env` names production's
+ * database or in a Railway PR environment that copied it, would take
+ * production's scheduled reconciliations: run them from unmerged code, email
+ * their reports, and leave production's own scheduler nothing to do.
+ */
+export function startScheduler(intervalMs: number = 60000, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!applicationLifecycle.isAcceptingWork()) return false;
+  const here = deployedProductionServiceOrOnPremise(env);
+  if (!here.deployed) {
+    if (!env.VITEST) console.log(`[Scheduler] not started: ${here.reason}`);
+    return false;
+  }
   if (schedulerInterval) {
     console.warn("[Scheduler] Already running");
-    return;
+    return true;
   }
   console.log(`[Scheduler] Starting with ${intervalMs}ms interval`);
   schedulerInterval = setInterval(() => runBackgroundWork(() => schedulerTick()), intervalMs);
   // Run immediately on start
   runBackgroundWork(() => schedulerTick());
+  return true;
 }
 
 export function stopScheduler(): void {

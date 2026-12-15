@@ -7,11 +7,16 @@
  * default won't resurrect/clobber it within a run — only genuinely absent ones
  * are (re)added on the next start. createdBy = 0 is a system sentinel; the column
  * has no FK and template edit/delete key off id, so this is safe.
+ *
+ * At boot, only where the database is provably this process's own
+ * (`seedGlobalDefaultsAtBoot` below).
  */
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { resolutionTemplates, type ResolutionTemplateCategory } from "../drizzle/schema";
 import { seedNigerianChannelExceptionGlobalDefaults } from "./exceptions/seed";
+import { databaseOwnedHere } from "./deployedService";
+import { loggableError } from "./dbErrors";
 
 type ExceptionCategory = ResolutionTemplateCategory;
 
@@ -359,4 +364,48 @@ export async function seedRetailExceptionDefaults(): Promise<{ inserted: number 
 export async function seedUgandaExceptionDefaults(): Promise<{ inserted: number }> {
   const { seedUgandaExceptionGlobalDefaults } = await import("./exceptions/uganda");
   return seedUgandaExceptionGlobalDefaults();
+}
+
+type GlobalDefaultsSeed = readonly [label: string, seed: () => Promise<{ inserted: number }>];
+
+/** What a boot seeds, in order. Each label names the rows its seed inserts. */
+const BOOT_SEEDS: readonly GlobalDefaultsSeed[] = [
+  ["default resolution template(s)", seedDefaultResolutionTemplates],
+  ["Nigerian channel exception template(s)", seedNigerianExceptionDefaults],
+  ["retail exception template(s)", seedRetailExceptionDefaults],
+  ["Uganda exception template(s)", seedUgandaExceptionDefaults],
+];
+
+/**
+ * Seed the global defaults at boot, where this process's database is provably
+ * its own (`databaseOwnedHere`, deployedService.ts): the deployed production
+ * service, an on-premise install, or a database on this machine. Answers
+ * whether it seeded; logs why not.
+ *
+ * Anywhere else, on a laptop whose `.env` names production's database or in a
+ * Railway PR environment that copied it, a boot would insert the branch's
+ * templates into production, where every tenant is shown them, and an older
+ * branch would re-insert names production has since retired. The seeds above
+ * stay callable: provisioning seeds on purpose (connectors/shopline/onboarding.ts).
+ *
+ * Each seed runs whatever the one before it did, and none throws to the boot.
+ */
+export async function seedGlobalDefaultsAtBoot(
+  env: NodeJS.ProcessEnv = process.env,
+  seeds: readonly GlobalDefaultsSeed[] = BOOT_SEEDS,
+): Promise<boolean> {
+  const here = databaseOwnedHere(env);
+  if (!here.owned) {
+    if (!env.VITEST) console.log(`[seed] global default templates not seeded: ${here.reason}`);
+    return false;
+  }
+  for (const [label, seed] of seeds) {
+    try {
+      const result = await seed();
+      if (result.inserted > 0) console.log(`[seed] inserted ${result.inserted} ${label}`);
+    } catch (error) {
+      console.error(`[seed] ${label} failed:`, loggableError(error));
+    }
+  }
+  return true;
 }

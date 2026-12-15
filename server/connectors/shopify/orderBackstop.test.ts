@@ -286,12 +286,21 @@ describe("when the order sync backstop ticks", () => {
 });
 
 describe("when the backstop loop starts", () => {
+  // Where it may run is pinned in server/deployedServiceLoops.test.ts. These
+  // start it as the deployed production service, so each tests what it names
+  // rather than passing because a test run is refused.
+  const PRODUCTION = { NODE_ENV: "production", RAILWAY_ENVIRONMENT_NAME: "production" };
+
   it("should not start without Shopify app credentials", () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
+    const logged = vi.spyOn(console, "log").mockImplementation(() => {});
     env.shopifyClientSecret = "";
     const run = vi.fn(async () => {});
 
-    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 0 })).toBe(false);
+    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 0, env: PRODUCTION })).toBe(false);
+    expect(logged).toHaveBeenCalledWith(
+      "[shopify-backstop] not started: Shopify app credentials are not configured",
+      { code: "shopify_backstop_disabled" },
+    );
     vi.restoreAllMocks();
   });
 
@@ -300,8 +309,8 @@ describe("when the backstop loop starts", () => {
     let release: () => void = () => {};
     const run = vi.fn(() => new Promise<void>((resolve) => { release = resolve; }));
 
-    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 1_000, intervalMs: 10_000 })).toBe(true);
-    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 1_000, intervalMs: 10_000 })).toBe(true); // once per process
+    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 1_000, intervalMs: 10_000, env: PRODUCTION })).toBe(true);
+    expect(startShopifyOrderBackstopLoop({ run, firstDelayMs: 1_000, intervalMs: 10_000, env: PRODUCTION })).toBe(true); // once per process
     expect(run).not.toHaveBeenCalled();
 
     await vi.advanceTimersByTimeAsync(1_000);
@@ -323,7 +332,7 @@ describe("when the backstop loop starts", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     classification.recheckShopifyStoreClassifications.mockClear();
 
-    expect(startShopifyOrderBackstopLoop({ firstDelayMs: 1_000, intervalMs: 10_000 })).toBe(true);
+    expect(startShopifyOrderBackstopLoop({ firstDelayMs: 1_000, intervalMs: 10_000, env: PRODUCTION })).toBe(true);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(classification.recheckShopifyStoreClassifications).toHaveBeenCalledTimes(1);
 
