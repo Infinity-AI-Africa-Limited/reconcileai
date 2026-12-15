@@ -2341,10 +2341,12 @@ Only the owner's email is limited, by a claim on the UTC day in
 - **Not exactly once**, in the same two cases as SHOPLINE's reminder: search the
   log for `shopify_privacy_reminder_keep_failed` and
   `shopify_privacy_reminder_claim_lost`.
-- **Every process on production's database shares the claim**, and this loop is
-  not gated (above). A laptop or staging copy holding production's `.env` that
-  sends first, wherever its own settings send email, leaves production sending
-  none that day. One that cannot send gives the day back.
+- **Every process that runs the check against production's database shares
+  the claim.** A laptop or staging copy holding production's `.env` that sends
+  first, wherever its own settings send email, leaves production sending none
+  that day. One that cannot send gives the day back. The check runs only inside
+  the privacy recovery loop, so whether such a copy runs it at all is that
+  loop's gate (above).
 - **Each daily reminder's cleanup deletes only its own expired claims**
   (`shopify:privacy-reminder:`, `shopline:gdpr-reminder:`).
   `deleteExpiredWorkLeases` requires a key prefix and refuses an empty one.
