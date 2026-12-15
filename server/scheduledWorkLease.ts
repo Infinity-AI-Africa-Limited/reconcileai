@@ -100,21 +100,28 @@ export async function releaseWorkLease(db: DbExecutor, lease: WorkLease): Promis
 }
 
 /**
- * Delete leases that expired before `before`. An expired lease is held by no
- * one, so this only keeps the table small: one daily key a day would otherwise
- * stay for ever. Answers how many it deleted.
+ * Delete one kind of work's leases that expired before `before`: those whose
+ * work key starts with `keyPrefix`, taken literally (`%` and `_` in it are not
+ * wildcards). An expired lease is held by no one, so this only keeps the table
+ * small. Answers how many it deleted.
  *
- * With `keyPrefix`, only leases whose work key starts with it, taken literally
- * (`%` and `_` in it are not wildcards). A caller that cleans up only the kind
- * of work it owns cannot reach another kind's rows, whatever their dates: a
- * test that runs it with synthetic dates then leaves other files' rows alone
- * (scheduledWorkLease.db.test.ts explains the eras).
+ * Each kind cleans up its own, and only a kind that takes a new key every day
+ * needs to: one daily reminder's key a day would otherwise stay for ever. A
+ * kind with one key per thing, such as a store's webhook lease, needs none,
+ * because taking a lease reuses that key's expired row.
+ *
+ * There is no form that deletes every kind, and an empty prefix is refused.
+ * Until December 2026 SHOPLINE's daily reminder deleted every kind's expired
+ * leases. Its test, on synthetic dates, then deleted the live claims of any
+ * other test sharing the table with earlier dates
+ * (scheduledWorkLease.db.test.ts).
  */
-export async function deleteExpiredWorkLeases(db: DbExecutor, before: Date, keyPrefix?: string): Promise<number> {
-  const expired = lt(scheduledWorkLeases.expiresAt, before);
-  const where =
-    keyPrefix === undefined
-      ? expired
-      : and(expired, like(scheduledWorkLeases.workKey, `${keyPrefix.replace(/[%_\\]/g, "\\$&")}%`));
-  return matchedRows(await db.delete(scheduledWorkLeases).where(where));
+export async function deleteExpiredWorkLeases(db: DbExecutor, before: Date, keyPrefix: string): Promise<number> {
+  if (keyPrefix === "") {
+    throw new Error("deleteExpiredWorkLeases needs a key prefix: an empty one would delete every kind of lease");
+  }
+  const ofThisKind = like(scheduledWorkLeases.workKey, `${keyPrefix.replace(/[%_\\]/g, "\\$&")}%`);
+  return matchedRows(
+    await db.delete(scheduledWorkLeases).where(and(lt(scheduledWorkLeases.expiresAt, before), ofThisKind)),
+  );
 }

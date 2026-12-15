@@ -262,10 +262,9 @@ export async function checkShopifyPrivacyDeadlinesOncePerDay(
     });
   }
   // Once a day is often enough to keep the table small. Only this reminder's
-  // own claims: SHOPLINE's daily reminder deletes every kind's
-  // (connectors/shopline/gdprDeadlines.ts), and keeping this one to its own
-  // keeps it away from the rows of tests that share the table on synthetic
-  // dates (scheduledWorkLease.db.test.ts explains the eras).
+  // own claims: every kind of lease cleans up its own (scheduledWorkLease.ts),
+  // so this reaches neither SHOPLINE's leases nor the rows of tests that share
+  // the table on synthetic dates.
   await deleteExpiredWorkLeases(db, new Date(now.getTime() - DAY_MS), SHOPIFY_PRIVACY_REMINDER_KEY_PREFIX).catch(
     (error: unknown) => {
       console.warn("[shopify-privacy] could not delete expired work leases", {

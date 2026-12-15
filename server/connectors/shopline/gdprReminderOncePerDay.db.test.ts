@@ -11,10 +11,11 @@
  *
  * Only the email is stubbed. The open-request count and the claim are real.
  *
- * The dates are synthetic, in 1975: the reminder cleans up expired claims older
- * than a day, and this keeps that cleanup away from the rows of the other files
- * sharing the table (scheduledWorkLease.db.test.ts explains the eras).
+ * The dates are synthetic, in 1975. The reminder's cleanup deletes only its own
+ * expired claims, so it reaches no other file's rows, whatever their dates; the
+ * last case pins that (scheduledWorkLease.db.test.ts explains the history).
  */
+import crypto from "node:crypto";
 import { eq, inArray } from "drizzle-orm";
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2";
 import type { Pool } from "mysql2/promise";
@@ -30,8 +31,11 @@ const localDatabase = Boolean(url) && classifyDatabaseTarget(url).local;
 
 const ROUNDS = 5;
 const day = (n: number, hour = 10) => new Date(Date.UTC(1975, 5, n, hour));
-/** Days this file claims: the rounds, then the failed-send case. */
-const DAYS = [...Array.from({ length: ROUNDS }, (_, i) => day(i + 1)), day(20)];
+/** Days this file claims: the rounds, the failed-send case, then the cleanup case. */
+const DAYS = [...Array.from({ length: ROUNDS }, (_, i) => day(i + 1)), day(20), day(25)];
+/** For the cleanup case: one of this reminder's own claims, and another kind's lease. */
+const OWN_EXPIRED = shoplineGdprReminderKey(new Date(Date.UTC(1974, 11, 30)));
+const OTHER_KIND = `test:another-kind:${crypto.randomUUID()}`;
 
 /** An email that takes a moment to send, so two senders overlap. */
 function slowEmail(sent: boolean) {
@@ -45,7 +49,7 @@ describe.runIf(localDatabase)("when two daily batches ask for the GDPR reminder 
   let pool: Pool;
   let db: MySql2Database;
   let requestId: number | undefined;
-  const keys = DAYS.map((date) => shoplineGdprReminderKey(date));
+  const keys = [...DAYS.map((date) => shoplineGdprReminderKey(date)), OWN_EXPIRED, OTHER_KIND];
 
   const holderOf = async (date: Date) => {
     const [row] = await db
@@ -124,5 +128,27 @@ describe.runIf(localDatabase)("when two daily batches ask for the GDPR reminder 
     expect(second).toMatchObject({ claimed: true, notified: true });
     expect(retry).toHaveBeenCalledTimes(1);
     expect(await holderOf(day(20))).not.toBeNull();
+  });
+
+  it("should delete its own expired claims and leave another kind's alone", async () => {
+    // Both expired long before this check's cutoff, a day before its now.
+    const expired = new Date(Date.UTC(1975, 0, 1));
+    await db.insert(scheduledWorkLeases).values([
+      { workKey: OWN_EXPIRED, leaseId: "own", expiresAt: expired },
+      { workKey: OTHER_KIND, leaseId: "other", expiresAt: expired },
+    ]);
+
+    const result = await checkShoplineGdprDeadlinesOncePerDay({
+      db: db as never,
+      now: () => day(25),
+      notify: slowEmail(true),
+    });
+    expect(result).toMatchObject({ claimed: true, notified: true });
+
+    const left = await db
+      .select({ workKey: scheduledWorkLeases.workKey })
+      .from(scheduledWorkLeases)
+      .where(inArray(scheduledWorkLeases.workKey, [OWN_EXPIRED, OTHER_KIND]));
+    expect(left.map((row) => row.workKey)).toEqual([OTHER_KIND]);
   });
 });

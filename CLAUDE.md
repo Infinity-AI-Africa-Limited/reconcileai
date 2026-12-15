@@ -2345,10 +2345,15 @@ Only the owner's email is limited, by a claim on the UTC day in
   not gated (above). A laptop or staging copy holding production's `.env` that
   sends first, wherever its own settings send email, leaves production sending
   none that day. One that cannot send gives the day back.
-- **Its cleanup deletes only its own expired claims** (`shopify:privacy-reminder:`),
-  not every kind as SHOPLINE's does. Run beside SHOPLINE's reminder test, an
-  unscoped one deleted that test's live claims in 20 runs of 20
-  (`scheduledWorkLease.db.test.ts` explains the test eras).
+- **Each daily reminder's cleanup deletes only its own expired claims**
+  (`shopify:privacy-reminder:`, `shopline:gdpr-reminder:`).
+  `deleteExpiredWorkLeases` requires a key prefix and refuses an empty one.
+  - Until December 2026 SHOPLINE's deleted every kind, so a test sharing the
+    table on synthetic dates had to date its rows after mid-June 1975. Run
+    beside SHOPLINE's test, an unscoped Shopify cleanup deleted that test's live
+    claims in 20 runs of 20.
+  - A store's webhook lease needs no cleanup: its key is per store, and the
+    store's next check reuses the row.
 
 ---
 

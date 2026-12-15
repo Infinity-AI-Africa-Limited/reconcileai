@@ -56,6 +56,17 @@ describe("when the reminder was sent and the claim is kept", () => {
     expect(warned()).toEqual([]);
     expect(lease.releaseWorkLease).not.toHaveBeenCalled();
   });
+
+  it("should clean up only this reminder's own expired claims", async () => {
+    lease.renewWorkLease.mockResolvedValue(true);
+
+    await runOnce();
+    expect(lease.deleteExpiredWorkLeases).toHaveBeenCalledWith(
+      expect.anything(),
+      new Date(NOW.getTime() - DAY),
+      "shopline:gdpr-reminder:",
+    );
+  });
 });
 
 describe("when the reminder was sent and the database is lost before the claim is kept", () => {
