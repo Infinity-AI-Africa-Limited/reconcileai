@@ -33,6 +33,7 @@ import { processGdprRequest, verifyGdprSignature, type GdprKind } from "./gdpr";
 import { fetchStoreMetadata } from "./apiClient";
 import type { ShoplineApiOptions } from "./apiClient";
 import { ensureShoplineWebhooks } from "./webhookSubscriptions";
+import { SHOPLINE_WEBHOOK_PATH } from "../../../shared/shoplineConstants";
 import { loggableError } from "../../dbErrors";
 
 /**
@@ -303,10 +304,11 @@ export function createShoplineRouter(): Router {
   }));
 
   // ─── Webhook Receiver ─────────────────────────────────────────────────────
-  // POST /api/webhooks/shopline
+  // POST /api/webhooks/shopline (SHOPLINE_WEBHOOK_PATH: every subscription is
+  // registered at this same constant, so none can point at a path not served)
   // Headers: X-Shopline-Hmac-SHA256, X-Shopline-Topic, X-Shopline-Webhook-Id,
   //          X-Shopline-Shop-Domain
-  router.post("/api/webhooks/shopline", asyncHandler(async (req: Request, res: Response) => {
+  router.post(SHOPLINE_WEBHOOK_PATH, asyncHandler(async (req: Request, res: Response) => {
     try {
       const hmacHeader = (req.headers["x-shopline-hmac-sha256"] as string) || "";
       const topic = (req.headers["x-shopline-topic"] as string) || "";
@@ -471,7 +473,7 @@ async function registerWebhooksForStore(slStoreId: number, opts: ShoplineApiOpti
   const check = await ensureShoplineWebhooks(db, {
     slStoreId,
     api: opts,
-    callbackUrl: `${appUrl}/api/webhooks/shopline`,
+    callbackUrl: `${appUrl}${SHOPLINE_WEBHOOK_PATH}`,
     waitMs: INSTALL_WEBHOOK_LEASE_WAIT_MS,
   });
   if (check.status === "busy") {

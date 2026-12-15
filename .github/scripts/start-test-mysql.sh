@@ -41,45 +41,17 @@ PULL_BACKOFF_SECONDS="${MYSQL_PULL_BACKOFF_SECONDS:-15}"
 READY_ATTEMPTS="${MYSQL_READY_ATTEMPTS:-90}"
 READY_INTERVAL_SECONDS="${MYSQL_READY_INTERVAL_SECONDS:-2}"
 
-log() { printf '%s %s\n' "[start-test-mysql]" "$*"; }
+LOG_PREFIX="[start-test-mysql]"
+SERVICE="MySQL"
 
-pull_image() {
-  local attempt
-  for ((attempt = 1; attempt <= PULL_ATTEMPTS; attempt++)); do
-    if docker pull "$IMAGE"; then
-      log "pulled $IMAGE on attempt $attempt"
-      return 0
-    fi
-    if ((attempt == PULL_ATTEMPTS)); then break; fi
-    local backoff=$((attempt * PULL_BACKOFF_SECONDS))
-    log "pull attempt $attempt of $PULL_ATTEMPTS failed; retrying in ${backoff}s"
-    sleep "$backoff"
-  done
-  log "could not pull $IMAGE after $PULL_ATTEMPTS attempts"
-  return 1
+service_answers() {
+  docker exec "$CONTAINER" \
+    mysqladmin ping -h 127.0.0.1 -uroot -p"$ROOT_PASSWORD" --silent >/dev/null 2>&1
 }
 
-wait_until_ready() {
-  local attempt
-  for ((attempt = 1; attempt <= READY_ATTEMPTS; attempt++)); do
-    if docker exec "$CONTAINER" \
-      mysqladmin ping -h 127.0.0.1 -uroot -p"$ROOT_PASSWORD" --silent >/dev/null 2>&1; then
-      log "MySQL answered after $((attempt * READY_INTERVAL_SECONDS))s"
-      return 0
-    fi
-    # A container that has exited will never answer; say so rather than
-    # spending the whole window on it.
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]]; then
-      log "container is no longer running; its log follows"
-      docker logs "$CONTAINER" || true
-      return 1
-    fi
-    sleep "$READY_INTERVAL_SECONDS"
-  done
-  log "MySQL did not become ready; its log follows"
-  docker logs "$CONTAINER" || true
-  return 1
-}
+# The pull-with-retries and the readiness wait, shared with start-test-redis.sh.
+# shellcheck source=.github/scripts/test-container.sh
+source "$(dirname "${BASH_SOURCE[0]}")/test-container.sh"
 
 pull_image
 

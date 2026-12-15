@@ -58,7 +58,7 @@ import { replayStalledWebhookEvents } from "./webhookHandler";
 import { reportOpenShoplineGdprRequestsOncePerDay } from "./gdprDeadlines";
 import type { CatchUpRewind, ScheduledResponse } from "./scheduledResponses";
 import { ensureShoplineWebhooks, SHOPLINE_REQUIRED_WEBHOOK_TOPICS } from "./webhookSubscriptions";
-import { SHOPLINE_API_VERSION } from "../../../shared/shoplineConstants";
+import { SHOPLINE_API_VERSION, SHOPLINE_WEBHOOK_PATH } from "../../../shared/shoplineConstants";
 import { ENV } from "../../_core/env";
 import { loggableError } from "../../dbErrors";
 import { stackFrames, errorSummary, isDatabaseError } from "../../errorText";
@@ -677,6 +677,23 @@ interface WebhookReconcileResult {
    * counts stores and subscriptions only (see the header).
    */
   subscriptions: Array<{ topic: string; apiVersion: string | null }>;
+  /**
+   * Each listed subscription whose address is not this app's webhook receiver
+   * (`APP_URL` + SHOPLINE_WEBHOOK_PATH): its topic, and where it points
+   * (`addressUnlessReceiver`), or `(no-address)` / `(not-a-url)` when SHOPLINE
+   * listed none or something unreadable. Its events may not reach this app.
+   * Null when APP_URL is not set or is not a URL, so there was nothing to
+   * compare with.
+   *
+   * A topic counts as present whatever its address, so such a subscription
+   * also stops this check registering that topic here. It is reported, not
+   * repaired: a second subscription to the topic is the parallel set the
+   * development-store rehearsal must rule out first (CLAUDE.md §2B.14).
+   *
+   * Logged per store (`elsewhere=`), never returned: the response holds only
+   * the count.
+   */
+  elsewhere: Array<{ topic: string; address: string }> | null;
   /** How many listed subscriptions use each API version; `none` when SHOPLINE gave none. */
   apiVersions: Record<string, number>;
   missingTopics: string[];
@@ -698,6 +715,12 @@ export interface ShoplineWebhookReconcilerResult {
   subscriptionsListed: number;
   /** Listed at a version other than SHOPLINE_API_VERSION, so created somewhere else. */
   subscriptionsNotPinned: number;
+  /**
+   * Listed at an address other than this app's webhook receiver, or with none.
+   * Null when APP_URL is not set or is not a URL, so there was nothing to
+   * compare with.
+   */
+  subscriptionsElsewhere: number | null;
   durationMs: number;
 }
 
@@ -710,9 +733,15 @@ export interface ShoplineWebhookReconcilerResult {
  * leaves a store another is checking (`storesBusy`) instead of registering its
  * missing topics a second time (webhookSubscriptionLease.db.test.ts).
  *
- * `callbackBase` is the app's public origin; the subscriptions deliver to
- * `<callbackBase>/api/webhooks/shopline`. Without one nothing is registered:
- * every store is listed, and each missing topic is reported as an error.
+ * `callbackBase` is the app's public origin, `APP_URL`, from server
+ * configuration only; the subscriptions deliver to
+ * `<callbackBase>/api/webhooks/shopline` (SHOPLINE_WEBHOOK_PATH). Without one
+ * nothing is registered: every store is listed, and each missing topic is
+ * reported as an error.
+ *
+ * Each store's listed subscriptions are compared with that address, and any
+ * listed elsewhere are reported (`elsewhere`). Nothing else reveals one: a
+ * topic counts as present whatever its address.
  *
  * A store's failure is counted, never thrown. It throws only when the database
  * is unavailable or the stores cannot be read.
@@ -726,7 +755,10 @@ export async function runShoplineWebhookReconciler(options: {
   if (!db) throw new Error("Database unavailable");
 
   const stores = await getActiveStores();
-  const webhookCallbackUrl = `${options.callbackBase}/api/webhooks/shopline`;
+  const webhookCallbackUrl = `${options.callbackBase}${SHOPLINE_WEBHOOK_PATH}`;
+  // What a subscription must deliver to, to count as this app's own. Null
+  // when APP_URL is not set or is not a URL: nothing to compare with.
+  const receiver = options.callbackBase ? parsedUrl(webhookCallbackUrl) : null;
   const results: WebhookReconcileResult[] = [];
 
   for (const store of stores) {
@@ -735,6 +767,7 @@ export async function runShoplineWebhookReconciler(options: {
       busy: false,
       existingCount: 0,
       subscriptions: [],
+      elsewhere: null,
       apiVersions: {},
       missingTopics: [],
       registeredCount: 0,
@@ -759,7 +792,7 @@ export async function runShoplineWebhookReconciler(options: {
       if (!options.callbackBase) {
         // No address to register at. List only, so the inventory is still logged.
         const existing = await listWebhooks(api);
-        recordListed(result, existing);
+        recordListed(result, existing, receiver);
         result.missingTopics = SHOPLINE_REQUIRED_WEBHOOK_TOPICS.filter((t) => !existing.some((w) => w.topic === t));
         if (result.missingTopics.length > 0) {
           result.errors.push("APP_URL is not configured, so no missing topic was registered");
@@ -773,7 +806,7 @@ export async function runShoplineWebhookReconciler(options: {
         if (check.status === "busy") {
           result.busy = true;
         } else {
-          recordListed(result, check.existing);
+          recordListed(result, check.existing, receiver);
           result.missingTopics = check.missing;
           result.registeredCount = check.registered.length;
           result.errors.push(...check.errors);
@@ -795,6 +828,9 @@ export async function runShoplineWebhookReconciler(options: {
     (sum, r) => sum + r.subscriptions.filter((s) => s.apiVersion !== SHOPLINE_API_VERSION).length,
     0,
   );
+  const subscriptionsElsewhere = receiver
+    ? results.reduce((sum, r) => sum + (r.elsewhere?.length ?? 0), 0)
+    : null;
 
   // Every store, every run: the inventory the development-store rehearsal
   // reads (CLAUDE.md §2B.14) lives here and nowhere else (see the header).
@@ -816,12 +852,21 @@ export async function runShoplineWebhookReconciler(options: {
     totalErrors,
     subscriptionsListed,
     subscriptionsNotPinned,
+    subscriptionsElsewhere,
     durationMs: Date.now() - startedAt,
   };
 }
 
-/** Record what `/webhooks.json` listed for a store: each subscription's topic and version. */
-function recordListed(result: WebhookReconcileResult, existing: ShoplineWebhookRegistration[]): void {
+/**
+ * Record what `/webhooks.json` listed for a store: each subscription's topic
+ * and version, and which of them are listed at an address other than
+ * `receiver` (null when there is no receiver to compare with).
+ */
+function recordListed(
+  result: WebhookReconcileResult,
+  existing: ShoplineWebhookRegistration[],
+  receiver: URL | null,
+): void {
   result.existingCount = existing.length;
   result.subscriptions = existing
     .map((w) => ({ topic: w.topic, apiVersion: w.api_version || null }))
@@ -830,6 +875,41 @@ function recordListed(result: WebhookReconcileResult, existing: ShoplineWebhookR
     const version = apiVersion ?? "none";
     result.apiVersions[version] = (result.apiVersions[version] ?? 0) + 1;
   }
+  result.elsewhere = receiver
+    ? existing
+        .flatMap((w) => {
+          const address = addressUnlessReceiver(w.address, receiver);
+          return address === null ? [] : [{ topic: w.topic, address }];
+        })
+        .sort((a, b) => a.topic.localeCompare(b.topic) || a.address.localeCompare(b.address))
+    : null;
+}
+
+/** `value` as a URL, or null when it is not one. */
+function parsedUrl(value: string | undefined): URL | null {
+  try {
+    return new URL(value ?? "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where a subscription points, or null when that is `receiver`. Host case, a
+ * default port and a trailing slash make no difference.
+ *
+ * What is kept is what can be logged. On this app's own origin, the origin and
+ * path: the path is what is wrong, and it is ours. On any other origin, the
+ * origin alone, since another service's path can itself be the credential (a
+ * catch-hook URL). The query string and any user and password are never kept.
+ */
+function addressUnlessReceiver(address: string | undefined, receiver: URL): string | null {
+  if (!address) return "(no-address)";
+  const url = parsedUrl(address);
+  if (!url) return "(not-a-url)";
+  if (url.origin !== receiver.origin) return url.origin;
+  const path = (pathname: string) => pathname.replace(/\/+$/, "");
+  return path(url.pathname) === path(receiver.pathname) ? null : `${url.origin}${url.pathname}`;
 }
 
 export async function handleShoplineWebhookReconciler(
@@ -839,7 +919,10 @@ export async function handleShoplineWebhookReconciler(
   try {
     const run = await runShoplineWebhookReconciler({
       trigger: "workflow",
-      callbackBase: ENV.appUrl || req.headers.origin || "",
+      // From server configuration only, never from the request: until
+      // December 2026 a request's Origin header stood in when APP_URL was not
+      // set, so the caller chose where the store's webhooks would deliver.
+      callbackBase: ENV.appUrl,
     });
     if (run.noActiveStores) {
       res.json({ ok: true, skipped: "no_active_stores", durationMs: run.durationMs });
@@ -857,6 +940,9 @@ export async function handleShoplineWebhookReconciler(
       // Listed at a version other than SHOPLINE_API_VERSION, so created
       // somewhere else. Which store and topic is in the log.
       subscriptionsNotPinned: run.subscriptionsNotPinned,
+      // Listed at an address other than this app's webhook receiver, or with
+      // none; null without APP_URL. Which store, topic and address is in the log.
+      subscriptionsElsewhere: run.subscriptionsElsewhere,
       durationMs: run.durationMs,
     };
     res.json(answer);
@@ -868,7 +954,8 @@ export async function handleShoplineWebhookReconciler(
 
 /**
  * One store's subscriptions, in the server log: every topic SHOPLINE listed
- * with its API version, what was missing and re-registered, and any error.
+ * with its API version, any listed at an address other than this app's
+ * webhook receiver, what was missing and re-registered, and any error.
  */
 function logStoreWebhooks(r: WebhookReconcileResult): void {
   if (r.busy) {
@@ -882,10 +969,18 @@ function logStoreWebhooks(r: WebhookReconcileResult): void {
   }
   const versions = Object.entries(r.apiVersions).map(([version, n]) => `${version}:${n}`).join(",");
   const listed = r.subscriptions.map((s) => `${s.topic}@${s.apiVersion ?? "none"}`).join(",");
+  // "unchecked": there was no receiver to compare with (APP_URL is not set or
+  // is not a URL), or the store's subscriptions could not be listed.
+  const elsewhere = r.elsewhere
+    ? r.elsewhere.map((s) => `${s.topic}→${s.address}`).join(",") || "none"
+    : "unchecked";
   const line =
     `[shoplineWebhookReconciler] store=${r.storeHandle} listed=${r.existingCount} versions=${versions || "none"} ` +
-    `missing=${r.missingTopics.join(",") || "none"} registered=${r.registeredCount} subscriptions=${listed || "none"}` +
+    `missing=${r.missingTopics.join(",") || "none"} registered=${r.registeredCount} subscriptions=${listed || "none"} ` +
+    `elsewhere=${elsewhere}` +
     (r.errors.length > 0 ? ` errors=${r.errors.join(" | ")}` : "");
-  if (r.errors.length > 0) console.warn(line);
+  // A subscription listed elsewhere is a warning even without an error: its
+  // events may not be reaching this app.
+  if (r.errors.length > 0 || (r.elsewhere?.length ?? 0) > 0) console.warn(line);
   else console.info(line);
 }
