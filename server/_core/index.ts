@@ -848,6 +848,28 @@ async function startServer(app: express.Express, server: Server) {
     .then((r) => r.startShoplineRealtimeWorker())
     .catch((e) => console.error("[boot] SHOPLINE realtime worker unavailable:", loggableError(e))));
 
+  // The SHOPLINE safety-net poll, every 15 minutes, run by the server, in the
+  // deployed production service only: one booked job on the shared queue with
+  // Redis (once across instances), a timer without it. The scheduler workflow
+  // is now its secondary trigger, because GitHub ran its 15-minute schedule one
+  // to four times a day. Fire-and-forget, like the worker above.
+  runBackgroundWork(() => import("../connectors/shopline/pollSchedule")
+    .then((p) => { p.startShoplinePollSchedule(); })
+    .catch((e) => console.error("[boot] SHOPLINE poll schedule unavailable:", loggableError(e))));
+
+  // The SHOPLINE daily batch (02:20 UTC) and webhook reconciler (every 6 hours
+  // from 01:40 UTC), on the same footing as the poll above, and for the same
+  // reason: GitHub missed a day of the batch and ran the reconciler one to three
+  // times a day against four. The workflow stays their secondary trigger; both
+  // are safe to run twice at once (the GDPR reminder's daily claim, each store's
+  // webhook lease).
+  runBackgroundWork(() => import("../connectors/shopline/dailyBatchSchedule")
+    .then((d) => { d.startShoplineDailyBatchSchedule(); })
+    .catch((e) => console.error("[boot] SHOPLINE daily batch schedule unavailable:", loggableError(e))));
+  runBackgroundWork(() => import("../connectors/shopline/webhookReconcilerSchedule")
+    .then((w) => { w.startShoplineWebhookReconcilerSchedule(); })
+    .catch((e) => console.error("[boot] SHOPLINE webhook reconciler schedule unavailable:", loggableError(e))));
+
   // Outbound webhook deliveries and Shopify manual syncs retained in Redis
   // through a restart resume now, not when the next one is dispatched or
   // requested. Durable queues only; fire-and-forget, like the worker above.

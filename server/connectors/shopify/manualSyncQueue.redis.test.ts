@@ -1,13 +1,14 @@
 /**
- * The manual-sync queue against a real BullMQ. Skipped unless REDIS_URL is set
- * (CI included), like server/jobQueue.durability.test.ts. Locally:
+ * The manual-sync queue against a real BullMQ. Skipped unless REDIS_URL is set,
+ * which in CI is the Redis step, like server/jobQueue.durability.redis.test.ts.
+ * Locally:
  *
  *   REDIS_URL=redis://127.0.0.1:6379 npx vitest run server/connectors/shopify/manualSyncQueue.redis.test.ts
  *
  * The sync cycle itself is replaced: this pins the QUEUE's behaviour — stores
  * run in parallel, one store never twice at once, and a failed run is not retried.
  *
- * ISOLATED BY NAME, like jobQueue.durability.test.ts. The queue is built by the
+ * ISOLATED BY NAME, like jobQueue.durability.redis.test.ts. The queue is built by the
  * production factory (same options) and fed by the production job builder (same
  * names and coalescing), but under a queue name unique to this run — so no app
  * sharing the Redis, local or otherwise, has a worker on it, and the cleanup
@@ -17,6 +18,11 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { JobQueue } from "../../jobQueue";
 import type { ShopifyManualSyncPayload } from "./manualSync";
+
+// Longer than every wait below, for server/shoplinePoll.redis.test.ts's reason:
+// on a slow machine the test should pass slowly, and a stall should fail naming
+// what it waited for, not with vitest's bare 5-second timeout.
+vi.setConfig({ testTimeout: 60_000 });
 
 const REDIS_URL = process.env.REDIS_URL?.trim();
 const QUEUE_NAME = `test-shopify-manual-sync-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

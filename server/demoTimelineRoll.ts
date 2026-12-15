@@ -73,6 +73,7 @@ import { createAuditLog, getDb } from "./db";
 import { DEMO_REPORT_MARKER, isSeededReportSummary } from "./demoReportSeed";
 import { buildReportSummary } from "./reportSummary";
 import { loggableError } from "./dbErrors";
+import { deployedProductionService } from "./deployedService";
 import { applicationLifecycle, runBackgroundWork } from "./maintenance/lifecycle";
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
@@ -592,46 +593,22 @@ export async function rollAllDemoTimelines(env: NodeJS.ProcessEnv = process.env)
 
 /**
  * Where the scheduled roll may run: the deployed production service, and
- * nowhere else. Pure, so every environment is tested.
- *
- * ── An allow-list, and why ────────────────────────────────────────────────
+ * nowhere else (`deployedProductionService`, which says why). Pure, so every
+ * environment is tested.
  *
  * The first version refused under test and on-premise and ran EVERYWHERE
  * else — including `pnpm dev` on a laptop, whose `.env` holds the production
  * DATABASE_URL. Starting a dev server would have rewritten production demo
- * tenants a minute later. Review caught it. That is the `db:push` hazard
- * again (CLAUDE.md §12), and the lesson from that one applies: enumerate what
- * is provably safe and refuse the rest, because a list of dangerous places can
- * always be re-spelled.
- *
- * Provably the deployed service means BOTH:
- *   - NODE_ENV=production — set by `pnpm start`, never by `pnpm dev`;
- *   - RAILWAY_ENVIRONMENT_NAME=production — injected by Railway at runtime,
- *     and by nothing on a developer machine. The name, not the variable's
- *     presence: a Railway PR or staging environment copies production's
- *     variables, DATABASE_URL included, and would roll production data from
- *     unmerged code.
+ * tenants a minute later. Review caught it, and the rule is now shared by
+ * every timer that acts on production data by itself.
  *
  * There is no override. A deliberate manual roll is the operator CLI
  * (`pnpm demo:recency --commit`), which names its tenant and says what it
  * will do before it does it.
  */
 export function rollEnabledHere(env: NodeJS.ProcessEnv): { enabled: true; minutes: number } | { enabled: false; reason: string } {
-  if (env.VITEST) return { enabled: false, reason: "under test" };
-  if ((env.DEPLOYMENT_MODE ?? "cloud").toLowerCase() === "on_premise") {
-    // A bank's own install has no demo tenants to keep fresh, and a timer that
-    // rewrites rows is not something it asked for.
-    return { enabled: false, reason: "on-premise deployment" };
-  }
-  const railwayEnv = env.RAILWAY_ENVIRONMENT_NAME ?? env.RAILWAY_ENVIRONMENT;
-  if (env.NODE_ENV !== "production" || railwayEnv !== "production") {
-    return {
-      enabled: false,
-      reason:
-        `not the deployed production service (NODE_ENV=${env.NODE_ENV ?? "unset"}, ` +
-        `RAILWAY_ENVIRONMENT_NAME=${railwayEnv ?? "unset"}); both must be "production"`,
-    };
-  }
+  const here = deployedProductionService(env);
+  if (!here.deployed) return { enabled: false, reason: here.reason };
   const minutes = rollIntervalMinutes(env.DEMO_TIMELINE_ROLL_MINUTES);
   if (minutes === 0) return { enabled: false, reason: "switched off by DEMO_TIMELINE_ROLL_MINUTES" };
   return { enabled: true, minutes };

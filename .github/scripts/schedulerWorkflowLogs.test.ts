@@ -531,6 +531,42 @@ describeShoplineStep("when the webhook reconciler checks the stores", () => {
     expect(outcome.log).toContain("Stores checked: 3. Errors: 0.");
     expect(outcome.log).toContain("Topics missing: 2; re-registered: 2.");
     expect(outcome.log).toContain("Subscriptions listed: 37; at an API version other than the pinned one: 1.");
+    expect(outcome.log).toContain("Subscriptions listed at an address other than this app's webhook receiver: 0.");
+    expect(outcome.log).not.toContain("::warning::");
+  });
+
+  it("should pass with a warning when a subscription is listed at another address", () => {
+    const outcome = shopline("shoplineWebhookReconciler", answer("shoplineWebhookReconciler", { storesChecked: 3, subscriptionsElsewhere: 2 }));
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.log).toContain("Subscriptions listed at an address other than this app's webhook receiver: 2.");
+    expect(outcome.log).toContain(
+      "::warning::2 subscription(s) are listed at an address other than this app's webhook receiver, so their events may not reach it. " +
+        'Which store, topic and address is in the server log (Railway): search "[shoplineWebhookReconciler] store=".',
+    );
+  });
+
+  it("should print the count as unknown, without a warning, when the server had no address to compare with", () => {
+    const outcome = shopline("shoplineWebhookReconciler", answer("shoplineWebhookReconciler", { storesChecked: 3, subscriptionsElsewhere: null }));
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.log).toContain("Subscriptions listed at an address other than this app's webhook receiver: ?.");
+    expect(outcome.log).not.toContain("::warning::");
+  });
+
+  it("should pass, and count it, when the server was checking a store at the same time", () => {
+    // Since December 2026 the server runs the reconciler too. A store it is
+    // checking is left to it, under the store's webhook lease: not an error.
+    const outcome = shopline(
+      "shoplineWebhookReconciler",
+      answer("shoplineWebhookReconciler", { storesChecked: 3, storesBusy: 1 }),
+    );
+
+    expect(outcome.exitCode).toBe(0);
+    expect(outcome.log).toContain("Stores checked: 3. Errors: 0.");
+    expect(outcome.log).toContain(
+      "Left to another check of the same store, which held its webhook lease (not an error): 1.",
+    );
   });
 
   it("should fail the run when it could not check or repair a store", () => {

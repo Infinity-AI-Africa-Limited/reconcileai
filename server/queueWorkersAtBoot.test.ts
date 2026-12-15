@@ -89,6 +89,16 @@ describe("when the server boots", () => {
   it.each([
     ['import("../webhookDelivery")', ".then((m) => m.startWebhookDeliveryWorker())"],
     ['import("../connectors/shopify/syncQueue")', ".then((m) => m.startShopifyManualSyncWorker())"],
+    // Not a worker for retained work only: without it, no poll runs between the
+    // scheduler workflow's calls (server/connectors/shopline/pollSchedule.ts).
+    ['import("../connectors/shopline/pollSchedule")', ".then((p) => { p.startShoplinePollSchedule(); })"],
+    // Likewise the daily batch and the webhook reconciler: without these, each
+    // runs only when GitHub's best-effort scheduler calls it.
+    ['import("../connectors/shopline/dailyBatchSchedule")', ".then((d) => { d.startShoplineDailyBatchSchedule(); })"],
+    [
+      'import("../connectors/shopline/webhookReconcilerSchedule")',
+      ".then((w) => { w.startShoplineWebhookReconcilerSchedule(); })",
+    ],
   ])("should start the worker behind %s", (module, call) => {
     const at = boot.indexOf(call);
     expect(at).toBeGreaterThan(-1);

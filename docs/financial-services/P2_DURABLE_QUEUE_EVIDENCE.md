@@ -33,13 +33,24 @@ Railway's own probe (`/api/healthz`) is untouched.
 
 ## 2. Failure-mode tests
 
-`server/jobQueue.durability.test.ts`. Skipped unless `REDIS_URL` is set, so CI
-stays green today and the suite **activates automatically** the moment the addon
-exists. Run locally with:
+`server/jobQueue.durability.redis.test.ts` (named `jobQueue.durability.test.ts`
+until December 2026). Skipped unless `REDIS_URL` is set. Run locally with:
 
 ```bash
-docker run -d --rm --name reconcileai-test-redis -p 6380:6379 redis:7-alpine
+docker run -d --rm --name reconcileai-test-redis -p 6380:6379 redis:7.4-alpine
 ```
+
+```bash
+REDIS_URL=redis://127.0.0.1:6380 npx vitest run server/jobQueue.durability.redis.test.ts
+```
+
+> **Correction (December 2026).** This section said the suite would "activate
+> automatically the moment the addon exists". It did not. Production's Redis
+> (confirmed live on 2026-10-06) gave Railway a Redis, not CI, and CI set no
+> `REDIS_URL`. So on every CI run until December 2026 these tests were skipped
+> and reported green. CI's Tests job now runs every `*.redis.test.ts` file in a
+> step of its own, against a throwaway Redis, and fails if any test in them is
+> skipped.
 
 | Criterion | Test | Result |
 |---|---|---|

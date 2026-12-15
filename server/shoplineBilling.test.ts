@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { processBillingWebhook, hasActiveSubscription, getStoreSubscription, isSyncBlockedBySubscription } from "./connectors/shopline/billingWebhook";
 import { billingLedgerFake } from "./connectors/shopline/billingLedger.testkit";
 import { SHOPLINE_BILLING_WEBHOOK_TOPICS, TIER_1_SUBSCRIPTION_BANDS, SHOPLINE_WEBHOOK_TOPICS } from "../shared/shoplineConstants";
+import { SHOPLINE_REQUIRED_WEBHOOK_TOPICS } from "./connectors/shopline/webhookSubscriptions";
 
 // ─── Constants validation ─────────────────────────────────────────────────────
 
@@ -32,11 +33,16 @@ describe("SHOPLINE Billing Constants (confirmed portal settings)", () => {
   });
 
   it("includes billing topics in automatic webhook registration and recovery", () => {
+    // Install (routes.ts) and the reconciler (scheduledSync.ts) both register
+    // through ensureShoplineWebhooks, which registers exactly this list.
+    expect([...SHOPLINE_REQUIRED_WEBHOOK_TOPICS].sort()).toEqual(
+      [...SHOPLINE_WEBHOOK_TOPICS, ...SHOPLINE_BILLING_WEBHOOK_TOPICS].sort(),
+    );
     const registrationSource = readFileSync("server/connectors/shopline/routes.ts", "utf8");
     const recoverySource = readFileSync("server/connectors/shopline/scheduledSync.ts", "utf8");
 
-    expect(registrationSource).toContain("...SHOPLINE_BILLING_WEBHOOK_TOPICS");
-    expect(recoverySource).toContain("...SHOPLINE_BILLING_WEBHOOK_TOPICS");
+    expect(registrationSource).toContain("ensureShoplineWebhooks(");
+    expect(recoverySource).toContain("ensureShoplineWebhooks(");
   });
 
   it("subscription bands match confirmed portal pricing (7-day trial)", () => {

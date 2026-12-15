@@ -1,0 +1,46 @@
+diff --git a/dist/cjs/classes/redis-connection.js b/dist/cjs/classes/redis-connection.js
+index c666e2befd693a6f322b1cc1db9682084f99967f..cdbaca2b74a00937cfd51e9e32f85d827c58561f 100644
+--- a/dist/cjs/classes/redis-connection.js
++++ b/dist/cjs/classes/redis-connection.js
+@@ -84,7 +84,17 @@ class RedisConnection extends events_1.EventEmitter {
+             this.emit('ready');
+         };
+         this.initializing = this.init();
+-        this.initializing.catch(err => this.emit('error', err));
++        this.initializing.catch(err => {
++            // Backported from BullMQ 6 (patches/bullmq@5.79.3.patch). close()
++            // removes every listener, and an `error` emitted with none throws,
++            // here inside a promise handler: an unhandled rejection. It happens
++            // when a connection that never became ready is closed and its
++            // readiness wait fails afterwards. Anything awaiting `initializing`
++            // still sees the error.
++            if (this.listenerCount('error') > 0) {
++                this.emit('error', err);
++            }
++        });
+     }
+     checkBlockingOptions(msg, options, throwError = false) {
+         if (this.extraOptions.blocking && options && options.maxRetriesPerRequest) {
+diff --git a/dist/esm/classes/redis-connection.js b/dist/esm/classes/redis-connection.js
+index 41968a4d7aee8ae558711c9568c803c3620b555a..741f7d36371a31a06c1efca9c6a3cfdc6c665709 100644
+--- a/dist/esm/classes/redis-connection.js
++++ b/dist/esm/classes/redis-connection.js
+@@ -81,7 +81,17 @@ export class RedisConnection extends EventEmitter {
+             this.emit('ready');
+         };
+         this.initializing = this.init();
+-        this.initializing.catch(err => this.emit('error', err));
++        this.initializing.catch(err => {
++            // Backported from BullMQ 6 (patches/bullmq@5.79.3.patch). close()
++            // removes every listener, and an `error` emitted with none throws,
++            // here inside a promise handler: an unhandled rejection. It happens
++            // when a connection that never became ready is closed and its
++            // readiness wait fails afterwards. Anything awaiting `initializing`
++            // still sees the error.
++            if (this.listenerCount('error') > 0) {
++                this.emit('error', err);
++            }
++        });
+     }
+     checkBlockingOptions(msg, options, throwError = false) {
+         if (this.extraOptions.blocking && options && options.maxRetriesPerRequest) {
