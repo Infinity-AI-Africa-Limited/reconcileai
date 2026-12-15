@@ -548,8 +548,33 @@ read_orders, read_payment, read_store_information, read_returns, read_gift_card
 > `reconcileai-dev`, and read the changelog for every endpoint in §2B.14 first.
 > Versions before `v20250301` were retired on 2026-09-30. See §2B.14.
 
-**Rate Limiting:** Leaky bucket — burst 40, drain 4 req/s per store. Implementation
-uses a conservative 3 req/s ceiling with exponential backoff on 429.
+**Rate Limiting:** Leaky bucket — burst 40, drain 4 req/s per store. The client
+sends one request per store every 250 ms (`rateLimiter.ts`, i.e. 4 req/s, not
+the 3 this line once said). A 429 is retried up to three times:
+- the wait is SHOPLINE's `Retry-After` when that is a whole number of seconds,
+  and 2 seconds otherwise (an HTTP-date included);
+- it doubles with each retry and is capped at 30 seconds
+  (`SHOPLINE_MAX_RETRY_WAIT_MS`).
+
+**Request deadline (since December 2026):** every attempt is abandoned after 30
+seconds, its body included (`requestDeadline.ts`). That covers API calls and the
+token create and refresh calls. So one call ends within about three and a half
+minutes however SHOPLINE answers. Before this, only webhook registration had a
+deadline. Every other request waited on Node's fetch defaults: 300 seconds for
+the headers, then 300 seconds between body chunks, with no limit overall.
+- **A timeout is never retried.** It is a `ShoplineRequestTimeoutError`, not a
+  `ShoplineApiError`, because SHOPLINE may still act on a request it did not
+  answer.
+- **It reaches `lastSyncError` naming the endpoint:**
+  `SHOPLINE API timeout on /orders.json: …`.
+- **Page sizes checked against synthetic data only (December 2026).** The
+  largest pages requested are 100 orders and 250 payment transactions.
+  - 100 orders of five line items is about 1 MB of JSON. It misses the deadline
+    only below about 35 KB/s.
+  - 100 orders of thirty line items is about 4.4 MB. Over a socket throttled to
+    256 KB/s it read in 17.5 seconds.
+  - SHOPLINE's own time to build a page was not measured: the development
+    stores are blank.
 
 **Webhook Delivery Contract:**
 - Must ack within **5 seconds** (queue-first design)
@@ -572,15 +597,16 @@ The SHOPLINE connector follows the same pattern as `server/connectors/woodcore/`
 | `signature.ts` | Three HMAC-SHA256 modes (GET sorted params, webhook body, POST body+timestamp); tolerant hex/base64; `timingSafeEqual` |
 | `auth.ts` | OAuth handlers: install-request verify → authorize redirect; callback verify → token create; proactive refresh at 9h |
 | `tokenStore.ts` | AES-256-GCM encrypted token persistence (`tk1:` envelope format); key derived from `JWT_SECRET`; auto-refresh on read |
-| `apiClient.ts` | Signed/Bearer REST client: version pinning, link-header pagination, 429 backoff (≤3 rps), `traceId` logging |
+| `apiClient.ts` | Signed/Bearer REST client: version pinning, link-header pagination, 4 req/s per store, capped 429 backoff, `traceId` logging |
+| `requestDeadline.ts` | The 30-second deadline on every attempt to reach SHOPLINE, body included, for the API client and token create/refresh (§2B.3) |
 | `ingest.ts` | Normalises SHOPLINE orders/payments/payouts → canonical `transactions` rows with `rawData` metadata contract |
 | `webhookHandler.ts` | Express receiver: raw-body HMAC verify → resolve store → dedupe on `X-Shopline-Webhook-Id` → persist → process inline → ack 200 |
 | `billingWebhook.ts` | Billing lifecycle: the 3 `appsubscription/*` topics → `sl_connector_subscriptions` state machine; `paid` applied once per charge via `sl_connector_billing_charges` (§2B.2) |
 | `syncOrchestrator.ts` | Full sync cycle: fetch orders+payments+payouts → normalise → persist → run retail reconciliation engine → create exceptions |
 | `settlementSync.ts` | Settlement-specific sync: normalises settlement records and runs retail reconciliation |
 | `onboarding.ts` | Self-serve provisioning: creates org (segment `retail_commerce`), admin user, channels, connector rows, seeds templates |
-| `routes.ts` | Express routes: `/api/shopline/install`, `/api/shopline/callback`, `/api/webhooks/shopline`, GDPR endpoints |
-| `webhookSubscriptions.ts` | List a store's webhook subscriptions and register the missing required topics, under the store's lease in `scheduled_work_leases` (the reconciler and an install both use it; §2B.7) |
+| `routes.ts` | Express routes: `/api/shopline/install`, `/api/shopline/callback`, `/api/webhooks/shopline` (`SHOPLINE_WEBHOOK_PATH`), GDPR endpoints |
+| `webhookSubscriptions.ts` | List a store's webhook subscriptions and register the missing required topics, under the store's lease in `scheduled_work_leases`. The only code that registers a subscription; the reconciler and an install call it (§2B.7) |
 | `pollSchedule.ts`, `dailyBatchSchedule.ts`, `webhookReconcilerSchedule.ts` | The server's own schedules for the poll, the daily batch and the reconciler, on `server/scheduledChain.ts` (§2B.7) |
 
 ### 2B.5 Database Schema (4 Phase 1 tables, plus the charge ledger)
@@ -700,10 +726,15 @@ missed webhook could wait most of a day.
   - A poll that never finishes holds the chain until it does. It is not cut off:
     an abandoned poll keeps its database connections, and the polls after it
     would wait on the same locks and pile up.
+    - Since December 2026 no SHOPLINE request in it waits more than 30 seconds
+      for an answer, or 30 seconds between 429 retries (§2B.3).
+    - A poll over many stores and pages can still run long, and nothing bounds
+      a wait on the database.
 - **What is proven, and what is not:**
   - The chain is proven against a real Redis, with two instances on one queue
-    (`server/shoplinePoll.redis.test.ts`), but only locally. CI has no Redis, so
-    every `*.redis.test.ts` is skipped there.
+    (`server/shoplinePoll.redis.test.ts`). CI runs it, with every other
+    `*.redis.test.ts` file, in the Tests job's Redis step (§16). Until December
+    2026 CI had no Redis and skipped them all.
   - Not proven: the chain on production's Redis. Check `/api/health` and the log
     lines above after it deploys.
 
@@ -724,7 +755,7 @@ against four, and skipped the daily batch on 2026-12-02.
   - A run books the first such time at least half a period after it began. A boot
     or watchdog request books the next such time, so a deploy never runs one
     early.
-  - Proven on a real Redis with two instances (`server/scheduledChain.redis.test.ts`):
+  - Proven on a real Redis with two instances, in CI (`server/scheduledChain.redis.test.ts`):
     one run per time, never two at once, a lost booking replaced at the next time.
 - **Each is safe to run twice at once, which is what made the move possible:**
   - **The GDPR reminder goes out at most once per UTC day**, whoever runs the batch
@@ -753,9 +784,10 @@ against four, and skipped the daily batch on 2026-12-02.
       sees what the first check registered;
     - the lease is renewed right before each attempt to register, **retries
       included** (`ShoplineAttemptGuard`, `apiClient.ts`). After a 429 the
-      client waits as long as SHOPLINE's `Retry-After` says, so renewing only
-      before each topic let a retry outlive the lease (Greptile, #250). A check
-      that lost its lease stops, with the request unsent;
+      client waited as long as SHOPLINE's `Retry-After` said, so renewing only
+      before each topic let a retry outlive the lease (Greptile, #250). The
+      wait is now capped at 30 seconds (§2B.3). A check that lost its lease
+      stops, with the request unsent;
     - each attempt is abandoned after 30 seconds, so one sent just after a
       renewal ends long before the 15-minute lease could lapse;
     - a registration with no definite answer (a timeout, a broken connection, a
@@ -767,6 +799,16 @@ against four, and skipped the daily batch on 2026-12-02.
       `webhookRegistrationAttempts.db.test.ts` runs the real client's retry: with
       the lease checked only before the first attempt, the retry registers the
       topic a second time.
+  - **Nothing else registers a subscription.** Both callers register at
+    `APP_URL` + `SHOPLINE_WEBHOOK_PATH` (`/api/webhooks/shopline`), the route
+    `routes.ts` serves. `webhookRegistrationGate.test.ts` fails CI on any other
+    caller of `ensureShoplineWebhooks` or of the raw `registerWebhook`, and on
+    `webhooks.json` written outside the API client.
+    - Until December 2026 a tRPC procedure, `shoplineConnector.registerWebhooks`,
+      did. It took the address from its caller, registered at
+      `/api/shopline/webhook`, which nothing serves, and held no lease. Nothing
+      in the client called it. It was removed rather than rebuilt, since the
+      reconciler already restores a missing topic within 6 hours.
   - **Assumed, not proven:** that SHOPLINE's `/webhooks.json` lists a
     subscription as soon as the request registering it has answered, and that
     a request it left unanswered is acted on or dropped within 15 minutes.
@@ -785,8 +827,12 @@ against four, and skipped the daily batch on 2026-12-02.
   - A run cut off by a restart is not retried; the next is at its next time.
   - A chain lost just before one of its times, and restarted after it, misses
     that run. The workflow still calls each.
-  - The reconciler registers to `APP_URL`. Without it a run lists only, and
-    reports each missing topic as an error.
+  - The reconciler registers at `APP_URL`, from server configuration only,
+    whichever trigger runs it. Until December 2026 the HTTP trigger fell back to
+    the request's `Origin` header, so the caller chose the address. Without
+    `APP_URL` a run lists only, reports each missing topic as an error, and
+    answers `subscriptionsElsewhere` as unknown (`null`; the workflow prints
+    `?`).
   - Not proven: either chain on production's Redis. Check `/api/health` and the
     log lines above after it deploys.
 
@@ -1279,6 +1325,21 @@ Re-check this table when a new notice arrives, and add a row for it.
     created somewhere else. But a subscription that exists only in the legacy
     page may not be listed at all. So it is still **not known** whether that page
     shows those same 12 or a second, parallel set.
+    - **Addresses too, since December 2026.** The line gives each subscription
+      listed at an address other than this app's receiver (`elsewhere=`). It
+      keeps the path on our own origin and only the origin on any other, and
+      never a query: either can be a credential. The response counts them
+      (`subscriptionsElsewhere`), and the workflow warns when that is above 0.
+      Before this, nothing showed where a subscription delivers: #213 reported
+      topic and version only.
+    - **Why it matters:** a topic counts as present whatever its address. So a
+      subscription at a wrong address hides a dark topic from the reconciler,
+      which then never restores it. It is reported, not repaired: a second
+      subscription to that topic is the parallel set this rehearsal must rule
+      out first.
+    - **Not yet observed:** that SHOPLINE's list carries each subscription's
+      address. The first run after this deploys shows it; a subscription listed
+      without one reads `(no-address)`.
     - *If they are the same 12,* a replacement changes that topic's event version.
       Order topics do not feel it: `scheduleReconciliation` takes only the
       organisation, store and topic, and the sync it schedules pulls through the
@@ -1971,10 +2032,23 @@ Most of the original launch-blocking debt is now **resolved**. Current status:
 > The boot log `BullMQ backend active` for `shopify-privacy` also shows it.
 > **Never** infer it from webhooks returning 200: they return 200 either way.
 >
-> An unreachable Redis **hangs** rather than failing, because BullMQ's default
-> retry never gives up and the connection (`{ url }` only) keeps ioredis's
-> default offline queue. So every queue call the server makes that can reach
-> Redis carries a deadline (`raceDeadline` in `server/jobQueue.ts`):
+> An unreachable Redis **hangs** rather than failing. How it hangs depends on
+> the outage. The connection is `{ url }` only, so every ioredis default
+> applies, and no command has a timeout:
+>
+> - **Never reachable** (nothing listening, or a proxy that accepts and never
+>   answers): BullMQ waits for a ready connection, and its retry never gives up.
+>   ioredis's connect timeout ends at the TCP handshake, so a proxy that accepts
+>   the connection never trips it.
+> - **Stops answering mid-session** (overloaded, stalled or cut off): commands
+>   are sent, and Redis acts on them, but no answer comes back.
+> - **Restarts** (every connection dropped): ioredis holds each command until it
+>   reconnects, then sends it. That covers a command it could not send (its
+>   offline queue) and one sent but never answered
+>   (`autoResendUnfulfilledCommands`).
+>
+> So every queue call the server makes that can reach Redis carries a deadline
+> (`raceDeadline` in `server/jobQueue.ts`):
 >
 > - the health and readiness count reads (`allQueueStats` via `boundedStats`,
 >   and `confirmShopifyRuntimeQueues`), so `/api/health` reports `unreachable`
@@ -1987,8 +2061,54 @@ Most of the original launch-blocking debt is now **resolved**. Current status:
 > **A deadline ends the wait, not the command.** An enqueue refused on time can
 > still land once Redis answers. That is logged ("completed after its
 > deadline"), and a rejection means "not known to be queued", never "will not
-> run". So job names must make a repeat harmless (`uniqueJobNames`,
-> `coalesceKey`) or handlers must claim their work conditionally.
+> run". A command can also run twice: ioredis resends one whose answer was lost
+> when its connection dropped, so if Redis had already run it, it runs again.
+> That follows from the resend; no test shows it. So job names must make a
+> repeat harmless (`uniqueJobNames`, `coalesceKey`) or handlers must claim
+> their work conditionally.
+>
+> **Proven against the real BullMQ and ioredis (December 2026):**
+>
+> - `server/jobQueue.redisNeverAnswers.test.ts`, in the main suite (it needs no
+>   Redis). A fake Redis accepts and never answers, or nothing listens:
+>   - `enqueue()`, `remove()` and the count read answer on time;
+>   - `confirmShopifyRuntimeQueues` answers `queue_timeout`, from the real
+>     Shopify queues;
+>   - closing a stuck queue leaves no connection open, no reconnect timer
+>     running and no rejection unhandled, including when a connection that
+>     never became ready fails after the close (the BullMQ bug below).
+> - `server/jobQueue.redisStopsAnswering.redis.test.ts`, in the Redis step
+>   (§16). A proxy in front of a real Redis holds its answers, or drops every
+>   connection and comes back:
+>   - each refused operation was already done: the enqueue queued, the removal
+>     removed, the redelivery re-armed. Each completes once Redis answers, and
+>     that is logged;
+>   - an enqueue refused while Redis restarts reaches Redis only once it is
+>     back, and then runs.
+> - With the deadline removed, every one of these tests fails, naming the wait
+>   nothing ended. The exception is the test for the BullMQ bug below, which
+>   involves no deadline.
+>
+> **A BullMQ 5 bug, patched (December 2026).**
+> - **The bug:** closing a queue whose Redis had been unreachable since the
+>   queue was created could leave a rejection unhandled. A connection that
+>   never became ready failed after `close()` had removed its listeners. BullMQ
+>   then re-emitted the failure as an `error` with no listener, which throws.
+> - **Why it matters:** the server has no `unhandledRejection` handler, so Node
+>   would end the process partway through shutdown. `closeApplicationResources`
+>   closes the queues and then the database pools.
+> - **The fix:** `patches/bullmq@5.79.3.patch` backports BullMQ 6's fix, which
+>   emits only when something is listening. No 5.x release has it (checked up to
+>   5.81.6). When upgrading bullmq, drop the patch for 6, or redo it for
+>   another 5.x. pnpm refuses an install whose patch matches no installed
+>   version (`ERR_PNPM_PATCH_NOT_APPLIED`), so an upgrade cannot lose it
+>   silently.
+> - **The proof:** the last test in `jobQueue.redisNeverAnswers.test.ts` fails
+>   without the patch. It was found because the close test failed once in ten
+>   runs on an overloaded machine.
+>
+> **Not proven:** production's Redis; a failover to a replica; and a Redis that
+> answers slowly rather than not at all.
 >
 > Never add a queue call outside these bounds, never treat a refused enqueue
 > as proof the work will not run, and never await a Redis probe before
@@ -2477,6 +2597,17 @@ PR #68 received twice while appearing to have been reviewed. A review body
 matching `/credit limit|upgrade your plan/i` means **no review happened**; report
 that rather than treating the PR as reviewed.
 
+**Once Greptile has reviewed a PR, don't replace its description.** Greptile
+writes its summary into the description itself, between `<!-- greptile_comment -->`
+and `<!-- /greptile_comment -->`, and writes it again only at its next review, such
+as after a new commit. Replacing the description deletes the summary. Copying the
+block back does not work from a Claude session: the session's GitHub connection
+rewrites HTML and some links in a description, so the block arrives garbled. Post
+later evidence, such as CI results, as a comment on the PR instead.
+
+Learned on 2026-12-05 on #251: adding CI results to its description deleted the
+summary, and copying it back garbled it.
+
 **A green Greptile review now unblocks a merge by itself (observed 2026-12-04).**
 Greptile now submits `APPROVED` reviews, and GitHub counts them toward the
 approving review `main` requires. On 2026-12-04, every open PR against `main`
@@ -2576,6 +2707,23 @@ sandbox.
   legitimately must is listed there with its reason.
 - **Split routers** when any router file exceeds 150 lines — use `server/routers/<feature>.ts`
 - **Vitest tests required** for every new procedure and engine function
+- **A test that needs a real Redis goes in a file named `*.redis.test.ts`**, and
+  skips when `REDIS_URL` is unset. CI's Tests job runs the full suite without
+  Redis, then runs every `*.redis.test.ts` file, and only those, in a step that
+  sets `REDIS_URL`. Not for the whole job: production code picks its queue
+  backend from `REDIS_URL`, and some tests behave differently when it is set
+  (the Tests job in `.github/workflows/ci.yml` names them).
+  - **CI fails unless every test ran** (`.github/scripts/testRunReport.ts`). The
+    full suite may skip only tests in `*.redis.test.ts` files, and the Redis step
+    may skip nothing. So a real-Redis test in a file named anything else fails CI
+    instead of never running. Three such files did, unnoticed, until December 2026.
+  - Run them locally against a throwaway Redis on loopback, never a shared one.
+    The maintenance tests also insist on `RECONCILEAI_TEST_REDIS_URL`, set to the
+    same exact `redis://127.0.0.1:<port>`:
+
+    ```bash
+    REDIS_URL=redis://127.0.0.1:6379 RECONCILEAI_TEST_REDIS_URL=redis://127.0.0.1:6379 pnpm test:redis
+    ```
 - **Never use `&&` for conditional rendering in JSX** — use a ternary with an
   explicit `null`. `{count && <X/>}` renders a literal `0` when `count` is `0`,
   because `0` is falsy but still a valid React child. The bug only appears on the

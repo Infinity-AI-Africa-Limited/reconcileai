@@ -44,6 +44,7 @@ export const SCHEDULED_RESPONSE_FIELDS = {
     "totalErrors",
     "subscriptionsListed",
     "subscriptionsNotPinned",
+    "subscriptionsElsewhere",
     "durationMs",
   ],
 } as const;
@@ -56,11 +57,18 @@ export interface CatchUpRewind {
   storesRewound: number;
 }
 
-/** A handler's success answer: exactly its listed fields; every one a count except these. */
+/**
+ * A handler's success answer: exactly its listed fields; every one a count
+ * except these. `subscriptionsElsewhere` is null when the server has no
+ * APP_URL to compare subscription addresses with, so the workflow prints "?"
+ * rather than a 0 that no check produced.
+ */
 export type ScheduledResponse<H extends ScheduledHandler> = {
   [K in (typeof SCHEDULED_RESPONSE_FIELDS)[H][number]]: K extends "ok"
     ? true
     : K extends "catchUpRewind"
       ? CatchUpRewind | null
-      : number;
+      : K extends "subscriptionsElsewhere"
+        ? number | null
+        : number;
 };
