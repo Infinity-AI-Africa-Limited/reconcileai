@@ -29,7 +29,7 @@
  * block every other reader of the row.
  */
 import crypto from "node:crypto";
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, like, lt } from "drizzle-orm";
 import { scheduledWorkLeases } from "../drizzle/schema";
 import type { DbExecutor } from "./db";
 import { isDuplicateKeyError } from "./dbErrors";
@@ -103,7 +103,18 @@ export async function releaseWorkLease(db: DbExecutor, lease: WorkLease): Promis
  * Delete leases that expired before `before`. An expired lease is held by no
  * one, so this only keeps the table small: one daily key a day would otherwise
  * stay for ever. Answers how many it deleted.
+ *
+ * With `keyPrefix`, only leases whose work key starts with it, taken literally
+ * (`%` and `_` in it are not wildcards). A caller that cleans up only the kind
+ * of work it owns cannot reach another kind's rows, whatever their dates: a
+ * test that runs it with synthetic dates then leaves other files' rows alone
+ * (scheduledWorkLease.db.test.ts explains the eras).
  */
-export async function deleteExpiredWorkLeases(db: DbExecutor, before: Date): Promise<number> {
-  return matchedRows(await db.delete(scheduledWorkLeases).where(lt(scheduledWorkLeases.expiresAt, before)));
+export async function deleteExpiredWorkLeases(db: DbExecutor, before: Date, keyPrefix?: string): Promise<number> {
+  const expired = lt(scheduledWorkLeases.expiresAt, before);
+  const where =
+    keyPrefix === undefined
+      ? expired
+      : and(expired, like(scheduledWorkLeases.workKey, `${keyPrefix.replace(/[%_\\]/g, "\\$&")}%`));
+  return matchedRows(await db.delete(scheduledWorkLeases).where(where));
 }
