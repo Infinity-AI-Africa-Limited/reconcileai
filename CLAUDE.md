@@ -2041,6 +2041,25 @@ pnpm db:migrate
 >   with `getConnection()`. Never rely on `connectionLimit: 1`, which keeps the
 >   reliance hidden.
 
+> **MySQL and TiDB lock differently, and CI runs only MySQL.**
+>
+> - **InnoDB** (CI, every on-premise deployment) locks the gaps between index
+>   entries and takes shared locks.
+> - **TiDB** (production) does neither: "TiDB does not currently support gap
+>   locking" (pingcap/docs, `pessimistic-transaction.md`). It documents
+>   pessimistic locks only on rows a statement modifies or reads `FOR UPDATE`,
+>   and a point read `FOR UPDATE` locks its key even when the key is absent.
+>
+> So a deadlock CI finds may be impossible in production, and a lock CI proves
+> may not be taken there. Never let a no-op write (an upsert that changes
+> nothing) be the only lock on TiDB: it modifies no row, so TiDB documents no
+> lock for it.
+>
+> `lockAuditChain` (`server/db.ts`) is the worked example, since 2026-12-09
+> (#256). Its cross-tenant gate is taken only where `SELECT VERSION()` does not
+> name TiDB. The chain's own row is always locked by a point read `FOR UPDATE`.
+> `auditChainConcurrency.db.test.ts` reproduces both MySQL deadlocks it prevents.
+
 > ⚠️ **Never run `pnpm db:push` against production.** It is
 > `drizzle-kit generate && drizzle-kit migrate` — the `generate` half writes a NEW
 > migration from whatever `schema.ts` is in your working tree, then applies it.
