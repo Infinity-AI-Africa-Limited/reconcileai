@@ -20,6 +20,8 @@
   "files": [
     ".github/scripts/checkBuiltPages.test.ts",
     ".github/scripts/startTestMysql.test.ts",
+    "tools/deployRecipe.test.ts",
+    "tools/deploymentDocs.test.ts",
     "scripts/bootstrapAdminGuard.test.ts",
     "scripts/closeDuplicateRetailExceptions.test.ts",
     "client/src/lib/dailyControlPage.test.ts",

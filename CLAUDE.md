@@ -61,7 +61,11 @@ needing to be restated. It is a standard of judgement, not a tone.
 
 **Current stage:** **Live in production on Railway.** The Manus prototype has graduated to a production platform: magic-link auth, Anthropic Claude LLM, a durable job queue, email delivery, a test suite, CI, and the full SHOPLINE Tier 1 retail vertical are all shipped. Claude Code owns production engineering; Manus contributes features via PR (see Section 15).
 
-**Production deployment:** https://www.reconcileaiafrica.com/ on Railway. Auto-deploys from `main`; `pnpm db:migrate` runs as a pre-deploy step (see `railway.json` and Section 12).
+**Production deployment:** https://www.reconcileaiafrica.com/ on Railway. **Release 1 remains held;
+the recipe cutover is not completed; December-key adoption is not proved.** Automatic push deploys
+were disabled on 17 November 2026 (historical observation; verify fresh before execution). This
+candidate removes the repository recipe, not the running Nixpacks/`pnpm start` configuration.
+The proposed settings and unchanged release gates are in Section 12 and `docs/DEPLOYMENT_RAILWAY.md`.
 
 > ⚠️ **Working-tree note (2026-07-23):** a local checkout may sit *behind* `origin/main`.
 > Production `main` is the source of truth (it carries the SHOPLINE Phase 1 work and the
@@ -1133,7 +1137,7 @@ Re-check this table when a new notice arrives, and add a row for it.
 | LLM | Anthropic Claude (production) / Manus Forge (fallback) | see Section 4 |
 | Email | Resend | `server/_core/email.ts` |
 | Build | Vite + esbuild | latest |
-| Hosting | Railway (production) | auto-deploy from `main` |
+| Hosting | Railway (production) | push deploys historically disabled for held Release 1; verify current state |
 | Testing | Vitest | broad coverage (engines, routers, reports) |
 | Language | TypeScript | strict mode |
 
@@ -1860,14 +1864,78 @@ via Cloudflare. The app is a standard Node.js application, so it also runs on an
 Node-compatible host (Render, Fly.io, DigitalOcean App Platform, AWS App Runner, Google
 Cloud Run, or a self-managed VPS) — Railway is simply the current production choice.
 
-### How Railway deploys it (see `railway.json`)
+### Proposed Release 1 recipe — held, not adopted
 
-- **Builder:** Nixpacks; **build command:** `pnpm build`
-- **Pre-deploy:** `pnpm db:migrate` — **migrations run automatically on every deploy**
-- **Start:** `pnpm start`
-- **Health check:** `/api/healthz` (liveness; returns 200 while the process is alive)
-- **Restart policy:** ON_FAILURE, up to 10 retries
-- Deploys trigger automatically on push to `main`.
+**Release 1 remains held; the recipe cutover is not completed; December-key adoption is not proved.**
+This candidate deletes root `railway.json` and removes the project-installed pnpm dependency;
+it does not change the running deployment or establish saved settings. The outgoing production
+process was last observed under file-defined Nixpacks/`pnpm start`. Do not describe the incoming
+direct launcher as already protecting that process.
+
+Prerequisites remain **accepted portable backup AND successful isolated restore** and completed
+independent December key renewal before any new `main` merge. Richard, the owner, personally
+performs all merges. Neither Manus nor Claude merges, auto-merges or queues merges. Reviews,
+tests, a quotation or a backup file alone do not accept these gates. November renewal history
+must not be reused to prove December-key adoption or a current renewed-key fallback.
+
+Railway's documented planning cutoff for `railway.json` / `railway.toml` is **1 January 2027**,
+superseding the earlier 1 December 2026 date. The timezone, unlock timing and mandatory
+replacement behavior remain uncertain; removing the file from `main` alone does not prove
+settings unlock. If fields remain file-defined/unreadable, stop. Do not deploy to force unlock,
+clear a file path or guess values. The service settings are the proposed post-cutover enforcement
+location. Any change needs owner approval and matching updates here and in the deployment record.
+
+| Setting | Value |
+|---|---|
+| Builder | Railpack (no root `Dockerfile`: Railway always prefers one if it exists) |
+| Build command | `pnpm build` |
+| Pre-deploy command | `pnpm db:migrate` — **migrations run automatically on every deploy** |
+| Start command | `NODE_ENV=production exec node dist/index.js` |
+| Health check | `/api/healthz` (liveness; returns 200 while the process is alive), timeout 120 s |
+| Restart policy | ON_FAILURE, up to 10 retries |
+| Draining / overlap | 120 s / 0 s |
+
+Separately approve the non-secret `RAILPACK_VERSION=0.43.0` pin. A pre-deploy timeout of 600 seconds
+is a recommendation, not a known editable field: independently validate visibility/editability
+and obtain separate approval; do not invent a variable. Stop if the approved card requires it
+and it cannot be set; omission needs a revised reviewed card. No secret/key change is part of
+this recipe release. `.nvmrc` pins Node major 22, not an exact patch; `packageManager` pins pnpm
+10.4.1 with integrity. No application feature, schema or migration is added, but existing
+pre-deploy migrations can still write to the database.
+The recipe cutover remains its own release before the separate maintenance-page release;
+it does not clear Shopify submission or authorize bundling scheduler/worker changes.
+
+- **The start command must not go through pnpm.** The Railpack rehearsal (#236/#237) found
+  pnpm did not pass SIGTERM to the app. Direct launch drained the idle Docker app in under a
+  second. The app default is 90 s (`DEFAULT_DRAIN_TIMEOUT_MS`), inside the proposed 120 s draining
+  allowance; leave `RECONCILEAI_DRAIN_TIMEOUT_MS` unset. The separate 120 s healthcheck timeout
+  is incoming health, not outgoing shutdown grace. Idle Docker evidence does not prove live
+  Railway teardown or completion of accepted work.
+- **No project pnpm dependency or build-changing root config.** Railpack's PATH puts
+  `/app/node_modules/.bin` first; the rehearsal found dependency pnpm fetching the pinned version
+  on deploy/start. `tools/deployRecipe.test.ts` guards this and the competing root config files.
+- Automatic push deploys were disabled on 17 November 2026; *Connect Environment to Branch*
+  was shown with the repository attached. This is historical, not current proof. Manual actions,
+  staged-change Deploy and mandatory platform replacements remain possible.
+- **Deploy Latest Commit with a disconnected branch has uncertain source semantics.** Exact
+  `main` equality is necessary but insufficient: stop unless the native control/target/source is
+  certain and obtain an operator-reviewed, owner-approved resolution. Do not reconnect a branch
+  or experiment with a deployment to discover it. Staged variable Deploy is not a substitute.
+- Richard's separately approved, tested native **Alt + click Deploy** saves only the screened
+  settings batch without redeploying. Reload and prove persistence, no file-defined labels and
+  no new deployment. Foreign/secret staging, unreadable fields or unproved modifier behavior
+  means stop. Saving and deploying are separate approvals, as is any later branch reconnection.
+- Watch the separately authorized replacement and verify its exact SHA immediately. Abort is
+  allowed only if explicitly approved while that deployment certainly says Initializing or
+  Building; otherwise stop and escalate. No automatic rollback or manual migration is authorized.
+- Require a watched quiet-work baseline, viable renewed-key fallback and separately bounded
+  diagnostics. `/api/health` can write storage probes. Historical feature smoke writes are not
+  Release 1 checks. After verification, the 72-hour routine-variable quiet period does not
+  prohibit or authorize incident/security response. Do not enable Wait for CI or reconnect
+  `main` without separate approval and replacement safeguards.
+
+See `docs/DEPLOYMENT_RAILWAY.md` §§1/4/7/8 for source, settings, verification and failure stops.
+Test-only #244/#245 remain **NEVER MERGE**. These documentation checks prove no live setting.
 
 > **Migration safety (learned the hard way):** migrations are **append-only**. Never
 > re-number an already-applied migration — doing so has broken a Railway deploy before
@@ -1907,9 +1975,9 @@ pnpm install
 # Build frontend and backend (Vite for client, esbuild for server)
 pnpm build
 
-# Start production server
-pnpm start
-# equivalently: NODE_ENV=production node dist/index.js
+# Direct production launcher reference only; not permission to start this held release.
+# Do not use the historical pnpm launcher (see above).
+NODE_ENV=production exec node dist/index.js
 ```
 
 **Build output:**
@@ -1958,8 +2026,8 @@ Proxy status: Proxied
 
 | Platform | Best for | Notes |
 |---|---|---|
-| **Railway** | Simplest deployment, automatic GitHub deploys | Connect GitHub repo, set env vars, deploy in < 5 min |
-| **Render** | Free tier available, auto-deploys from GitHub | Set `pnpm build` as build command, `pnpm start` as start command |
+| **Railway** | Existing production host | Held recipe-only cutover; no new service or automatic-deploy setup (§12) |
+| **Render** | Free tier available, auto-deploys from GitHub | Set `pnpm build` as build command and `NODE_ENV=production node dist/index.js` as start command (not `pnpm start`, which does not pass SIGTERM on) |
 | **Fly.io** | Low-latency, close to Nigerian users (has Johannesburg region) | Requires `fly.toml` config file |
 | **DigitalOcean App Platform** | Straightforward, predictable pricing | Good for production workloads |
 | **Self-managed VPS (DigitalOcean Droplet / Hetzner)** | Full control, cheapest at scale | Use PM2 for process management, Nginx as reverse proxy |
@@ -2155,9 +2223,10 @@ Manus (the AI prototyping agent) builds new features, improvements, and fixes on
 
 1. Pull the PR branch
 2. Review and harden the code for production
-3. Merge to `main` once satisfied
+3. Return review evidence and unresolved findings to Richard.
 
-**Manus never merges its own PRs.** Merging is always Claude's responsibility.
+**Richard, the owner, personally performs all merges. Neither Manus nor Claude merges any PR.**
+The Release 1 recovery and December-key prerequisites in §12 remain in force.
 
 ### Branch Naming Convention
 
@@ -2251,7 +2320,7 @@ tok=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | sed -
 
 | Remote name | Repository | Notes |
 |---|---|---|
-| `origin` (Primary) | `Infinity-AI-Africa-Limited/reconcileai` | Canonical repo; Claude reads and merges PRs here |
+| `origin` (Primary) | `Infinity-AI-Africa-Limited/reconcileai` | Canonical repo; Claude reviews, Richard merges here |
 | `mirror` | `MistaRichMan/reconcileai` | Kept at par |
 
 **Dual-push rule:** every commit is pushed to **both** `origin` and `mirror` — keep them at
@@ -2265,11 +2334,10 @@ sandbox.
 > a second repository named `reconcileai` either. Mirror branches and merges are the
 > owner's until that changes. `origin` is authoritative: do not assume parity.
 
-### What Manus Does NOT Build via PR (commits directly to `main`)
+### Historical direct-to-main exceptions — superseded
 
-- GitHub sync merges (`git merge -X theirs mistarichman/main`) — these are already Claude's production code coming in
-- Manus checkpoint commits — internal sandbox state
-- Hotfixes to Manus-only demo/POC pages that do not touch production server code
+Earlier guidance allowed mirror-sync merges, checkpoints and demo-only hotfixes directly on
+`main`. Do not use those exceptions: use a feature branch and owner-performed merge for changes.
 
 ---
 
