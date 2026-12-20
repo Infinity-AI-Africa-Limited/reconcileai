@@ -8,6 +8,7 @@ import { Queue } from "bullmq";
 import { createSqlExecutionStore } from "../server/execution/store";
 import { admitRun } from "../server/execution/core";
 import { canonicalDigest } from "../server/execution/activities";
+import { REHEARSAL_QUEUE, assertRedisHoldsOnlyRehearsal } from "./execution-crash-fixture";
 import type { CompletedJobSnapshot, ExecutionRun } from "../shared/durableExecution";
 
 export interface RehearsalScenario { scenario: string; state: string; events: number; attempts: number; checkpoints: number }
@@ -26,7 +27,11 @@ for (const path of ["/tmp/rai-exec-mysql", socket]) {
 const admin = createPool({ socketPath: socket, user: "root", connectionLimit: 2, multipleStatements: false });
 const [rows] = await admin.query<RowDataPacket[]>("SELECT @@skip_networking AS disabled");
 assert.equal(rows[0].disabled, 1);
-const inspector = new Queue("deterministic-investigations-v1", { connection: { host: "127.0.0.1", port: 16379 } });
+// skipMetasUpdate: a Queue otherwise writes its meta key as it connects, before
+// anything has checked which Redis answered (execution-crash-fixture.ts).
+const inspector = new Queue(REHEARSAL_QUEUE, { connection: { host: "127.0.0.1", port: 16379 }, skipMetasUpdate: true });
+// Before the try: its finally obliterates the queue, so a refused Redis must never reach it.
+await assertRedisHoldsOnlyRehearsal(await inspector.client);
 const children = new Set<ChildProcess>();
 const results: RehearsalScenario[] = [];
 const snapshot: CompletedJobSnapshot = { schemaVersion: 1, kind: "completed_job", organizationId: 201, jobId: 77, sourceRevision: "synthetic-v1", engineVersion: "synthetic", currency: "NGN", sourceCount: 3, targetCount: 3, matchedCount: 2, exceptionCount: 1, exceptionIds: [71] };

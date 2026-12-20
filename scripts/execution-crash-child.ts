@@ -1,6 +1,7 @@
 /** Synthetic-only subprocess; never an application bootstrap or deployment entry point. */
 import { lstatSync } from "node:fs";
 import { createPool } from "mysql2/promise";
+import { Queue } from "bullmq";
 import { createSqlExecutionStore, type ExecutionStore } from "../server/execution/store";
 import { ExecutionService } from "../server/execution/service";
 import { createExecutionWorker } from "../server/execution/worker";
@@ -8,6 +9,7 @@ import { executionWorkerRunning } from "../server/execution/workerRegistry";
 import { createQueue } from "../server/jobQueue";
 import { ApplicationLifecycle } from "../server/maintenance/lifecycle";
 import type { CompletedJobSnapshot } from "../shared/durableExecution";
+import { REHEARSAL_QUEUE, assertRedisHoldsOnlyRehearsal } from "./execution-crash-fixture";
 
 export type CrashCheckpoint = "enqueue" | "prepared" | "dispatched" | "checkpoint" | "resume";
 
@@ -18,7 +20,7 @@ const runId = process.argv[3];
 const allowedPhases = ["enqueue", "prepared", "dispatched", "checkpoint", "resume"];
 if (process.env.EXECUTION_REHEARSAL !== "synthetic-only-20261210"
   || process.env.EXECUTION_TEST_MYSQL_SOCKET !== socket
-  || process.env.REDIS_URL !== "redis://127.0.0.1:16379"
+  || process.env.REDIS_URL !== "redis://127.0.0.1:16379" || process.env.DATABASE_URL !== undefined
   || !allowedPhases.includes(phase) || !/^crash-[a-z]+$/.test(runId)) throw new Error("SYNTHETIC_GUARD_FAILED");
 for (const file of ["/tmp/rai-exec-mysql", socket]) {
   const stat = lstatSync(file);
@@ -27,6 +29,10 @@ for (const file of ["/tmp/rai-exec-mysql", socket]) {
 const pool = createPool({ socketPath: socket, user: "root", database, connectionLimit: 4, multipleStatements: false });
 const [[networking]] = await pool.query<Array<{ skip_networking: number }> & import("mysql2").RowDataPacket[]>("SELECT @@skip_networking AS skip_networking");
 if (networking.skip_networking !== 1) throw new Error("NETWORKING_NOT_DISABLED");
+// The worker below writes to and consumes from this Redis, so it must be the
+// rehearsal's own before the worker exists (execution-crash-fixture.ts).
+const probe = new Queue(REHEARSAL_QUEUE, { connection: { host: "127.0.0.1", port: 16379 }, skipMetasUpdate: true });
+try { await assertRedisHoldsOnlyRehearsal(await probe.client); } finally { await probe.close(); }
 const raw = createSqlExecutionStore(pool);
 let stopped = false;
 function checkpoint(label: string): void {
