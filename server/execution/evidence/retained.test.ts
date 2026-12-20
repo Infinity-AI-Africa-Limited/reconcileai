@@ -195,6 +195,16 @@ describe("when retained storage or checkpoint integrity changes", () => {
     await rejection(f.reader.replay(ACTOR, TENANT, c), "ARTIFACT_INTEGRITY");
   });
 
+  it.each(["contentDigest", "expiresAt"])("should reject a checkpoint whose %s the store only echoes back", async key => {
+    const f = fixture(); const c = await f.reader.capture(ACTOR, TENANT, "admission-1");
+    const original = await f.store.readVersion(c.artifact); expect(original).not.toBeNull();
+    const claimed = { ...c.artifact, [key]: key === "expiresAt" ? admission().expiresAt + 1 : "b".repeat(64) };
+    // A store that answers with whatever metadata it was asked for. Only the
+    // reader's own checks of the bytes and the admission can refuse the claim.
+    vi.mocked(f.store.readVersion).mockResolvedValue({ metadata: claimed, bytes: original!.bytes });
+    await rejection(f.reader.replay(ACTOR, TENANT, { ...c, artifact: claimed }), "ARTIFACT_INTEGRITY");
+  });
+
   it("should reject changed content even when the store substitutes its own digest", async () => {
     const f = fixture(); const c = await f.reader.capture(ACTOR, TENANT, "admission-1");
     const original = await f.store.readVersion(c.artifact);
