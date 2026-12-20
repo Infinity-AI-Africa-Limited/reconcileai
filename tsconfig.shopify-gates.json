@@ -1,0 +1,17 @@
+{
+  // The Shopify gate checker on its own, including the two files no other
+  // config type-checks: the CLI script and its vitest config. `files` replaces
+  // the list inherited from tsconfig.tests.json, which `pnpm check:tests`
+  // already checks; inheriting it re-checked about 490 files to add these two.
+  "extends": "./tsconfig.tests.json",
+  "include": [],
+  "files": [
+    "tools/screenedJsonFile.ts",
+    "tools/screenedJsonFile.test.ts",
+    "tools/shopifyGateEvidence.ts",
+    "tools/shopifyGateEvidence.test.ts",
+    "scripts/check-shopify-gate-evidence.ts",
+    "scripts/check-shopify-gate-evidence.test.ts",
+    "vitest.shopify-gates.config.ts"
+  ]
+}
