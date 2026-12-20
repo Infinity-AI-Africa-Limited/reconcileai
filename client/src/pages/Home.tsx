@@ -5,6 +5,7 @@ import { getLoginUrl } from "@/const";
 import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { useEffect } from "react";
+import { isPublicUiPreview } from "@/lib/publicUiPreview";
 import {
   ArrowRight,
   Zap,
@@ -32,8 +33,8 @@ function GuestLoginButton() {
     <Button
       size="lg"
       variant="outline"
-      onClick={() => guestLogin.mutate()}
-      disabled={guestLogin.isPending}
+      onClick={() => { if (!isPublicUiPreview) guestLogin.mutate(); }}
+      disabled={isPublicUiPreview || guestLogin.isPending}
       className="border-[#1B365D] text-[#1B365D] hover:bg-[#1B365D]/5 px-8 h-12 text-base"
     >
       {guestLogin.isPending ? "Loading..." : "Try as Guest"}
@@ -79,7 +80,8 @@ export default function Home() {
               Free Assessment
             </a>
             <Button
-              onClick={() => window.location.href = getLoginUrl()}
+              disabled={isPublicUiPreview}
+              onClick={() => { if (!isPublicUiPreview) window.location.href = getLoginUrl(); }}
               className="bg-[#1B365D] hover:bg-[#142847] text-white"
             >
               Sign In <ArrowRight className="ml-2 h-4 w-4" />
@@ -107,7 +109,8 @@ export default function Home() {
           <div className="flex items-center justify-center gap-4 mt-10">
             <Button
               size="lg"
-              onClick={() => window.location.href = getLoginUrl()}
+              disabled={isPublicUiPreview}
+              onClick={() => { if (!isPublicUiPreview) window.location.href = getLoginUrl(); }}
               className="bg-[#1B365D] hover:bg-[#142847] text-white px-8 h-12 text-base"
             >
               Protect Your License <ArrowRight className="ml-2 h-4 w-4" />
@@ -382,7 +385,8 @@ export default function Home() {
           <div className="flex items-center justify-center gap-4">
             <Button
               size="lg"
-              onClick={() => window.location.href = getLoginUrl()}
+              disabled={isPublicUiPreview}
+              onClick={() => { if (!isPublicUiPreview) window.location.href = getLoginUrl(); }}
               className="bg-[#F47458] hover:bg-[#e0644a] text-white px-8 h-12 text-base"
             >
               Start Free Trial <ArrowRight className="ml-2 h-4 w-4" />
