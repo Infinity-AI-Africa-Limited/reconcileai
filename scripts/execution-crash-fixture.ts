@@ -7,8 +7,11 @@
  * shared or production Redis just as well. The rehearsal obliterates its queue
  * and runs real workers on it, so what makes a Redis safe is that nothing else
  * lives there. Every key, in every database, must belong to the rehearsal's own
- * queue. A shared or production Redis always fails this: BullMQ keeps every
- * queue's meta and id keys for as long as the queue exists.
+ * queue. Production's Redis fails this today: the application creates every
+ * queue, this one included, on its one REDIS_URL, and BullMQ keeps each
+ * queue's meta key until the queue is obliterated. A Redis holding only this
+ * queue's keys passes, so the check relies on no real deployment giving this
+ * queue a Redis of its own.
  *
  * The check only reads (INFO, SCAN). Callers run it before their first write,
  * which includes constructing a BullMQ Queue without `skipMetasUpdate`.
