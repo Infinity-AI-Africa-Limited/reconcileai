@@ -3,20 +3,32 @@
  * see these stores, so inspect every mysql2 call, including the budget store's
  * local `one(sql, values)` forwarding helper. Unresolved SQL fails closed.
  */
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-const SOURCES = [
-  [
-    "execution store",
-    readFileSync(new URL("./store.ts", import.meta.url), "utf8"),
-  ],
-  [
-    "model budget store",
-    readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8"),
-  ],
-] as const;
+/** New stores join the gate automatically; tests are consumers, not SQL authority. */
+function sqlSources(root: string): [string, string][] {
+  const sources: [string, string][] = [];
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) visit(path);
+      else if (/\.(?:[cm]?[jt]s|[jt]sx)$/.test(entry.name) &&
+               !/\.(?:test|spec|d)\.[cm]?[jt]sx?$/.test(entry.name)) {
+        const source = readFileSync(path, "utf8");
+        if (nodesIn(source).nodes.some(databaseCall))
+          sources.push([relative(root, path), source]);
+      }
+    }
+  };
+  visit(root);
+  return sources.sort(([a], [b]) => a.localeCompare(b));
+}
+const SOURCES = sqlSources(fileURLToPath(new URL(".", import.meta.url)));
 
 /** Deliberate cross-tenant statements, with a reason for each exact prefix. */
 const CROSS_TENANT: Record<string, string> = {
@@ -27,6 +39,42 @@ const CROSS_TENANT: Record<string, string> = {
   "UPDATE execution_outbox SET dispatched_at=COALESCE(dispatched_at,?) WHERE id=?":
     "Marks one outbox row by its server-generated id, taken from the dispatcher scan above. No caller supplies it.",
 };
+
+/**
+ * The model budget store's deliberate platform-wide reads, exact statements
+ * only, each with its reason. They serve the owner's decision on calls whose
+ * cost was never confirmed (#263, docs/execution/MODEL_BUDGET_ARCHITECTURE.md).
+ */
+const BUDGET_CROSS_TENANT: Record<string, string> = {
+  "SELECT COUNT(*) AS unconfirmed FROM model_budget_reservations WHERE unconfirmed_at>=?":
+    "The platform-wide pause on unconfirmed model calls. It returns one number and no tenant's rows. A provider fault hits every tenant at once, which no per-tenant count can see.",
+  "SELECT organization_id,invocation_key,dispatched_at FROM model_budget_reservations WHERE state=? AND dispatched_at<=? ORDER BY dispatched_at,organization_id,invocation_key LIMIT 100":
+    "Finds calls due for the 24-hour close. It returns identifiers only, and each is closed through closeUnconfirmed(organizationId, invocationKey), which re-reads it under that tenant's locks.",
+  "SELECT organization_id,COUNT(*) AS holds,SUM(requested_cost_micros) AS maximum_cost_micros FROM model_budget_reservations WHERE unconfirmed_at>=? AND unconfirmed_at<? GROUP BY organization_id ORDER BY organization_id LIMIT 101":
+    "The owner's daily email: per tenant, the count and reserved maximum of the day's unconfirmed calls. It goes to the owner only, never to a tenant's Audit Trail.",
+};
+
+/** Tables that hold no tenant's data, so a statement on one names no tenant. */
+const PLATFORM_TABLES: Record<string, string> = {
+  model_budget_alert_claims:
+    "One row per owner alert window, so every instance shares one claim on sending it. It holds no tenant's data; a test below keeps it without organization_id.",
+};
+
+/** A statement on exactly one platform table, in none of the compound shapes. */
+function platformOnly(statement: string): boolean {
+  const table = (/^(?:INSERT INTO|UPDATE|DELETE FROM) (\w+)/.exec(statement) ??
+    /^SELECT\b.*?\bFROM (\w+)/.exec(statement))?.[1];
+  if (!table || !Object.hasOwn(PLATFORM_TABLES, table)) return false;
+  if ((statement.match(/\bSELECT\b/gi)?.length ?? 0) > (statement.startsWith("SELECT") ? 1 : 0))
+    return false;
+  if (/;|--|\/\*|\$\{|\b(?:UNION|JOIN|EXISTS)\b/i.test(statement)) return false;
+  return (statement.match(/\b(?:model_budget|execution)_\w+/g) ?? []).every(name => name === table);
+}
+
+const exempt = (file: string, statement: string): boolean =>
+  (file === "store.ts" && listedAs(statement) !== undefined) ||
+  (file === join("model", "budgetStore.ts") && Object.hasOwn(BUDGET_CROSS_TENANT, statement)) ||
+  platformOnly(statement);
 
 function nodesIn(source: string): { file: ts.SourceFile; nodes: ts.Node[] } {
   const file = ts.createSourceFile(
@@ -45,10 +93,11 @@ function nodesIn(source: string): { file: ts.SourceFile; nodes: ts.Node[] } {
   return { file, nodes };
 }
 
-const databaseCall = (node: ts.Node): node is ts.CallExpression =>
-  ts.isCallExpression(node) &&
-  ts.isPropertyAccessExpression(node.expression) &&
-  ["execute", "query"].includes(node.expression.name.text);
+function databaseCall(node: ts.Node): node is ts.CallExpression {
+  return ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ["execute", "query"].includes(node.expression.name.text);
+}
 
 /** Preserve complete outer templates, even when SET contains nested backticks. */
 function sqlLiteral(
@@ -153,6 +202,10 @@ function tenantProblem(statement: string): string | null {
     : undefined;
   const shape = outer ? outer.head.text
     + outer.templateSpans.map(span => "${dynamic}" + span.literal.text).join("") : statement;
+  // Naming organization_id in the target columns/predicate does not scope a
+  // source read. INSERT SELECT and SELECT in SET/upsert/WHERE all fail closed.
+  if (/^(?:INSERT|UPDATE|DELETE)\b/i.test(statement) && /\bSELECT\b/i.test(statement))
+    return "reads through SELECT inside a write";
   if (/;|--|\/\*|\b(?:UNION|NOT|JOIN|EXISTS|HAVING)\b/i.test(shape)
     || (shape.match(/\bSELECT\b/gi)?.length ?? 0) > 1)
     return "uses unsupported compound or negated SQL";
@@ -204,7 +257,7 @@ for (const [name, source] of SOURCES) {
 
     it("should confine every statement to one tenant except those listed with a reason", () => {
       const offenders = statementsIn(source)
-        .filter(statement => !listedAs(statement))
+        .filter(statement => !exempt(name, statement))
         .map(statement => ({ statement, problem: tenantProblem(statement) }))
         .filter(entry => entry.problem !== null);
       expect(
@@ -217,7 +270,7 @@ for (const [name, source] of SOURCES) {
 
 describe("when the tenancy check reads its cross-tenant exceptions", () => {
   it("should list only statements that still exist in the execution store", () => {
-    const statements = statementsIn(SOURCES[0][1]);
+    const statements = statementsIn(readFileSync(new URL("./store.ts", import.meta.url), "utf8"));
     const stale = Object.keys(CROSS_TENANT).filter(
       prefix => !statements.some(statement => statement.startsWith(prefix))
     );
@@ -231,8 +284,53 @@ describe("when the tenancy check reads its cross-tenant exceptions", () => {
     }
   });
 
-  it("should give the budget store no cross-tenant exceptions", () => {
-    expect(statementsIn(SOURCES[1][1]).filter(listedAs)).toEqual([]);
+  it("should give the budget store only its listed platform-wide reads, each still in use", () => {
+    const statements = statementsIn(readFileSync(new URL("./model/budgetStore.ts", import.meta.url), "utf8"));
+    expect(statements.filter(listedAs)).toEqual([]);
+    const unscoped = statements.filter(statement => tenantProblem(statement) !== null && !platformOnly(statement));
+    expect([...new Set(unscoped)].sort()).toEqual(Object.keys(BUDGET_CROSS_TENANT).sort());
+  });
+
+  it("should keep every platform table free of tenant data in the reviewed schema", () => {
+    const ddl = readFileSync(new URL("../../docs/execution/MODEL_BUDGET_SCHEMA_REVIEW.sql", import.meta.url), "utf8");
+    for (const table of Object.keys(PLATFORM_TABLES)) {
+      const definition = new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(([\\s\\S]*?)\\) ENGINE`).exec(ddl)?.[1];
+      expect(definition, table).toBeDefined();
+      expect(definition).not.toMatch(/organization_id/);
+    }
+  });
+
+  it.each([
+    "DELETE FROM model_budget_reservations WHERE expires_at<?",
+    "UPDATE model_budget_alert_claims SET claim_id=(SELECT invocation_key FROM model_budget_reservations) WHERE alert_key=?",
+    "SELECT * FROM model_budget_alert_claims JOIN model_budget_reservations ON 1=1",
+    "SELECT * FROM model_budget_alert_claims WHERE alert_key=? UNION SELECT * FROM model_budget_reservations",
+    "DELETE FROM model_budget_alert_claims WHERE alert_key=? -- AND claim_id=?",
+    "INSERT INTO model_budget_alert_claims (alert_key) SELECT invocation_key FROM model_budget_reservations",
+    "UPDATE model_budget_alert_claims SET ${columns} WHERE alert_key=?",
+  ])("should not treat %s as platform-only", statement => {
+    expect(platformOnly(statement)).toBe(false);
+  });
+});
+
+describe("when a new execution file sends SQL", () => {
+  it("should discover and reject an unlisted nested file, not just the existing stores", () => {
+    const root = mkdtempSync(join(tmpdir(), "execution-sql-ratchet-"));
+    try {
+      mkdirSync(join(root, "next"));
+      writeFileSync(join(root, "next", "unlistedStore.ts"),
+        'connection.execute("INSERT INTO model_budget_runs (organization_id,run_id) SELECT organization_id,run_id FROM model_budget_runs WHERE run_id=?", [runId]);\n');
+      writeFileSync(join(root, "next", "unlistedStore.test.ts"),
+        'mock.execute("uninspected test fixture");\n');
+      const found = sqlSources(root);
+      expect(found.map(([name]) => name)).toEqual(["next/unlistedStore.ts"]);
+      expect(found.flatMap(([, source]) => statementsIn(source).map(tenantProblem)))
+        .toEqual(["reads through SELECT inside a write"]);
+      writeFileSync(join(root, "next", "unlistedStore.ts"), 'connection.query(sqlFromCaller);\n');
+      expect(() => sqlSources(root).flatMap(([, source]) => statementsIn(source))).toThrow("Unresolved SQL");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -273,6 +371,12 @@ describe("when the check reads a statement", () => {
     ["SELECT * FROM execution_runs WHERE organization_id=? /* OR 1=1 */", "uses unsupported compound or negated SQL"],
     ["SELECT * FROM execution_runs WHERE organization_id=? AND EXISTS (SELECT * FROM execution_runs)", "uses unsupported compound or negated SQL"],
     ["SELECT * FROM execution_runs WHERE (organization_id=?) = FALSE", "uses an unsupported WHERE predicate"],
+    ["INSERT INTO model_budget_runs (organization_id,run_id) SELECT organization_id,run_id FROM model_budget_runs WHERE run_id=?", "reads through SELECT inside a write"],
+    ["INSERT INTO model_budget_runs (organization_id,run_id) VALUES (?,?) ON DUPLICATE KEY UPDATE run_id=(SELECT run_id FROM model_budget_runs WHERE run_id=?)", "reads through SELECT inside a write"],
+    ["INSERT INTO model_budget_runs SET organization_id=?,run_id=(SELECT run_id FROM model_budget_runs)", "reads through SELECT inside a write"],
+    ["UPDATE model_budget_runs SET run_id=(SELECT run_id FROM model_budget_runs WHERE run_id=?) WHERE organization_id=? AND run_id=?", "reads through SELECT inside a write"],
+    ["DELETE FROM model_budget_runs WHERE organization_id=? AND run_id=(SELECT run_id FROM model_budget_runs)", "reads through SELECT inside a write"],
+    ['UPDATE model_budget_runs SET ${"(SELECT run_id FROM model_budget_runs)"} WHERE organization_id=? AND run_id=?', "reads through SELECT inside a write"],
   ])("should refuse %s", (statement, problem) => {
     expect(tenantProblem(statement)).toBe(problem);
   });

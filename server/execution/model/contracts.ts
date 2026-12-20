@@ -98,8 +98,21 @@ export interface ProviderReceipt {
   readonly provider: string;
   readonly model: string;
   readonly providerRequestId: string;
+  /** The UNCACHED input only, as Anthropic reports `input_tokens`. */
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /**
+   * Anthropic's `cache_creation_input_tokens` and `cache_read_input_tokens`.
+   * Prompt caching is OFF for this feature, so both must be reported, as 0.
+   * Cache writes cost 1.25x (5-minute) or 2x (1-hour) the input price, and
+   * the price schedule and the reservation maximum carry neither, so a cached
+   * call's cost would not be bounded by what was reserved. A receipt showing
+   * either is refused (PROMPT_CACHE_USED) and the call stays unconfirmed.
+   * Turning caching on first needs both fields priced in the reservation
+   * maximum AND in the settled cost.
+   */
+  readonly cacheCreationInputTokens: number;
+  readonly cacheReadInputTokens: number;
   readonly output: unknown;
 }
 export interface ProviderUsage {
@@ -171,12 +184,18 @@ export type ModelValidationCode =
   | "INVALID_PROVIDER_RECEIPT" | "MISSING_USAGE" | "ROUTE_MISMATCH" | "USAGE_OVERFLOW"
   | "INVALID_CURRENT" | "INVOCATION_CHANGED" | "FENCE_CHANGED" | "REVISION_CHANGED"
   | "INPUT_CHANGED" | "EVIDENCE_CHANGED" | "POLICY_CHANGED" | "LEASE_CHANGED"
-  | "LEASE_EXPIRED" | "DEADLINE_EXCEEDED" | "CANCELLED" | "ACCESS_REVOKED" | "COMPLETION_TIMEOUT";
+  | "LEASE_EXPIRED" | "DEADLINE_EXCEEDED" | "CANCELLED" | "ACCESS_REVOKED" | "COMPLETION_TIMEOUT"
+  | "PROMPT_CACHE_USED";
 export type CurrentCheck = { readonly ok: true } | { readonly ok: false; readonly code: ModelValidationCode };
 export type CompletionValidation =
   | { readonly accounting: "known"; readonly receipt: CompletionReceipt }
   | { readonly accounting: "unknown"; readonly code: ModelValidationCode };
-export interface ProviderLimits { readonly maxInputTokens: number; readonly maxOutputTokens: number }
+export interface ProviderLimits {
+  readonly maxInputTokens: number;
+  readonly maxOutputTokens: number;
+  /** An adapter must send no cache_control, top-level or on any block. */
+  readonly promptCaching: "off";
+}
 /** Injection only: importing contracts does not create clients or perform I/O. */
 export interface ModelProvider {
   invoke(input: ModelInput, signal: AbortSignal, limits: ProviderLimits): Promise<ProviderReceipt>;

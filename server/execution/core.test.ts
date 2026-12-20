@@ -3,7 +3,7 @@ import { EXECUTION_VERSION, type CompletedJobSnapshot, type ExecutionCommand, ty
 import { executeActivity } from "./activities";
 import {
   admitRun, applyCommand, blockRun, canonicalDigest, claimRun, completeAttempt, dispatchAttempt,
-  ExecutionError, EXECUTION_LIMITS, failAttempt, prepareAttempt, recoverExpiredRun,
+  ExecutionError, EXECUTION_LIMITS, failAttempt, PAUSED_BEFORE_DISPATCH, prepareAttempt, recoverExpiredRun,
 } from "./core";
 
 const snapshot = (): CompletedJobSnapshot => ({ schemaVersion: 1, kind: "completed_job", organizationId: 1, jobId: 7,
@@ -209,6 +209,71 @@ describe("crash recovery and bounded retries", () => {
   });
 });
 
+describe("when a person pauses a step before it is dispatched", () => {
+  /** Claim, prepare, then pause at `pauseAt` (default: while the lease is held), and resume when asked. */
+  function pauseAfterPrepare(run: ExecutionRun, i: number, pauseAt?: (prepared: ExecutionRun) => number) {
+    const claimed = lease(run);
+    const prepared = prepareAttempt(claimed, worker(claimed, `prepared-${i}`));
+    const pause = command(prepared, "pause", `pause-${i}`);
+    return applyCommand(prepared, { ...pause, now: pauseAt?.(prepared) ?? pause.now });
+  }
+  const resume = (run: ExecutionRun, i: number) => applyCommand(run, command(run, "resume", `resume-${i}`));
+
+  it("should record the attempt as stopped by the pause and keep every try for the step", () => {
+    let run = fresh();
+    for (let i = 0; i < EXECUTION_LIMITS.attemptsPerStep; i++) {
+      const paused = pauseAfterPrepare(run, i);
+      expect(paused.attempts[i]).toMatchObject({ outcome: "failed", errorCode: PAUSED_BEFORE_DISPATCH, number: i + 1 });
+      expect(paused.steps[0].status).toBe("pending");
+      run = resume(paused, i);
+      expect(run.state).toBe("queued");
+    }
+    // All three tries are still there: two temporary failures are retried and the third ends the step.
+    for (let i = 0; i < EXECUTION_LIMITS.attemptsPerStep; i++) {
+      const sent = dispatched(run, `retry-${i}`);
+      run = failAttempt(sent, { ...worker(sent, `retry-${i}`), errorCode: "TRANSIENT_FAILURE", retryable: true });
+      expect(run.state).toBe(i < 2 ? "queued" : "failed");
+    }
+    // Numbers keep counting past the stopped attempts, so no attempt reuses another's identity.
+    expect(run.attempts.map(a => a.number)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(new Set(run.attempts.map(a => a.invocationKey)).size).toBe(6);
+  });
+
+  it("should still let a crashing worker use up the step's tries once a pause has stopped an attempt", () => {
+    let run = resume(pauseAfterPrepare(fresh(), 0), 0);
+    for (let i = 0; i < EXECUTION_LIMITS.attemptsPerStep; i++) {
+      const sent = dispatched(run, `crash-${i}`);
+      run = recoverExpiredRun(sent, { now: sent.leaseUntil! });
+    }
+    expect(run.state).toBe("failed"); expect(run.blockedReason).toBe("RETRY_EXHAUSTED");
+  });
+
+  it("should count the attempt as recovery would when the worker's lease had already run out", () => {
+    const lateDispatch = dispatched();
+    expect(applyCommand(lateDispatch, { ...command(lateDispatch, "pause"), now: lateDispatch.leaseUntil! }).attempts[0])
+      .toMatchObject({ outcome: "unknown", errorCode: "UNKNOWN_LOCAL_DISPATCH" });
+    let run = fresh();
+    for (let i = 0; i < EXECUTION_LIMITS.attemptsPerStep; i++) {
+      const paused = pauseAfterPrepare(run, i, prepared => prepared.leaseUntil!);
+      expect(paused.attempts[i]).toMatchObject({ outcome: "failed", errorCode: "NOT_DISPATCHED" });
+      if (i < 2) run = resume(paused, i);
+      else shouldFail(() => resume(paused, i), "RETRY_EXHAUSTED");
+    }
+  });
+
+  it("should refuse another attempt for lack of room, not of tries, once stopped attempts fill the history", () => {
+    let run = fresh();
+    for (let i = 0; i < EXECUTION_LIMITS.attempts; i++) run = resume(pauseAfterPrepare(run, i), i);
+    expect(run.attempts).toHaveLength(EXECUTION_LIMITS.attempts);
+    expect(run.state).toBe("queued"); expect(run.steps[0].status).toBe("pending");
+    const claimed = lease(run);
+    shouldFail(() => prepareAttempt(claimed, worker(claimed, "one-too-many")), "CAPACITY_EXCEEDED");
+    // The worker ends such a run for that reason; ending must land.
+    const closed = blockRun(claimed, { now: claimed.updatedAt + 1, reasonCode: "CAPACITY_EXCEEDED" });
+    expect(closed.state).toBe("blocked"); expect(closed.blockedReason).toBe("CAPACITY_EXCEEDED");
+  });
+});
+
 describe("commands and review acknowledgment", () => {
   it("when exact command is retried should return unchanged state before checking stale revision", () => {
     const run = fresh(); const input = command(run, "pause");
@@ -391,7 +456,7 @@ describe("when a run's history fills up", () => {
       if (run.events.length >= EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve) eventsFull++;
     }
     // The property is only interesting at the limits: make sure walks reached both.
-    // The walks are seeded, so these counts are fixed: today 18,796 states, 50 and 45 walks.
+    // The walks are seeded, so these counts are fixed: today 16,738 states, 56 and 47 walks.
     expect(checked).toBeGreaterThan(15_000);
     expect(receiptsFull).toBeGreaterThan(25);
     expect(eventsFull).toBeGreaterThan(25);

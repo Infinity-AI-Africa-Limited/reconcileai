@@ -48,7 +48,7 @@ function output(i: ModelInput = input(), text = "A timing discrepancy is a hypot
     : { ...common, kind: "draft", activity: i.activity, suggestions: [{ ...statement, label: "draft_suggestion" }] };
 }
 function provider(i: ModelInput = input()): ProviderReceipt {
-  return { provider: i.route.provider, model: i.route.model, providerRequestId: "req-1", inputTokens: 10, outputTokens: 20, output: output(i) };
+  return { provider: i.route.provider, model: i.route.model, providerRequestId: "req-1", inputTokens: 10, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, output: output(i) };
 }
 function shouldFail(action: () => unknown, code: string): void {
   let caught: unknown;
@@ -328,6 +328,29 @@ describe("independent provider accounting", () => {
     expect(validateCompletion(accessor, input(), current()).accounting).toBe("unknown");
     expect(calls).toBe(0);
     shouldFail(() => validateProviderUsage({ ...p, error: "raw-secret" }, input()), "INVALID_PROVIDER_RECEIPT");
+  });
+  describe("when the provider reports prompt-cache tokens", () => {
+    // Caching is off for this feature: cached tokens are priced nowhere, so the
+    // reserved maximum would not bound the call's cost.
+    it.each([
+      ["a cache write", { cacheCreationInputTokens: 1 }],
+      ["a cache read", { cacheReadInputTokens: 1 }],
+    ])("should refuse %s and keep the call unconfirmed", (_name, cached) => {
+      shouldFail(() => validateProviderUsage({ ...provider(), ...cached }, input()), "PROMPT_CACHE_USED");
+      expect(validateCompletion({ ...provider(), ...cached }, input(), current())).toEqual({
+        accounting: "unknown",
+        code: "PROMPT_CACHE_USED",
+      });
+    });
+    it.each(["cacheCreationInputTokens", "cacheReadInputTokens"] as const)(
+      "should treat a receipt without %s as missing usage, never as zero",
+      field => {
+        const { [field]: _omitted, ...missing } = provider();
+        shouldFail(() => validateProviderUsage(missing, input()), "MISSING_USAGE");
+        for (const v of [-1, 0.5, "0", null, Number.MAX_SAFE_INTEGER + 1])
+          shouldFail(() => validateProviderUsage({ ...provider(), [field]: v }, input()), "MISSING_USAGE");
+      }
+    );
   });
   it("when raw output is invalid should retain measured charges without traversing it", () => {
     let calls = 0;

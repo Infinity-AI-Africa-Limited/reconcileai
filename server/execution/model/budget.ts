@@ -11,7 +11,27 @@ export type ReservationState =
   | "dispatched"
   | "unknown"
   | "settled"
-  | "released";
+  | "released"
+  /** Counted at its full reserved amount because no receipt confirmed its cost. Not a receipt. */
+  | "closed_unconfirmed";
+export const RESERVATION_STATES: readonly ReservationState[] = [
+  "reserved",
+  "dispatched",
+  "unknown",
+  "settled",
+  "released",
+  "closed_unconfirmed",
+];
+/**
+ * Owner decision (#263): a dispatched call whose cost no receipt has confirmed
+ * is closed this long after dispatch, at its FULL reserved amount, never zero.
+ * A late matching receipt then replaces the maximum with the measured cost once.
+ */
+export const UNCONFIRMED_CLOSE_AFTER_MS = 24 * 60 * 60 * 1000;
+/** New reservations are refused, platform-wide, while this many calls became unconfirmed... */
+export const UNCONFIRMED_PAUSE_THRESHOLD = 5;
+/** ...within this trailing window. The pause lifts as they age out of it. */
+export const UNCONFIRMED_PAUSE_WINDOW_MS = 60 * 60 * 1000;
 export type BudgetJson =
   | null
   | boolean
@@ -42,11 +62,20 @@ export interface BudgetReservation {
   /** Immutable original tenant admission period, including cross-period replay. */
   periodId: string;
   runId: string;
+  /** The authoritative core attempt's invocationKey; never reused by a retry. */
   invocationKey: string;
   /** Caller binds all immutable input/model/price identities into this digest. */
   requestDigest: string;
-  /** First dispatch's full-input identity; null for generic callers that omit it. */
+  /** First dispatch's full-input identity; null only before dispatch or after release. */
   dispatchDigest: string | null;
+  /** Written with dispatchDigest. The 24-hour close and the stale-dispatch check key on it. */
+  dispatchedAt: number | null;
+  /**
+   * When the call first became unconfirmed: marked unknown, or found still
+   * dispatched when closed. Never changed afterwards, so a late receipt does not
+   * hide it from the hourly count. Null for calls that never became unconfirmed.
+   */
+  unconfirmedAt: number | null;
   requested: BudgetVector;
   state: ReservationState;
   actual: BudgetVector | null;
@@ -82,7 +111,37 @@ export interface ReservationKey {
 }
 export interface DispatchBudget extends ReservationKey {
   /** Captured atomically with reserved -> dispatched and never overwritten. */
-  dispatchDigest?: string;
+  dispatchDigest: string;
+  /** Recorded as dispatchedAt in the same write. */
+  now: number;
+}
+export interface MarkUnknownBudget extends ReservationKey {
+  /** Recorded as unconfirmedAt when this call makes the hold unknown. */
+  now: number;
+}
+export interface CloseUnconfirmedBudget extends ReservationKey {
+  /** Nothing closes until UNCONFIRMED_CLOSE_AFTER_MS after dispatchedAt. */
+  now: number;
+}
+export interface RaiseTenantLimits {
+  organizationId: number;
+  periodId: string;
+  /** The limits the operator saw. A concurrent change is refused, never overwritten. */
+  expectedLimits: BudgetVector;
+  /** None lower than expectedLimits, at least one higher. */
+  limits: BudgetVector;
+}
+/** One tenant's calls that became unconfirmed in a window, for the owner's daily email. */
+export interface UnconfirmedTenantSummary {
+  organizationId: number;
+  holds: number;
+  /** The reserved maximum those calls count (or counted) at, in micro-USD. */
+  maximumCostMicros: number;
+}
+/** A claim on sending one owner alert, shared by every process through the database. */
+export interface AlertClaim {
+  alertKey: string;
+  claimId: string;
 }
 export interface SettleBudget extends ReservationKey {
   actual: BudgetVector;
@@ -97,7 +156,50 @@ export interface BudgetStore {
   dispatch(
     key: DispatchBudget
   ): Promise<{ reservation: BudgetReservation; dispatchGranted: boolean }>;
-  markUnknown(key: ReservationKey): Promise<BudgetReservation>;
+  markUnknown(
+    input: MarkUnknownBudget
+  ): Promise<{ reservation: BudgetReservation; becameUnconfirmed: boolean }>;
+  /**
+   * Close one dispatched or unknown hold at its full reserved amount, once
+   * UNCONFIRMED_CLOSE_AFTER_MS has passed since dispatch. Earlier, or in a
+   * final state, nothing changes. A reserved hold is refused: it cost nothing
+   * and is released by attempt closure, never closed.
+   */
+  closeUnconfirmed(input: CloseUnconfirmedBudget): Promise<{
+    reservation: BudgetReservation;
+    closed: boolean;
+    becameUnconfirmed: boolean;
+  }>;
+  /**
+   * PLATFORM-WIDE: identifiers of open holds due to close (dispatched at or
+   * before now - UNCONFIRMED_CLOSE_AFTER_MS), oldest first, at most 100 per
+   * state. Identifiers only; closeUnconfirmed re-reads each under its tenant's locks.
+   */
+  listUnconfirmedDue(now: number): Promise<ReservationKey[]>;
+  /** PLATFORM-WIDE: how many calls became unconfirmed at or after `from`. */
+  countUnconfirmedSince(from: number): Promise<number>;
+  /**
+   * PLATFORM-WIDE, for the owner only: per tenant, calls that became
+   * unconfirmed in [from, to). At most 101 tenants, so a caller can tell 100
+   * from more.
+   */
+  summarizeUnconfirmed(from: number, to: number): Promise<UnconfirmedTenantSummary[]>;
+  /** Claim one alert for leaseMs. Null when another process holds or kept it. */
+  acquireAlert(
+    alertKey: string,
+    leaseMs: number,
+    now: number
+  ): Promise<AlertClaim | null>;
+  /** Give a claim back so a later run retries the alert. */
+  releaseAlert(claim: AlertClaim): Promise<void>;
+  /** Keep a sent alert's claim until now + keptMs. False if it was taken over. */
+  keepAlert(claim: AlertClaim, keptMs: number, now: number): Promise<boolean>;
+  /** Delete alert claims that lapsed before `before`. */
+  pruneAlerts(before: number): Promise<void>;
+  /** An operator's top-up of one tenant period. Never edits a reservation. */
+  raiseTenantLimits(
+    input: RaiseTenantLimits
+  ): Promise<{ account: TenantBudget; raised: boolean }>;
   release(key: ReservationKey): Promise<BudgetReservation>;
   settle(input: SettleBudget): Promise<BudgetReservation>;
   get(
@@ -122,6 +224,8 @@ export type BudgetErrorCode =
   | "INVALID_STATE"
   | "SETTLEMENT_CONFLICT"
   | "BUDGET_OVERFLOW"
+  /** Platform-wide pause: too many calls became unconfirmed in the last hour. */
+  | "PAUSED_FOR_UNCONFIRMED_CALLS"
   | "STORE_UNAVAILABLE";
 export class BudgetError extends Error {
   constructor(public readonly code: BudgetErrorCode) {
@@ -406,7 +510,12 @@ export function settleBudgetReservation(
       throw new BudgetError("SETTLEMENT_CONFLICT");
     return budgetClone(reservation);
   }
-  if (reservation.state !== "dispatched" && reservation.state !== "unknown")
+  // closed_unconfirmed -> settled: a late receipt replaces the counted maximum once.
+  if (
+    reservation.state !== "dispatched" &&
+    reservation.state !== "unknown" &&
+    reservation.state !== "closed_unconfirmed"
+  )
     throw new BudgetError("INVALID_STATE");
   return {
     ...budgetClone(reservation),
@@ -415,4 +524,60 @@ export function settleBudgetReservation(
     receiptDigest: input.receiptDigest,
     receipt,
   };
+}
+/**
+ * The 24-hour close of a call whose cost no receipt confirmed. It is counted
+ * at its full reserved amount (`actual = requested`), never zero: if a fault
+ * loses responses after the provider has charged for them, zero would switch
+ * the limit off exactly when it is needed. It carries no receipt, so it cannot
+ * be mistaken for one.
+ */
+export function closeUnconfirmedReservation(
+  reservation: BudgetReservation,
+  now: number
+): { reservation: BudgetReservation; closed: boolean; becameUnconfirmed: boolean } {
+  budgetInteger(now);
+  // An undispatched hold cost nothing: attempt closure releases it.
+  if (reservation.state === "reserved") throw new BudgetError("INVALID_STATE");
+  const unchanged = {
+    reservation: budgetClone(reservation),
+    closed: false,
+    becameUnconfirmed: false,
+  };
+  if (reservation.state !== "dispatched" && reservation.state !== "unknown")
+    return unchanged;
+  const dispatchedAt = reservation.dispatchedAt;
+  if (dispatchedAt === null) throw new BudgetError("INVALID_BUDGET");
+  if (now - dispatchedAt < UNCONFIRMED_CLOSE_AFTER_MS) return unchanged;
+  return {
+    reservation: {
+      ...budgetClone(reservation),
+      state: "closed_unconfirmed",
+      actual: budgetClone(reservation.requested),
+      receiptDigest: null,
+      receipt: null,
+      // A still-dispatched hold becomes unconfirmed now; an unknown one already did.
+      unconfirmedAt: reservation.unconfirmedAt ?? now,
+    },
+    closed: true,
+    becameUnconfirmed: reservation.state === "dispatched",
+  };
+}
+export function validateRaiseTenantLimits(input: RaiseTenantLimits): void {
+  budgetPlainRecord(input);
+  validateBudgetKey({
+    organizationId: input.organizationId,
+    invocationKey: input.periodId,
+  });
+  validateBudgetVector(input.expectedLimits);
+  validateBudgetVector(input.limits);
+  // A top-up only raises: lowering a limit below what is already counted would
+  // misstate the period, and that is not what this operation is for.
+  if (
+    BUDGET_DIMENSIONS.some(
+      dimension => input.limits[dimension] < input.expectedLimits[dimension]
+    ) ||
+    sameBudget(input.limits, input.expectedLimits)
+  )
+    throw new BudgetError("INVALID_BUDGET");
 }

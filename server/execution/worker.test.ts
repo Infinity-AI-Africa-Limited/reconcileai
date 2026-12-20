@@ -5,6 +5,7 @@ import { readExecutionEnrollment } from "./access";
 import { admitRun, claimRun } from "./core";
 import { MemoryExecutionStore } from "./store";
 import { createExecutionWorker, type ExecutionWake } from "./worker";
+import { executionWorkerRunning } from "./workerRegistry";
 
 const enrollment = () => readExecutionEnrollment({ RECONCILE_EXECUTION_ENABLED: "true", RECONCILE_EXECUTION_TENANTS: "42", RECONCILE_EXECUTION_OPERATORS: "42:7" });
 function fixture() {
@@ -101,5 +102,49 @@ describe("when maintenance or close fences the producer", () => {
     await expect(f.handler()({ name: "late", data: { organizationId: 42, runId: "run-1" }, attempt: 1 })).rejects.toThrow("worker unavailable");
     expect(f.processOne).not.toHaveBeenCalled();
     await worker.close();
+  });
+});
+
+describe("when the service asks whether a worker is running", () => {
+  it("should say so from the worker's start until the lifecycle stops it", async () => {
+    const f = fixture();
+    expect(executionWorkerRunning()).toBe(false);
+    const worker = await f.start();
+    expect(executionWorkerRunning()).toBe(true);
+    f.lifecycle.beginDrain();
+    expect(executionWorkerRunning()).toBe(false);
+    await worker.close();
+    expect(executionWorkerRunning()).toBe(false);
+  });
+  it("should stop saying so once the worker closes", async () => {
+    const f = fixture();
+    const worker = await f.start();
+    await worker.close();
+    expect(executionWorkerRunning()).toBe(false);
+  });
+  it("should never say so for a worker that could not start", async () => {
+    const f = fixture();
+    const memory: JobQueue<ExecutionWake> = { backend: "in-process", enqueue: f.enqueue, close: f.close, stats: async () => ({ backend: "in-process", durable: false }) };
+    await expect(createExecutionWorker({ store: f.store, service: { processOne: f.processOne }, enrollment, queueFactory: async () => memory })).rejects.toThrow("worker unavailable");
+    expect(executionWorkerRunning()).toBe(false);
+  });
+  it("should never say so for a worker the application stopped while it was starting", async () => {
+    const f = fixture();
+    f.queueFactory.mockImplementationOnce(async () => {
+      f.lifecycle.beginDrain();
+      return { backend: "bullmq", enqueue: f.enqueue, close: f.close, stats: async () => ({ backend: "bullmq", durable: true }) };
+    });
+    const worker = await f.start();
+    expect(executionWorkerRunning()).toBe(false);
+    await worker.close();
+  });
+  it("should keep saying so while another worker in the process still runs", async () => {
+    const a = fixture(), b = fixture();
+    const first = await a.start();
+    const second = await b.start();
+    await first.close();
+    expect(executionWorkerRunning()).toBe(true);
+    await second.close();
+    expect(executionWorkerRunning()).toBe(false);
   });
 });
