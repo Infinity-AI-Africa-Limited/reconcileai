@@ -89,6 +89,22 @@ describe("when explicitly enabling the isolated public UI preview", () => {
     }
   });
 
+  it("should refuse a well-formed input to auth.me, single or batched", async () => {
+    // Malformed input fails JSON parsing before the procedure runs. This input
+    // parses, so only the procedure's own check refuses it: without that check
+    // auth.me answers any input with 200 and null.
+    const { origin } = await preview();
+    const single = encodeURIComponent(JSON.stringify({ json: 5 }));
+    const batched = encodeURIComponent(JSON.stringify({ 0: { json: { organizationId: 1 } } }));
+    for (const suffix of [`auth.me?input=${single}`, `auth.me?batch=1&input=${batched}`]) {
+      const response = await fetch(`${origin}/api/trpc/${suffix}`);
+      expect(response.status).toBe(400);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      const body = await response.json();
+      expect((Array.isArray(body) ? body[0] : body).error.json.data.code).toBe("BAD_REQUEST");
+    }
+  });
+
   it("should close other API paths without capturing a similarly named UI route", async () => {
     const { origin } = await preview();
     for (const apiPath of ["/api", "/api/trpc", "/api/health", "/api/magic-login?token=synthetic-test"]) {
