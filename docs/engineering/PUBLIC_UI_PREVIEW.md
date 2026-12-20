@@ -8,10 +8,10 @@ Vite alone serves SPA HTML for unknown routes. The application's relative `/api/
 
 ## Start in a sandbox only
 
-Use the platform-managed development command, keeping its actual declared port:
+Use the platform-managed development command, keeping its actual declared port. `env -i` starts Vite with no inherited variables, so no database or SHOPLINE credential is in its environment. The outer shell finds the Node directory first:
 
 ```sh
-env -i PATH=/home/ubuntu/.nvm/versions/node/v22.13.0/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp NODE_ENV=development RECONCILEAI_PUBLIC_UI_PREVIEW=1 ./node_modules/.bin/vite --host 0.0.0.0 --port 3000 --strictPort
+env -i PATH="$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" HOME=/tmp NODE_ENV=development RECONCILEAI_PUBLIC_UI_PREVIEW=1 ./node_modules/.bin/vite --host 0.0.0.0 --port 3000 --strictPort
 ```
 
 The plugin reads the explicit opt-in from the process, not a dotenv file, hostname, missing database configuration or a client-supplied flag. It activates only for standalone Vite development serving. It is disabled for build, `vite preview`, production mode and Express middleware mode. Vite configuration retains its object export because Express imports and spreads it.
@@ -31,9 +31,9 @@ This isolates the API from production but is not literal offline browsing: exist
 Run under a cleared environment:
 
 ```sh
-env -i PATH=/home/ubuntu/.nvm/versions/node/v22.13.0/bin:/usr/local/bin:/usr/bin:/bin HOME=/tmp NODE_ENV=test ./node_modules/.bin/vitest run tools/publicUiPreview.test.ts --maxWorkers=1 --minWorkers=1
+env -i PATH="$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" HOME=/tmp NODE_ENV=test ./node_modules/.bin/vitest run tools/publicUiPreview.test.ts --maxWorkers=1 --minWorkers=1
 ```
 
-Also check application and helper/test types, build with `NODE_ENV=production RECONCILEAI_PUBLIC_UI_PREVIEW=1`, run the existing built-pages tooling checker, and confirm preview-only banner/fallback strings are absent from built JavaScript. Browser verification must establish actual home-page rendering and direct-route isolation, not only local HTTP 200.
+Also check application and helper/test types and build with `NODE_ENV=production RECONCILEAI_PUBLIC_UI_PREVIEW=1`. CI's built-pages check (`.github/scripts/check-built-pages.mjs`) fails any build that still carries the preview's banner, fallback page, API error or flag, so the dead-code elimination is checked on every pull request, not once by hand. `client/src/lib/publicUiPreview.test.ts` keeps the flag readable where nothing defines it, as under vitest. Browser verification must establish actual home-page rendering and direct-route isolation, not only local HTTP 200.
 
 Owner-only merges, separate key renewal, Release 1 accepted portable backup plus isolated restore and Shopify submission holds remain unchanged. No production access, migration, deployment or release approval follows from this fix.

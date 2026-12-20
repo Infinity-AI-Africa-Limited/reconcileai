@@ -356,7 +356,7 @@ function App() {
       <ThemeProvider defaultTheme="light">
         <TooltipProvider>
           <Toaster />
-          {isPublicUiPreview && <PublicUiPreviewBanner />}
+          {isPublicUiPreview ? <PublicUiPreviewBanner /> : null}
           <Router />
         </TooltipProvider>
       </ThemeProvider>

@@ -64,6 +64,16 @@ describe("when the production build is checked for Manus editor tooling", () => 
     expect(result.output).toContain(`${path.join("__manus__", "debug-collector.js")}: the Manus debug collector`);
   });
 
+  it("should fail a script that carries the public UI preview", async () => {
+    fs.writeFileSync(
+      path.join(site, "assets", "index.js"),
+      'jsx("strong",{children:"Public UI preview \u2014 signed out."});',
+    );
+    const result = await check();
+    expect(result.code).toBe(1);
+    expect(result.output).toContain(`${path.join("assets", "index.js")}: the public UI preview`);
+  });
+
   it("should fail rather than pass when there is no build to check", async () => {
     const result = await check(path.join(site, "missing"));
     expect(result.code).toBe(1);
