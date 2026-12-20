@@ -14,6 +14,8 @@ export interface ExecutionServiceDependencies {
   store: ExecutionStore;
   source: ExecutionSource;
   enrollment: () => ExecutionEnrollment;
+  /** Whether a worker runs here to carry what people admit (workerRegistry.ts). */
+  workerRunning: () => boolean;
   now?: () => number;
   id?: () => string;
 }
@@ -27,6 +29,15 @@ export interface ExecutionCommandRequest {
   runId: string; command: ExecutionCommand; requestKey: string; expectedRevision: number; expectedSnapshotDigest: string; reason?: string;
 }
 const staleWorkerCodes = new Set(["LEASE_CONFLICT", "REVISION_CONFLICT", "INVALID_STATE", "FENCE_MISMATCH", "LEASE_EXPIRED", "ATTEMPT_CONFLICT"]);
+/**
+ * How long refreshes of one run, at one revision, reuse the last check that its
+ * job's results are unchanged. The page refreshes every 10 seconds, and each
+ * check reads the job and up to 501 exception rows. The answer only informs the
+ * page: resume and acknowledge check the job afresh before they act, and the
+ * worker before every step, so none of them ever uses a kept answer.
+ */
+export const EVIDENCE_RECHECK_MS = 60_000;
+export const EVIDENCE_CHECKS_KEPT = 1_000;
 /** The source could not be read, which says nothing about whether it changed. */
 class SourceUnreachable {
   constructor(readonly error: unknown) {}
@@ -46,12 +57,25 @@ function finalSourceReason(error: unknown): BlockReasonCode | null {
 export class ExecutionService {
   private readonly now: () => number;
   private readonly id: () => string;
+  private readonly evidenceChecks = new Map<string, { revision: number; checkedAt: number; current: boolean }>();
   constructor(private readonly deps: ExecutionServiceDependencies) {
     this.now = deps.now ?? Date.now;
     this.id = deps.id ?? randomUUID;
   }
+  /**
+   * What a person may do now. Off while no worker runs here: a review admitted
+   * then would wait for good. The worker's own checks use `standing`, which never
+   * depends on this, so a stopping worker cannot block runs as access revoked.
+   */
   async access(actorId: number, organizationId: number): Promise<ExecutionAccess> {
     const enrollment = this.deps.enrollment();
+    if (enrollment.enabled && !this.deps.workerRunning()) {
+      return { enabled: false, canOperate: false, reason: "Durable investigations are not running: no worker has started.", workflowVersion: EXECUTION_VERSION };
+    }
+    return this.standing(actorId, organizationId, enrollment);
+  }
+  /** The actor's enrollment and role, as people and the worker's checks both see them. */
+  private async standing(actorId: number, organizationId: number, enrollment = this.deps.enrollment()): Promise<ExecutionAccess> {
     if (!enrollment.enabled) return executionAccess(null, enrollment);
     const actor = await this.deps.source.actor(actorId);
     return executionAccess(actor, enrollment, organizationId);
@@ -75,12 +99,27 @@ export class ExecutionService {
     const snapshot = await this.deps.source.snapshot(run.organizationId, run.snapshot.jobId);
     return canonicalDigest(snapshot) === run.snapshotDigest;
   }
+  /** For the page only (EVIDENCE_RECHECK_MS). Queries never repair or write. */
+  private async evidenceCurrent(run: ExecutionRun): Promise<boolean> {
+    const key = `${run.organizationId}:${run.id}`;
+    const now = this.now();
+    const kept = this.evidenceChecks.get(key);
+    if (kept && kept.revision === run.revision && now >= kept.checkedAt && now - kept.checkedAt < EVIDENCE_RECHECK_MS) return kept.current;
+    let current: boolean;
+    try { current = await this.isCurrent(run); }
+    catch { return false; } // Not kept: the next refresh asks again.
+    this.evidenceChecks.delete(key); // Re-inserted last, so the oldest check is the one dropped.
+    this.evidenceChecks.set(key, { revision: run.revision, checkedAt: now, current });
+    if (this.evidenceChecks.size > EVIDENCE_CHECKS_KEPT) {
+      const oldest = this.evidenceChecks.keys().next();
+      if (!oldest.done) this.evidenceChecks.delete(oldest.value);
+    }
+    return current;
+  }
   async get(actorId: number, organizationId: number, id: string): Promise<ExecutionDetail> {
     const access = await this.authorize(actorId, organizationId);
     const run = await this.load(organizationId, id);
-    let evidenceCurrent = false;
-    try { evidenceCurrent = await this.isCurrent(run); } catch { /* Queries never repair or write. */ }
-    return { run, highWaterMark: run.events.at(-1)?.sequence ?? 0, canOperate: access.canOperate, evidenceCurrent };
+    return { run, highWaterMark: run.events.at(-1)?.sequence ?? 0, canOperate: access.canOperate, evidenceCurrent: await this.evidenceCurrent(run) };
   }
   async create(actorId: number, organizationId: number, jobId: number, requestKey: string, recordAdmission?: ExecutionChangeRecorder): Promise<ExecutionRun> {
     await this.authorize(actorId, organizationId, true);
@@ -137,12 +176,16 @@ export class ExecutionService {
   }
   /**
    * No worker step fits in the run's history any more, so nothing can move it on.
-   * Ending it says why at once, instead of failing every delivery until the
-   * deadline. Blocking uses the slots kept for ending a run.
+   * Either its events are spent, or its attempts are: attempts a pause stopped
+   * before dispatch take history without using a try (core.ts), so a run can
+   * fill its attempts with tries still left. Ending it says why at once, instead
+   * of failing every delivery until the deadline. Blocking uses the slots kept
+   * for ending a run.
    */
   private async closeFullRun(organizationId: number, id: string) {
     return this.deps.store.transact(organizationId, id, current =>
       current.events.length < EXECUTION_LIMITS.events - EXECUTION_LIMITS.terminalEventReserve
+        && current.attempts.length < EXECUTION_LIMITS.attempts
         ? current
         : blockRun(current, { now: this.now(), reasonCode: "CAPACITY_EXCEEDED" }));
   }
@@ -154,7 +197,7 @@ export class ExecutionService {
     if (run.workflowVersion !== EXECUTION_VERSION) return "VERSION_MISMATCH";
     if (this.now() >= run.deadlineAt) return "DEADLINE_EXCEEDED";
     try {
-      if (!(await this.access(run.ownerUserId, run.organizationId)).canOperate) return "ACCESS_REVOKED";
+      if (!(await this.standing(run.ownerUserId, run.organizationId)).canOperate) return "ACCESS_REVOKED";
       if (!(await this.isCurrent(run))) return "SNAPSHOT_CHANGED";
       return null;
     } catch (error) {

@@ -7,8 +7,8 @@ import {
   type ExecutionRun,
 } from "../../shared/durableExecution";
 import type { ExecutionActor, ExecutionEnrollment } from "./access";
-import { canonicalDigest, claimRun, EXECUTION_LIMITS, recoverExpiredRun } from "./core";
-import { ExecutionService, type ExecutionCommandRequest } from "./service";
+import { canonicalDigest, claimRun, EXECUTION_LIMITS, PAUSED_BEFORE_DISPATCH, recoverExpiredRun } from "./core";
+import { EVIDENCE_CHECKS_KEPT, EVIDENCE_RECHECK_MS, ExecutionService, type ExecutionCommandRequest } from "./service";
 import { ExecutionSourceError, type ExecutionSource } from "./source";
 import { MemoryExecutionStore } from "./store";
 
@@ -47,6 +47,7 @@ function fixture() {
       tenants: new Set([ORG]),
       operators: new Set([`${ORG}:${OWNER}`]),
     } as ExecutionEnrollment,
+    workerRunning: true,
     now: 1_000,
   };
   const store = new MemoryExecutionStore();
@@ -77,6 +78,7 @@ function fixture() {
     store,
     source,
     enrollment: () => state.enrollment,
+    workerRunning: () => state.workerRunning,
     now: () => state.now,
     id: () => `synthetic-${++sequence}`,
   });
@@ -84,7 +86,7 @@ function fixture() {
   const command = (
     run: ExecutionRun,
     name: ExecutionCommand,
-    key = name
+    key: string = name
   ): ExecutionCommandRequest => ({
     runId: run.id,
     command: name,
@@ -92,7 +94,7 @@ function fixture() {
     expectedRevision: run.revision,
     expectedSnapshotDigest: run.snapshotDigest,
   });
-  const send = (run: ExecutionRun, name: ExecutionCommand, key = name) =>
+  const send = (run: ExecutionRun, name: ExecutionCommand, key: string = name) =>
     service.command(OWNER, ORG, command(run, name, key));
   return { state, store, calls, source, service, create, command, send };
 }
@@ -1085,5 +1087,170 @@ describe("ExecutionService when a run's history is full", () => {
     expect(ended).toMatchObject({ state: "blocked", blockedReason: "CAPACITY_EXCEEDED", leaseOwner: null });
     expect(ended.events.at(-1)?.type).toBe("run_blocked");
     expect(await f.service.processOne(ORG, run.id, "worker")).toEqual(ended);
+  });
+
+  it("should block a run whose attempts pauses have filled at the first delivery that finds it", async () => {
+    const f = fixture();
+    let run = await f.create();
+    for (let i = 0; i < EXECUTION_LIMITS.attempts; i++) {
+      // The worker prepares the step, then re-reads the job before dispatching
+      // it. The person pauses during that read.
+      const reading = gate(), resumeRead = gate();
+      let reads = 0;
+      f.source.snapshot.mockImplementation(async () => {
+        if (++reads === 2) { reading.release(); await resumeRead.promise; }
+        return snapshot();
+      });
+      const delivery = f.service.processOne(ORG, run.id, "worker");
+      await reading.promise;
+      const paused = await f.send((await f.store.get(ORG, run.id))!, "pause", `pause-${i}`);
+      resumeRead.release();
+      await delivery;
+      expect(paused.attempts.at(-1)).toMatchObject({ outcome: "failed", errorCode: PAUSED_BEFORE_DISPATCH });
+      run = await f.send(paused, "resume", `resume-${i}`);
+      expect(run.state).toBe("queued");
+    }
+    f.source.snapshot.mockImplementation(async () => snapshot());
+    // Far from its event limit, but no attempt fits: it ends now, not deliveries later.
+    expect(run.events.length).toBeLessThan(EXECUTION_LIMITS.events / 2);
+    const ended = await f.service.processOne(ORG, run.id, "worker");
+    expect(ended).toMatchObject({ state: "blocked", blockedReason: "CAPACITY_EXCEEDED", leaseOwner: null });
+    expect(await f.service.processOne(ORG, run.id, "worker")).toEqual(ended);
+  });
+});
+
+describe("ExecutionService when a person keeps a run open", () => {
+  const reads = (f: ReturnType<typeof fixture>) => f.source.snapshot.mock.calls.length;
+
+  it("should read the job once per revision while the page refreshes within the recheck window", async () => {
+    const f = fixture();
+    const run = await f.create();
+    f.source.snapshot.mockClear();
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(true);
+    for (let elapsed = 10_000; elapsed < EVIDENCE_RECHECK_MS; elapsed += 10_000) {
+      f.state.now += 10_000;
+      expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(true);
+    }
+    expect(reads(f)).toBe(1);
+    f.state.now += 10_000;
+    await f.service.get(OWNER, ORG, run.id);
+    expect(reads(f)).toBe(2);
+  });
+
+  it("should check again as soon as the run changes", async () => {
+    const f = fixture();
+    const run = await f.create();
+    await f.service.get(OWNER, ORG, run.id);
+    await f.send(run, "pause");
+    f.source.snapshot.mockClear();
+    await f.service.get(OWNER, ORG, run.id);
+    expect(reads(f)).toBe(1);
+  });
+
+  it("should not keep a read that failed", async () => {
+    const f = fixture();
+    const run = await f.create();
+    f.source.snapshot.mockRejectedValueOnce(new ExecutionSourceError("SOURCE_UNAVAILABLE"));
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(false);
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(true);
+  });
+
+  it("should never let a kept answer stand in for the check a command makes", async () => {
+    const f = fixture();
+    let run = await f.create();
+    for (let step = 0; step < EXECUTION_STEP_KEYS.length; step++) run = await f.service.processOne(ORG, run.id, "worker");
+    expect(run.state).toBe("needs_review");
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(true);
+    // The job changes. The page may show the kept answer until the window passes...
+    f.state.snapshot.sourceRevision = "changed";
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(true);
+    // ...but acknowledging reads the job again, and refuses.
+    await expect(f.send(run, "acknowledge")).rejects.toMatchObject({ code: "SOURCE_CHANGED" });
+    expect((await f.store.get(ORG, run.id))!.state).toBe("needs_review");
+    f.state.now += EVIDENCE_RECHECK_MS;
+    expect((await f.service.get(OWNER, ORG, run.id)).evidenceCurrent).toBe(false);
+  });
+
+  it("should keep a bounded number of answers and drop the oldest first", async () => {
+    const f = fixture();
+    const runs: ExecutionRun[] = [];
+    for (let i = 0; i <= EVIDENCE_CHECKS_KEPT; i++) runs.push(await f.create(`admission-${i}`));
+    f.source.snapshot.mockClear();
+    for (const run of runs) await f.service.get(OWNER, ORG, run.id);
+    expect(reads(f)).toBe(runs.length);
+    await f.service.get(OWNER, ORG, runs.at(-1)!.id);
+    expect(reads(f)).toBe(runs.length);
+    await f.service.get(OWNER, ORG, runs[0].id);
+    expect(reads(f)).toBe(runs.length + 1);
+  });
+
+  it("should drop the answer checked longest ago, not one just checked again", async () => {
+    const f = fixture();
+    const runs: ExecutionRun[] = [];
+    for (let i = 0; i <= EVIDENCE_CHECKS_KEPT; i++) runs.push(await f.create(`admission-${i}`));
+    const first = runs[0], last = runs.at(-1)!;
+    for (const run of runs.slice(0, -1)) await f.service.get(OWNER, ORG, run.id);
+    // The first answer expires and is checked again, so it is now the newest.
+    f.state.now += EVIDENCE_RECHECK_MS;
+    await f.service.get(OWNER, ORG, first.id);
+    // One answer too many: the one checked longest ago goes, and that is not the first.
+    await f.service.get(OWNER, ORG, last.id);
+    f.source.snapshot.mockClear();
+    await f.service.get(OWNER, ORG, first.id);
+    expect(reads(f)).toBe(0);
+  });
+
+  it("should check again rather than trust an answer stamped later than the clock now reads", async () => {
+    const f = fixture();
+    const run = await f.create();
+    await f.service.get(OWNER, ORG, run.id);
+    f.source.snapshot.mockClear();
+    // The server's clock is set back, for example by a time sync.
+    f.state.now -= 1_000;
+    await f.service.get(OWNER, ORG, run.id);
+    expect(reads(f)).toBe(1);
+  });
+});
+
+describe("ExecutionService when no worker is running", () => {
+  it("should offer people nothing, so no review is admitted to wait for good", async () => {
+    const f = fixture();
+    const run = await f.create();
+    f.state.workerRunning = false;
+    f.source.actor.mockClear();
+    f.calls.create.mockClear();
+    await expect(f.service.access(OWNER, ORG)).resolves.toMatchObject({
+      enabled: false,
+      canOperate: false,
+      reason: "Durable investigations are not running: no worker has started.",
+    });
+    expect(f.source.actor).not.toHaveBeenCalled();
+    await expect(f.create("while-stopped")).rejects.toMatchObject({ code: "DISABLED" });
+    await expect(f.service.list(OWNER, ORG)).rejects.toMatchObject({ code: "DISABLED" });
+    await expect(f.service.get(OWNER, ORG, run.id)).rejects.toMatchObject({ code: "DISABLED" });
+    await expect(f.send(run, "pause")).rejects.toMatchObject({ code: "DISABLED" });
+    expect(f.calls.create).not.toHaveBeenCalled();
+    f.state.workerRunning = true;
+    await expect(f.service.access(OWNER, ORG)).resolves.toMatchObject({ enabled: true, canOperate: true });
+  });
+
+  it("should still let a worker finishing its delivery see the owner's access", async () => {
+    const f = fixture();
+    const run = await f.create();
+    // A stopping worker has left the registry while its last delivery runs.
+    f.state.workerRunning = false;
+    const progressed = await f.service.processOne(ORG, run.id, "worker");
+    expect(progressed).toMatchObject({ state: "queued", blockedReason: null });
+    expect(progressed.steps[0].status).toBe("completed");
+  });
+
+  it("should still report the feature not activated when the flags are off", async () => {
+    const f = fixture();
+    f.state.enrollment = { enabled: false, tenants: new Set(), operators: new Set() };
+    f.state.workerRunning = false;
+    await expect(f.service.access(OWNER, ORG)).resolves.toMatchObject({
+      enabled: false,
+      reason: "Durable investigations are not activated.",
+    });
   });
 });

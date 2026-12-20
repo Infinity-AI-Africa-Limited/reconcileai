@@ -4,6 +4,7 @@ import { createPool } from "mysql2/promise";
 import { createSqlExecutionStore, type ExecutionStore } from "../server/execution/store";
 import { ExecutionService } from "../server/execution/service";
 import { createExecutionWorker } from "../server/execution/worker";
+import { executionWorkerRunning } from "../server/execution/workerRegistry";
 import { createQueue } from "../server/jobQueue";
 import { ApplicationLifecycle } from "../server/maintenance/lifecycle";
 import type { CompletedJobSnapshot } from "../shared/durableExecution";
@@ -54,7 +55,7 @@ let now = 1000;
 const service = new ExecutionService({ store, source: {
   actor: async () => ({ id: 15, organizationId: 201, role: "operations", isActive: true, isGuest: false, isReadOnly: false }),
   snapshot: async () => snapshot,
-}, enrollment, now: () => now });
+}, enrollment, workerRunning: executionWorkerRunning, now: () => now });
 const worker = await createExecutionWorker({ store, service: { processOne: async (...args) => {
   if (phase === "enqueue") await new Promise<void>(() => undefined);
   return service.processOne(...args);

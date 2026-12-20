@@ -156,7 +156,8 @@ export function validateProviderUsage(value: unknown, input: ModelInput): Provid
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) fail("INVALID_PROVIDER_RECEIPT");
     const keys = Reflect.ownKeys(value);
-    if (keys.some(k => typeof k !== "string") || keys.some(k => !["provider", "model", "providerRequestId", "inputTokens", "outputTokens", "output"].includes(k as string))) fail("INVALID_PROVIDER_RECEIPT");
+    if (keys.some(k => typeof k !== "string") || keys.some(k => !["provider", "model", "providerRequestId", "inputTokens", "outputTokens",
+      "cacheCreationInputTokens", "cacheReadInputTokens", "output"].includes(k as string))) fail("INVALID_PROVIDER_RECEIPT");
     measured = {};
     for (const key of keys as string[]) {
       const d = Object.getOwnPropertyDescriptor(value, key);
@@ -169,9 +170,14 @@ export function validateProviderUsage(value: unknown, input: ModelInput): Provid
     if (error instanceof ModelValidationError) throw error;
     fail("INVALID_PROVIDER_RECEIPT");
   }
-  if (!Object.hasOwn(measured, "inputTokens") || !Object.hasOwn(measured, "outputTokens")) fail("MISSING_USAGE");
+  if (!Object.hasOwn(measured, "inputTokens") || !Object.hasOwn(measured, "outputTokens")
+    || !Object.hasOwn(measured, "cacheCreationInputTokens") || !Object.hasOwn(measured, "cacheReadInputTokens")) fail("MISSING_USAGE");
   plain(measured, "INVALID_PROVIDER_RECEIPT");
-  if (!safe(measured.inputTokens) || !safe(measured.outputTokens)) fail("MISSING_USAGE");
+  if (!safe(measured.inputTokens) || !safe(measured.outputTokens)
+    || !safe(measured.cacheCreationInputTokens) || !safe(measured.cacheReadInputTokens)) fail("MISSING_USAGE");
+  // Caching is off for this feature: cached tokens are priced nowhere, so the
+  // reserved maximum would not bound this call's cost (contracts.ts).
+  if (measured.cacheCreationInputTokens !== 0 || measured.cacheReadInputTokens !== 0) fail("PROMPT_CACHE_USED");
   if (!id(measured.provider) || !id(measured.model) || !opaqueRequest(measured.providerRequestId)) fail("INVALID_PROVIDER_RECEIPT");
   if (measured.provider !== i.route.provider || measured.model !== i.route.model) fail("ROUTE_MISMATCH");
   const costMicroUsd = priceUsage(i.prices, measured.inputTokens, measured.outputTokens);

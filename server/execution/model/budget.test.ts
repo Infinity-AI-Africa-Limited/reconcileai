@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   BudgetError,
+  UNCONFIRMED_CLOSE_AFTER_MS,
   addBudget,
   assertBudgetCapacity,
+  closeUnconfirmedReservation,
+  validateRaiseTenantLimits,
   assertSameReservation,
   budgetInputSnapshot,
   normalizedBudgetReceipt,
@@ -25,6 +28,8 @@ const reservation = (): BudgetReservation => ({
   invocationKey: "call-1",
   requestDigest: "a".repeat(64),
   dispatchDigest: null,
+  dispatchedAt: 1000,
+  unconfirmedAt: null,
   requested: vector(),
   state: "dispatched",
   actual: null,
@@ -346,5 +351,127 @@ describe("budget descriptor hardening", () => {
     expect(() =>
       addBudget({ ...vector(), costMicros: -1 }, vector())
     ).toThrowError("INVALID_BUDGET");
+  });
+});
+
+describe("calls whose cost no receipt confirmed", () => {
+  const day = UNCONFIRMED_CLOSE_AFTER_MS;
+  const dispatched = (): BudgetReservation => ({
+    ...reservation(),
+    dispatchDigest: "d".repeat(64),
+    dispatchedAt: 1000,
+  });
+  const receipt = {
+    organizationId: 201,
+    invocationKey: "call-1",
+    actual: { costMicros: 4, inputTokens: 5, outputTokens: 6, calls: 1 },
+    receiptDigest: "b".repeat(64),
+  };
+  describe("when a dispatched call has had no receipt for a day", () => {
+    it("should stay open one millisecond before the day is up", () => {
+      const result = closeUnconfirmedReservation(dispatched(), 1000 + day - 1);
+      expect(result).toMatchObject({ closed: false, becameUnconfirmed: false });
+      expect(result.reservation).toEqual(dispatched());
+    });
+    it("should close at its full reserved amount, with no receipt, once the day is up", () => {
+      const result = closeUnconfirmedReservation(dispatched(), 1000 + day);
+      expect(result).toMatchObject({ closed: true, becameUnconfirmed: true });
+      expect(result.reservation).toEqual({
+        ...dispatched(),
+        state: "closed_unconfirmed",
+        actual: vector(),
+        receiptDigest: null,
+        receipt: null,
+        unconfirmedAt: 1000 + day,
+      });
+      // Never zero: a lost response may already have been charged.
+      expect(result.reservation.actual!.costMicros).toBe(10);
+    });
+  });
+  describe("when an unknown call is closed", () => {
+    it("should keep the time it first became unconfirmed and not report it again", () => {
+      const unknown: BudgetReservation = {
+        ...dispatched(),
+        state: "unknown",
+        unconfirmedAt: 1500,
+      };
+      const result = closeUnconfirmedReservation(unknown, 1000 + day);
+      expect(result).toMatchObject({ closed: true, becameUnconfirmed: false });
+      expect(result.reservation.unconfirmedAt).toBe(1500);
+      expect(result.reservation.actual).toEqual(unknown.requested);
+    });
+  });
+  describe("when the call is not open", () => {
+    it("should refuse to close a call that was never dispatched", () => {
+      expect(() =>
+        closeUnconfirmedReservation({ ...reservation(), state: "reserved", dispatchedAt: null }, 1000 + day)
+      ).toThrowError("INVALID_STATE");
+    });
+    it.each(["settled", "released", "closed_unconfirmed"] as const)(
+      "should leave a %s call unchanged",
+      state => {
+        const final = { ...dispatched(), state };
+        expect(closeUnconfirmedReservation(final, 1000 + 10 * day)).toEqual({
+          reservation: final,
+          closed: false,
+          becameUnconfirmed: false,
+        });
+      }
+    );
+    it("should refuse an open call with no dispatch time rather than guess one", () => {
+      expect(() =>
+        closeUnconfirmedReservation({ ...dispatched(), dispatchedAt: null }, 1000 + day)
+      ).toThrowError("INVALID_BUDGET");
+    });
+  });
+  describe("when a receipt arrives after the close", () => {
+    it("should replace the counted maximum with the measured cost and keep the unconfirmed time", () => {
+      const closed = closeUnconfirmedReservation(dispatched(), 1000 + day).reservation;
+      const settled = settleBudgetReservation(closed, receipt);
+      expect(settled).toMatchObject({
+        state: "settled",
+        actual: receipt.actual,
+        receiptDigest: receipt.receiptDigest,
+        unconfirmedAt: 1000 + day,
+      });
+      // The same receipt again replays; a different one is refused.
+      expect(settleBudgetReservation(settled, receipt)).toEqual(settled);
+      expect(() =>
+        settleBudgetReservation(settled, { ...receipt, receiptDigest: "c".repeat(64) })
+      ).toThrowError("SETTLEMENT_CONFLICT");
+    });
+  });
+});
+
+describe("an operator's top-up of one tenant period", () => {
+  const all = (n: number): BudgetVector => ({
+    costMicros: n,
+    inputTokens: n,
+    outputTokens: n,
+    calls: n,
+  });
+  const top = (limits: BudgetVector) => ({
+    organizationId: 201,
+    periodId: "period-1",
+    expectedLimits: all(100),
+    limits,
+  });
+  describe("when every limit stays the same or rises and at least one rises", () => {
+    it("should accept it", () => {
+      expect(() => validateRaiseTenantLimits(top({ ...all(100), costMicros: 150 }))).not.toThrow();
+    });
+  });
+  describe("when the request would lower any limit or change nothing", () => {
+    it.each(["costMicros", "inputTokens", "outputTokens", "calls"] as const)(
+      "should refuse a lower %s even when the others rise",
+      dimension => {
+        expect(() => validateRaiseTenantLimits(top({ ...all(200), [dimension]: 99 }))).toThrowError(
+          "INVALID_BUDGET"
+        );
+      }
+    );
+    it("should refuse identical limits", () => {
+      expect(() => validateRaiseTenantLimits(top(all(100)))).toThrowError("INVALID_BUDGET");
+    });
   });
 });
