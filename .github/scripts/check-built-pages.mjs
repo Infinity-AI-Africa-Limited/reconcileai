@@ -8,6 +8,10 @@
  * new name, a script pasted into index.html, or a file dropped into
  * client/public.
  *
+ * The public UI preview (docs/engineering/PUBLIC_UI_PREVIEW.md) is the same
+ * kind of thing: a signed-out mode for the sandbox's standalone dev server. In
+ * a build `import.meta.env.DEV` removes it; this proves that it did.
+ *
  * Usage: node .github/scripts/check-built-pages.mjs dist/public
  */
 import fs from "node:fs";
@@ -19,6 +23,12 @@ export const MARKERS = [
   { name: "the Manus preview runtime", pattern: /manus-runtime|__MANUS_HOST_DEV__|SpacePreviewerChannel/ },
   { name: "source locations (data-loc)", pattern: /data-loc["']?\s*[:=]/ },
   { name: "the Manus debug collector", pattern: /__manus__/ },
+  // Its banner, its fallback page, its API error and its flag. The banner and
+  // page are plain JSX text, so they survive minification if the code does.
+  {
+    name: "the public UI preview",
+    pattern: /Public UI preview|needs the application backend|PREVIEW_API_UNAVAILABLE|__PUBLIC_UI_PREVIEW__/,
+  },
 ];
 
 const SCANNED = new Set([".html", ".js", ".mjs", ".css"]);

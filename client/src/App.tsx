@@ -2,6 +2,8 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/NotFound";
 import { Redirect, Route, Switch, useLocation } from "wouter";
+import { isPublicUiPreview } from "@/lib/publicUiPreview";
+import { PublicUiPreviewBanner, PublicUiPreviewUnavailable } from "@/components/PublicUiPreview";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useOrgSegmentStatus } from "@/hooks/useOrgSegment";
 import { usePortalContext } from "@/contexts/PortalContext";
@@ -226,6 +228,17 @@ function CallbackGuard({ component: Component }: { component: React.ComponentTyp
 }
 
 function Router() {
+  if (isPublicUiPreview) {
+    return (
+      <Switch>
+        <Route path="/" component={Home} />
+        <Route path="/privacy" component={Privacy} />
+        <Route path="/terms" component={Terms} />
+        <Route path="/support" component={Support} />
+        <Route component={PublicUiPreviewUnavailable} />
+      </Switch>
+    );
+  }
   return (
     <Switch>
       <Route path="/" component={Home} />
@@ -343,6 +356,7 @@ function App() {
       <ThemeProvider defaultTheme="light">
         <TooltipProvider>
           <Toaster />
+          {isPublicUiPreview ? <PublicUiPreviewBanner /> : null}
           <Router />
         </TooltipProvider>
       </ThemeProvider>

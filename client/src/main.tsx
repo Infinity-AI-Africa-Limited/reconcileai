@@ -9,6 +9,7 @@ import { getLoginUrl } from "./const";
 import { PortalProvider } from "./contexts/PortalContext";
 import { portalHeaders, readPortalSession } from "./lib/portalRequest";
 import "./index.css";
+import { isPublicUiPreview } from "./lib/publicUiPreview";
 
 const queryClient = new QueryClient();
 
@@ -53,6 +54,7 @@ const trpcClient = trpc.createClient({
       // procedure to the tenant on screen, not only the ones a page remembered
       // to pass `viewAsOrgId` to.
       headers() {
+        if (isPublicUiPreview) return {};
         const portal = portalHeaders(readPortalSession());
         try {
           const t = sessionStorage.getItem("poc_access_token");
@@ -64,7 +66,7 @@ const trpcClient = trpc.createClient({
       fetch(input, init) {
         return globalThis.fetch(input, {
           ...(init ?? {}),
-          credentials: "include",
+          credentials: isPublicUiPreview ? "omit" : "include",
         });
       },
     }),

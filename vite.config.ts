@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import { vitePluginManusRuntime } from "vite-plugin-manus-runtime";
+import { publicUiPreviewPlugin } from "./tools/publicUiPreview";
 
 /**
  * Manus's editor tooling: its preview runtime, and the source location
@@ -19,7 +20,8 @@ function devServerOnly(plugin: Plugin): Plugin {
 const plugins = [react(), tailwindcss(), devServerOnly(jsxLocPlugin()), devServerOnly(vitePluginManusRuntime())];
 
 export default defineConfig({
-  plugins,
+  plugins: [...plugins, publicUiPreviewPlugin()],
+  define: { __PUBLIC_UI_PREVIEW__: "false" },
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "client", "src"),
