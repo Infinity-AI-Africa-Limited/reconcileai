@@ -57,8 +57,16 @@ describe('when a target or request tries to change the approved plan', () => {
   it.each(['11111111','YOUR-DEPLOYMENT-ID','00000000-0000-0000-0000-000000000000',target.deployment_id+'; echo SYNTHETIC','../SYNTHETIC'])('should refuse malformed or shell-bearing deployment identities', deployment_id => {
     expect(checkTarget({...target,deployment_id})).toMatchObject({status:'refused',hold:true});
   });
-  it.each(['SHORT','a'.repeat(40),SPEC.checkedMain+'\n','YOUR-COMMIT-SHA'])('should refuse changed coverage or malformed commits', commit_sha => {
+  it.each(['SHORT','a'.repeat(40),SPEC.checkedMain+'\n','YOUR-COMMIT-SHA'])('should refuse malformed or placeholder commits', commit_sha => {
     expect(checkTarget({...target,commit_sha})).toMatchObject({status:'refused',hold:true});
+  });
+  it('should refuse a real later commit until its coverage is rechecked', () => {
+    // main's merge of #266: well formed, not a placeholder, and not the checked revision.
+    const later='7f9c82161db833e7d5e23c29f3fe5c8136e1ecd2';
+    expect(checkTarget({...target,commit_sha:later})).toMatchObject({status:'refused',code:'coverage_revision_changed',hold:true});
+    let written='';
+    expect(main(['--prepare',target.deployment_id,later],value=>{written+=value;})).toBe(4);
+    expect(JSON.parse(written)).toMatchObject({status:'refused',code:'coverage_revision_changed',hold:true});
   });
   it('should refuse live execution regardless of supplied approval-like fields', () => {
     expect(requestLiveRun({approved:true,transport:'SYNTHETIC',override:true})).toMatchObject({code:'live_adapter_not_approved',hold:true});

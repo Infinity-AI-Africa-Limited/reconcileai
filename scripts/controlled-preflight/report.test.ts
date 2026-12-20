@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { screenOutput } from "./report.mjs";
 import { syntheticOutput, syntheticReport, type SyntheticReport } from "./synthetic-fixture";
 
@@ -289,10 +289,30 @@ describe("when screenOutput receives SYNTHETIC-only output", () => {
     const result = screenOutput(syntheticOutput(), "", code);
     expect(result).toEqual({ status: "output_refused", code: "output_refused", exit_code: -1, hold: true });
   });
+  /** Screens with JSON.parse watched; the count is read before the spy is restored. */
+  const screenWithoutParsing = (stdout: string, stderr = "") => {
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      return { result: screenOutput(stdout, stderr, 0), parsed: parse.mock.calls.length };
+    } finally { parse.mockRestore(); }
+  };
   it("should refuse before parsing when strings exceed the byte bounds", () => {
-    refused("x".repeat(1024 * 1024 + 1));
-    refused(syntheticOutput(), "x".repeat(16 * 1024 + 1));
+    // Each is framed as whole lines, so only the byte bounds keep it from the parser.
+    const valid = syntheticOutput();
+    for (const [stdout, stderr] of [["x".repeat(1024 * 1024) + "\n", ""], [valid, "sample 1/3 complete\n" + "x".repeat(16 * 1024) + "\n"]]) {
+      const { result, parsed } = screenWithoutParsing(stdout, stderr);
+      expect(result).toEqual({ status: "output_refused", code: "output_refused", exit_code: 0, hold: true });
+      expect(parsed).toBe(0);
+    }
   });
+  it.each([["a terminal bell", "\x07"], ["a carriage return", "\r"], ["a non-ASCII letter", "\u00e9"]])(
+    "should refuse %s before parsing", (_, character) => {
+      const stdout = syntheticOutput().replace('"tidb"', `"ti${character}db"`);
+      expect(stdout).not.toBe(syntheticOutput());
+      const { result, parsed } = screenWithoutParsing(stdout);
+      expect(result).toEqual({ status: "output_refused", code: "output_refused", exit_code: 0, hold: true });
+      expect(parsed).toBe(0);
+    });
   it.each(["operator@example.invalid\n", "host=db.invalid\n", "sample 2/3 complete\n",
     "sample 1/3 complete\nsample 1/3 complete\n", "sample 1/4 complete\n", "exit=0\n", "\x1b[0m\n"])(
     "should refuse rather than echo it when stderr contains %j", stderr => refused(syntheticOutput(), stderr));
